@@ -105,6 +105,7 @@ struct Cpu {
     uint32_t id, apic_id;
     Thread *cur, *idle;
     Thread *fpu; /* whose vector and floating-point registers the processor holds: the last process thread to run here */
+    _Atomic uint64_t user_root; /* the process address space in CR3 (its top-level table), or 0: whose translations may be cached here */
     atomic_bool online, call_pending;
     bool need_resched;
     uint64_t gdt[7];
@@ -184,6 +185,8 @@ void uvm_zero(uint64_t root, uint64_t va, uint64_t len);
 int uvm_write(uint64_t root, uint64_t va, const void *src, uint64_t n); /* into a space that need not be the current one */
 uint64_t uvm_resolve(uint64_t root, uint64_t va);
 int uvm_copy(uint64_t to, uint64_t from); /* everything in the caller's space `from`, again in the empty `to`; 0 or -1 */
+extern uint64_t xsave_features;           /* the register sets a thread's saved state holds (XCR0) */
+extern uint32_t mxcsr_mask;               /* the bits of MXCSR this processor has */
 
 /* kmalloc.c */
 void *kmalloc(size_t n); /* 16-aligned (64 for 64 bytes and up); null when out of memory */
@@ -250,25 +253,49 @@ void smp_call(void (*fn)(void *), void *arg); /* fn on every other running proce
 typedef struct {
     Thread *head, *tail; /* guarded by the lock of whatever is being waited for */
 } WaitQ;
+typedef struct { /* what comes with a signal: siginfo's si_code, the sender or the child, and a status or an address */
+    int32_t code, pid;
+    uint64_t val;
+} SigInfo;
 struct Thread {
     uint64_t sp; /* its stack pointer while it is not running (entry.S, ctx_switch) */
     void *stack;
     Cpu *cpu;
-    int state;   /* under cpu->lock */
-    bool on_cpu; /* its stack is in use; cleared under cpu->lock once the processor has left it */
+    /* under cpu->lock */
+    int state;
+    bool on_cpu;  /* its stack is in use; cleared once the processor has left it */
+    bool timed;   /* it is among the processor's sleepers */
+    uint8_t intr; /* what may end the sleep it is in besides a wake-up or the time: ATT_ bits */
+    uint8_t why;  /* how that sleep ended */
     uint64_t wake_ns;
-    Thread *next; /* in the one list it is on: run queue, sleepers or a WaitQ */
+    Thread *next; /* on the run queue or among the sleepers */
+    /* under the lock of what it waits for */
+    WaitQ *wq;
+    Thread *wnext;
     void (*fn)(void *);
     void *arg;
     Spin join_lock;
     WaitQ joiners;
     bool done;
     char name[16];
-    /* a process's thread: what the processor holds for it besides the general registers */
+    /* a process's thread: what the processor holds for it besides the general registers, and what Linux keeps a thread */
     Proc *proc;
     void *xsave;
     uint64_t fsbase, gsbase;
+    int tid;
+    atomic_uint attention; /* ATT_ bits: something to see to before it goes back to its program, or sleeps on */
+    Thread *pnext;         /* the process's threads (proc->sig) */
+    uint64_t tid_addr;     /* where its end is announced to the others: zeroed, and a futex wake */
+    /* signals (proc->sig, but for the three the thread alone touches) */
+    uint64_t sigmask, sigpending, sigsaved; /* blocked; sent to this thread; the mask to go back to after sigsuspend and its like */
+    bool restore_mask;
+    SigInfo fault; /* what goes with the signal an instruction of its own raised */
+    uint64_t alt_sp, alt_size; /* sigaltstack */
+    uint32_t alt_flags;
 };
+#define ATT_SIG  1u /* a signal it does not block is pending */
+#define ATT_KILL 2u /* its process is ending, or another thread's exec is taking it over */
+enum { WOKEN, TIMEDOUT, INTERRUPTED }; /* how a sleep ended */
 typedef struct {
     Spin lock;
     bool held;
@@ -280,6 +307,7 @@ Thread *thread_spawn(void (*fn)(void *), void *arg, const char *name, int cpu); 
 Thread *thread_create(void (*fn)(void *), void *arg, const char *name, int cpu, Proc *p); /* not running until thread_start;
                                                                                              p: the process it is the thread of */
 void thread_start(Thread *t);
+void thread_drop(Thread *t); /* one that thread_create made and nobody started */
 void mutex_lock(Mutex *m);
 void mutex_unlock(Mutex *m);
 void thread_leave_user(void); /* the running thread is done with its process: a kernel thread again, on the kernel's tables */
@@ -287,9 +315,14 @@ void thread_join(Thread *t); /* waits for it and frees it: every thread is joine
 [[noreturn]] void thread_exit(void);
 void thread_yield(void);
 void thread_sleep(uint64_t ns);
+int thread_sleep_until(uint64_t deadline_ns, unsigned intr); /* TIMEDOUT, or INTERRUPTED by one of the ATT_ bits in intr */
+void thread_attention(Thread *t, unsigned bits); /* sets t's ATT_ bits: a sleep that allows one ends, a thread in its program comes in */
+void user_root_set(uint64_t root); /* interrupts off: this processor onto that address space (0: the kernel's alone) */
 void sched(void);                /* interrupts off, no lock held: the next thread runs, and this returns when we do again */
 void wq_sleep(WaitQ *q, Spin *l); /* l held: sleeps on q with l released, and holds l again when it returns */
+int wq_wait(WaitQ *q, Spin *l, uint64_t deadline_ns /* 0: none */, unsigned intr /* ATT_ bits that end it too */);
 void wq_wake(WaitQ *q, int n);    /* l held: up to n of q's sleepers made runnable */
+#define ALL (1 << 30)             /* wq_wake: everybody */
 [[noreturn]] void idle_loop(void);
 extern bool sched_up;
 
@@ -345,11 +378,12 @@ typedef struct {
 } InitrdFile;
 bool initrd_next(uint64_t *pos, InitrdFile *f); /* the file at *pos (0 at first), and *pos moved past it; false at the end */
 
-/* What Linux's system calls answer when they fail, negated. */
+/* What Linux's system calls answer when they fail, negated. ERESTART is ours alone and never reaches a program: a call
+   that a signal interrupted before it did anything, to be made again or to fail with EINTR (sig.c). */
 enum { EPERM = 1, ENOENT = 2, ESRCH = 3, EINTR = 4, EIO = 5, E2BIG = 7, ENOEXEC = 8, EBADF = 9, ECHILD = 10, EAGAIN = 11, ENOMEM = 12,
        EACCES = 13, EFAULT = 14, EBUSY = 16, EEXIST = 17, EXDEV = 18, ENODEV = 19, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ENFILE = 23,
        EMFILE = 24, ENOTTY = 25, EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EPIPE = 32, ERANGE = 34, ENAMETOOLONG = 36, ENOSYS = 38,
-       ENOTEMPTY = 39, ELOOP = 40 };
+       ENOTEMPTY = 39, ELOOP = 40, ETIMEDOUT = 110, ERESTART = 512 };
 
 /* fs.c: files. One tree, in memory, that starts as the initrd's contents; pipes; what each process has open. */
 typedef struct Node Node; /* a file, directory, symbolic link or device in the tree */
@@ -360,6 +394,7 @@ typedef struct {
     long (*read)(File *f, uint64_t buf, uint64_t n, uint64_t off); /* buf: the calling process's memory */
     long (*write)(File *f, uint64_t buf, uint64_t n, uint64_t off);
     long (*ioctl)(File *f, uint64_t cmd, uint64_t arg);
+    uint32_t (*poll)(File *f); /* what it is ready for now, poll(2)'s bits; none: always for reading and writing */
     void (*close)(File *f); /* the last reference to f went */
 } FileOps;
 struct File {
@@ -386,41 +421,57 @@ void files_exec(Files *fs);      /* exec: those marked close-on-exec go */
 File *fd_get(Proc *p, uint64_t fd); /* with a reference, for file_put; or null */
 void file_put(File *f);
 bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r); /* false: not a call about files */
+void poll_notify(void); /* something poll(2) could be waiting for has changed */
+enum { POLLIN = 1, POLLPRI = 2, POLLOUT = 4, POLLERR = 8, POLLHUP = 0x10, POLLNVAL = 0x20 };
 
 /* tty.c: the terminal, which is the console and what is typed at the serial port */
 extern const FileOps tty_ops;
 void tty_init(void);
+void tty_foreground(int pgid); /* the process group that the terminal's keys signal (^C) */
 
-/* proc.c: processes, each one thread for now; sys.c: Linux's system calls, so that a static Linux binary runs unchanged */
+/* proc.c: processes and their threads; sys.c: Linux's system calls, so that a static Linux binary runs unchanged */
 typedef struct Vma {
     uint64_t start, end;
     struct Vma *next;
 } Vma;
-typedef struct { /* an address space and what is where in it; a vfork child borrows its parent's */
+typedef struct { /* an address space and what is where in it: shared by a process's threads, lent to a vfork child */
     atomic_int refs;
     uint64_t root;      /* the top-level page table (vm.c) */
+    Mutex lock;         /* the three below; held by whoever maps, unmaps or copies */
     uint64_t brk0, brk; /* the heap after the image: where it began, where it ends */
-    uint64_t stack_lo;  /* the lowest address of the stack that has memory */
     Vma *vmas;          /* the ranges mmap gave out, highest first, neighbours merged */
+    _Atomic uint64_t stack_lo; /* the lowest address of the stack that has memory */
 } Space;
+typedef struct { /* what a process does about a signal: sigaction(2)'s structure, as the kernel gets it */
+    uint64_t handler, flags, restorer, mask;
+} SigAct;
 struct Proc {
     int pid, pgid, sid;
     char name[16];
     Space *space;
     Files *files;
-    Node *cwd;
+    Node *cwd; /* (sig) */
     uint32_t umask;
-    uint64_t tid_addr;
-    uint64_t sigign; /* the signals it asked to ignore, bit n - 1 for signal n */
-    uint64_t sigpending; /* signals it has been sent and not yet met: on its way out of a system call it does (sys.c) */
-    Thread *thread;
-    Frame start;     /* the registers it enters user mode with */
+    /* its threads and its signals: under `sig` */
+    Spin sig;
+    Thread *threads;
+    int nthreads, unreaped;  /* unreaped: ended, and not yet freed by the reaper */
+    bool exiting;            /* every thread but `survivor` is to end: the process is ending (no survivor), or one thread's exec takes it over */
+    Thread *survivor;
+    WaitQ thread_wait;       /* for nthreads and unreaped to go down */
+    uint64_t sigpending;     /* sent to the process: any thread that does not block it takes it */
+    SigAct act[64];
+    SigInfo info[64];        /* what came with each pending one */
+    /* its alarm (sig.c's own lock) */
+    uint64_t alarm_ns, alarm_every;
+    Proc *alarm_next;
     /* its place among the others and its end: all under proc.c's lock */
     Proc *parent, *children, *sibling, *next; /* next: in the list of all processes */
-    WaitQ child_wait;        /* itself, in wait4 */
+    WaitQ child_wait;        /* its threads, in wait4 */
     WaitQ event;             /* others, for it: a vfork parent until it has let go of the parent's memory, the kernel until it ends */
     bool exec_done, exited, detached; /* detached: nobody will wait for it, the kernel buries it */
     int status;
+    Thread *last;            /* the thread that ended it */
 };
 #define USER_MIN   (64 * KiB)            /* nothing is mapped below: a null pointer faults */
 #define PIE_BASE   0x0000555555400000ull /* where a position-independent executable goes */
@@ -433,13 +484,36 @@ struct Proc {
 void proc_init(void);
 Proc *proc_spawn(const char *path, const char *const argv[], int cpu); /* a program of the tree, with the console; or null */
 int proc_wait(Proc *p);       /* its end, as wait(2) tells it: exit code << 8, or the signal that killed it; frees p */
-[[noreturn]] void proc_exit(int status);
+[[noreturn]] void proc_exit(int status);   /* the whole process, every thread */
+[[noreturn]] void thread_die(int status);  /* the calling thread; with it the process, if it is the last */
+void proc_kill_threads(Proc *p, Thread *survivor, int status); /* p->sig held: all but survivor are to end */
 bool proc_trap(Frame *f);     /* an exception in a process or in a copy on its behalf: true if the instruction can go on */
-long proc_fork(Proc *p, Frame *f, uint64_t flags, uint64_t stack, uint64_t ptid, uint64_t ctid, uint64_t tls); /* clone(2) */
-long proc_exec(Proc *p, Frame *f, uint64_t path, uint64_t argv, uint64_t envp);
+long proc_clone(Frame *f, uint64_t flags, uint64_t stack, uint64_t ptid, uint64_t ctid, uint64_t tls); /* clone(2): fork, vfork, a thread */
+long proc_exec(Frame *f, uint64_t path, uint64_t argv, uint64_t envp);
 long proc_wait4(Proc *p, long pid, uint64_t status, uint64_t options);
 long proc_pgid(Proc *p, int pid, int set); /* getpgid, or with set >= 0 setpgid, of p itself (pid 0) or one of its children */
+int proc_ppid(Proc *p);
+long proc_kill(Proc *from /* or null: the kernel */, long pid, int tid, int sig); /* kill(2)'s pid; tid: that thread alone (tgkill) */
+Node *proc_cwd(Proc *p);      /* a reference to its working directory */
 void space_put(Space *s);
+
+/* sig.c: signals */
+long sig_send(Proc *p, int tid /* 0: the process */, int sig, const SigInfo *info); /* 0, or -ESRCH: no such thread */
+bool sig_child(Proc *parent, Proc *child); /* SIGCHLD for a child's end; true: the parent wants no zombie of it */
+bool sig_fault(int sig, int code, uint64_t addr); /* the running thread's own fault: true if a handler of its will take it */
+void sig_retarget(Proc *p);                /* p->sig held: the process's pending signals offered to its threads again */
+void sig_exec(Proc *p, Thread *t);         /* handlers do not survive an exec */
+void sig_deliver(Frame *f, long nr);       /* on the way back into a program, with something needing attention; nr: the call
+                                              being returned from, or -1. Returns with interrupts off. */
+long sig_syscall(Thread *t, Frame *f, uint64_t nr, const uint64_t a[6]); /* the calls about signals and alarms */
+long sig_mask_swap(Thread *t, uint64_t umask, uint64_t size); /* ppoll's and pselect's temporary mask; umask 0: none */
+void sig_mask_back(Thread *t, bool interrupted);
+void alarm_cancel(Proc *p);
+
+/* futex.c */
+long futex(Thread *t, uint64_t addr, uint64_t op, uint64_t val, uint64_t arg, uint64_t addr2, uint64_t val3);
+void futex_wake(Space *s, uint64_t addr, int n);
+
 void syscall(Frame *f);       /* sys.c; from entry.S */
 void user_enter(Frame *f);    /* entry.S: into user mode with these registers; interrupts off */
 long ucopy(void *dst, const void *src, size_t n); /* entry.S: a copy that may fault; 0, or -1 if it did */

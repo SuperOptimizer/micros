@@ -92,6 +92,7 @@ static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64
     }
     long r = 0;
     bool mem = file || (prot & 7);
+    mutex_lock(&s->lock);
     if (mem && len > pmm_free_bytes())
         r = -ENOMEM;
     else if (flags & (FIXED | NOREPLACE)) {
@@ -114,6 +115,7 @@ static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64
         } else if (file && (prot & 3) != 3)
             uvm_protect(s->root, addr, len, prot_flags(prot));
     }
+    mutex_unlock(&s->lock);
     if (file) file_put(file);
     return r ? r : (long)addr;
 }
@@ -121,46 +123,55 @@ static long sys_munmap(Space *s, uint64_t addr, uint64_t len)
 {
     if ((addr & (PAGE - 1)) || !len || !urange(addr, len)) return -EINVAL;
     len = UP(len, PAGE);
-    if (!vma_remove(s, addr, addr + len)) return -ENOMEM;
-    uvm_free(s->root, addr, len);
-    return 0;
+    mutex_lock(&s->lock);
+    bool ok = vma_remove(s, addr, addr + len);
+    if (ok) uvm_free(s->root, addr, len);
+    mutex_unlock(&s->lock);
+    return ok ? 0 : -ENOMEM;
 }
 static long sys_mprotect(Space *s, uint64_t addr, uint64_t len, uint64_t prot)
 {
     if ((addr & (PAGE - 1)) || !urange(addr, len)) return -EINVAL;
     len = UP(len, PAGE);
+    long r = 0;
+    mutex_lock(&s->lock);
     if (prot & 7) /* what mmap reserved without access gets its memory now that it can be touched */
-        for (Vma *v = s->vmas; v && v->end > addr; v = v->next) {
+        for (Vma *v = s->vmas; v && v->end > addr && !r; v = v->next) {
             uint64_t a = MAX(v->start, addr), b = MIN(v->end, addr + len);
-            if (a < b && uvm_alloc(s->root, a, b - a, prot_flags(prot))) return -ENOMEM;
+            if (a < b && uvm_alloc(s->root, a, b - a, prot_flags(prot))) r = -ENOMEM;
         }
-    uvm_protect(s->root, addr, len, prot_flags(prot));
-    return 0;
+    if (!r) uvm_protect(s->root, addr, len, prot_flags(prot));
+    mutex_unlock(&s->lock);
+    return r;
 }
 static long sys_brk(Space *s, uint64_t addr)
 {
+    mutex_lock(&s->lock);
     uint64_t old = UP(s->brk, PAGE), new = UP(addr, PAGE);
-    if (addr < s->brk0 || addr > MMAP_BASE) return (long)s->brk;
-    if (new > old && uvm_alloc(s->root, old, new - old, PTE_U | PTE_W | PTE_NX)) {
-        uvm_free(s->root, old, new - old);
-        return (long)s->brk;
-    }
-    if (new < old) uvm_free(s->root, new, old - new);
-    return (long)(s->brk = addr);
+    if (addr < s->brk0 || addr > MMAP_BASE)
+        addr = s->brk;
+    else if (new > old && uvm_alloc(s->root, old, new - old, PTE_U | PTE_W | PTE_NX))
+        uvm_free(s->root, old, new - old), addr = s->brk;
+    else if (new < old)
+        uvm_free(s->root, new, old - new);
+    s->brk = addr;
+    mutex_unlock(&s->lock);
+    return (long)addr;
 }
 
 /* ---- the rest ---- */
 
 static long put_time(uint64_t ts, uint64_t ns, uint64_t unit) { return copy_out(ts, (uint64_t[2]){ns / 1000000000, ns % 1000000000 / unit}, 16); }
-static long sys_sleep(uint64_t req, bool absolute)
+static long sys_sleep(uint64_t req, uint64_t rem, bool absolute)
 {
     uint64_t t[2];
     if (copy_in(t, req, 16)) return -EFAULT;
     if (t[1] >= 1000000000 || t[0] >> 33) return -EINVAL;
-    uint64_t ns = t[0] * 1000000000 + t[1], now = now_ns();
-    if (absolute) ns = ns > now ? ns - now : 0;
-    if (ns) thread_sleep(ns);
-    return 0;
+    uint64_t ns = t[0] * 1000000000 + t[1], now = now_ns(), until = absolute ? ns : now + ns;
+    if (until <= now || thread_sleep_until(until, ATT_SIG | ATT_KILL) == TIMEDOUT) return 0;
+    now = now_ns(); /* a signal: how long was left is told, and the call is not made again by itself */
+    if (rem && !absolute) put_time(rem, until > now ? until - now : 0, 1);
+    return -EINTR;
 }
 static long sys_getrandom(uint64_t buf, uint64_t n)
 {
@@ -198,23 +209,6 @@ static long sys_rlimit(uint64_t resource, uint64_t old)
     if (resource == 7) lim[0] = lim[1] = 256; /* open files */
     return old ? copy_out(old, lim, 16) : 0;
 }
-static long sys_kill(Proc *p, uint64_t pid, uint64_t sig)
-{
-    if (pid && pid != (uint64_t)p->pid) return -ESRCH; /* only itself, so far */
-    if (sig > 64) return -EINVAL;
-    if (sig && sig != 17 && sig != 18 && sig != 23 && sig != 28 && !(p->sigign >> (sig - 1) & 1)) proc_exit((int)sig); /* no handlers yet: what is not ignored kills */
-    return 0;
-}
-static long sys_sigaction(Proc *p, uint64_t sig, uint64_t new, uint64_t old)
-{
-    uint64_t act[4] = {0}, bit = 1ull << ((sig - 1) & 63);
-    if (!sig || sig > 64) return -EINVAL;
-    act[0] = p->sigign & bit ? 1 : 0; /* SIG_IGN is the one disposition that is kept and honoured */
-    if (old && copy_out(old, act, sizeof act)) return -EFAULT;
-    if (new && copy_in(act, new, sizeof act)) return -EFAULT;
-    if (new) p->sigign = act[0] == 1 ? p->sigign | bit : p->sigign & ~bit;
-    return 0;
-}
 static long sys_sysinfo(uint64_t buf)
 {
     struct {
@@ -236,7 +230,8 @@ static long sys_affinity(uint64_t len, uint64_t umask)
 void syscall(Frame *f)
 {
     static atomic_ulong warned[8];
-    Proc *p = this_cpu()->cur->proc;
+    Thread *t = this_cpu()->cur;
+    Proc *p = t->proc;
     Space *s = p->space;
     const uint64_t arg[6] = {f->rdi, f->rsi, f->rdx, f->r10, f->r8, f->r9}, a = arg[0], b = arg[1], c = arg[2], d = arg[3], zero[18] = {0};
     uint64_t nr = f->rax;
@@ -247,25 +242,31 @@ void syscall(Frame *f)
     case 10: r = sys_mprotect(s, a, b, c); break;
     case 11: r = sys_munmap(s, a, b); break;
     case 12: r = sys_brk(s, a); break;
-    case 13: r = sys_sigaction(p, a, b, c); break;
-    case 14: r = c ? copy_out(c, zero, MIN(d, 8)) : 0; break;                  /* rt_sigprocmask: nothing is delivered, so nothing is blocked */
+    case 13: case 14: case 34: case 36: case 37: case 38: case 62: case 127: case 128: case 130: case 131: case 200: case 234:
+        r = sig_syscall(t, f, nr, arg);                                        /* signals and alarms */
+        break;
+    case 15:                                                                   /* rt_sigreturn: every register is the frame's, rax too */
+        sig_syscall(t, f, nr, arg);
+        if (atomic_load(&t->attention)) sig_deliver(f, -1);
+        return;
     case 24: thread_yield(), r = 0; break;                                     /* sched_yield */
     case 25: r = -ENOMEM; break;                                               /* mremap: the caller's other way is to map anew and copy */
     case 28:                                                                   /* madvise: 4, "don't need", promises zeroes */
         r = (a & (PAGE - 1)) || !urange(a, b) ? -EINVAL : 0;
         if (!r && c == 4) uvm_zero(s->root, a, UP(b, PAGE));
         break;
-    case 35: r = sys_sleep(a, false); break;                                   /* nanosleep */
-    case 39: case 186: r = p->pid; break;                                      /* getpid, gettid */
-    case 56: r = proc_fork(p, f, a, b, c, d, arg[4]); break;                   /* clone */
-    case 57: r = proc_fork(p, f, 0, 0, 0, 0, 0); break;                        /* fork */
-    case 58: r = proc_fork(p, f, 0x4100, 0, 0, 0, 0); break;                   /* vfork */
-    case 59: r = proc_exec(p, f, a, b, c); break;                              /* execve */
-    case 60: case 231: proc_exit((int)(a & 0xff) << 8);                        /* exit, exit_group */
+    case 35: r = sys_sleep(a, b, false); break;                                /* nanosleep */
+    case 39: r = p->pid; break;                                                /* getpid */
+    case 186: r = t->tid; break;                                               /* gettid */
+    case 56: r = proc_clone(f, a, b, c, d, arg[4]); break;                     /* clone */
+    case 57: r = proc_clone(f, 0, 0, 0, 0, 0); break;                          /* fork */
+    case 58: r = proc_clone(f, 0x4100, 0, 0, 0, 0); break;                     /* vfork */
+    case 59: r = proc_exec(f, a, b, c); break;                                 /* execve */
+    case 60: thread_die((int)(a & 0xff) << 8);                                 /* exit: this thread */
+    case 231: proc_exit((int)(a & 0xff) << 8);                                 /* exit_group: all of them */
     case 61:                                                                   /* wait4 */
         r = d && copy_out(d, zero, 144) ? -EFAULT : proc_wait4(p, (int)a, b, c);
         break;
-    case 62: r = sys_kill(p, a, b); break;
     case 63: r = sys_uname(a); break;
     case 96: r = a ? put_time(a, now_ns(), 1000) : 0; break;                   /* gettimeofday */
     case 97: r = sys_rlimit(a, b); break;                                      /* getrlimit */
@@ -275,16 +276,15 @@ void syscall(Frame *f)
     case 102: case 104: case 107: case 108: r = 0; break;                      /* getuid, getgid, geteuid, getegid: one user */
     case 105: case 106: case 113: case 114: case 116: case 117: case 119: r = 0; break; /* set*id, setgroups */
     case 109: r = proc_pgid(p, (int)a, (int)b); break;                         /* setpgid */
-    case 110: r = p->parent ? p->parent->pid : 0; break;                       /* getppid */
+    case 110: r = proc_ppid(p); break;                                         /* getppid */
     case 111: r = p->pgid; break;                                              /* getpgrp */
     case 112: r = p->sid = p->pgid = p->pid; break;                            /* setsid */
     case 115: r = 0; break;                                                    /* getgroups: none */
     case 121: r = proc_pgid(p, (int)a, -1); break;                             /* getpgid */
     case 124: r = p->sid; break;                                               /* getsid */
-    case 131: r = b ? copy_out(b, (uint64_t[3]){0, 2 /* disabled */, 0}, 24) : 0; break; /* sigaltstack */
-    case 157:                                                                  /* prctl: the process's name */
-        r = a == 15 ? copy_str(p->name, b, sizeof p->name) : a == 16 ? copy_out(b, p->name, sizeof p->name) : -EINVAL;
-        if (a == 15) p->name[sizeof p->name - 1] = 0, r = 0;
+    case 157:                                                                  /* prctl: the thread's name */
+        r = a == 15 ? copy_str(t->name, b, sizeof t->name) : a == 16 ? copy_out(b, t->name, sizeof t->name) : -EINVAL;
+        if (a == 15) t->name[sizeof t->name - 1] = 0, r = 0;
         break;
     case 158: r = sys_arch_prctl(a, b); break;
     case 160: r = 0; break;                                                    /* setrlimit */
@@ -292,16 +292,18 @@ void syscall(Frame *f)
         r = (long)(now_ns() / 1000000000);
         if (a && copy_out(a, &r, 8)) r = -EFAULT;
         break;
-    case 202: r = (b & 0x7f) == 1 ? 0 : -ENOSYS; break;                        /* futex: with one thread, a wake wakes nobody */
-    case 203: r = 0; break;                                                    /* sched_setaffinity: a process stays where it started */
+    case 202: r = futex(t, a, b, c, d, arg[4], arg[5]); break;
+    case 203: r = 0; break;                                                    /* sched_setaffinity: a thread stays where it started */
     case 204: r = sys_affinity(b, c); break;                                   /* sched_getaffinity: how many processors there are */
-    case 218: p->tid_addr = a, r = p->pid; break;                              /* set_tid_address */
+    case 218: t->tid_addr = a, r = t->tid; break;                              /* set_tid_address */
     case 228: r = a > 11 ? -EINVAL : put_time(b, now_ns(), 1); break;          /* clock_gettime: every clock is time since boot */
     case 229: r = a > 11 ? -EINVAL : b ? put_time(b, 1, 1) : 0; break;         /* clock_getres */
-    case 230: r = a > 11 ? -EINVAL : sys_sleep(c, b & 1); break;               /* clock_nanosleep */
-    case 234: r = sys_kill(p, b, c); break;                                    /* tgkill: the one thread */
+    case 230: r = a > 11 ? -EINVAL : sys_sleep(c, d, b & 1); break;            /* clock_nanosleep */
     case 273: r = 0; break;                                                    /* set_robust_list */
     case 302: r = a && a != (uint64_t)p->pid ? -ESRCH : sys_rlimit(b, d); break; /* prlimit64 */
+    case 309:                                                                  /* getcpu: where this thread runs, and stays */
+        r = (a && copy_out(a, &this_cpu()->id, 4)) || (b && copy_out(b, zero, 4)) ? -EFAULT : 0;
+        break;
     case 318: r = sys_getrandom(a, b); break;
     default:
         if (fs_syscall(p, nr, arg, &r)) break;
@@ -312,8 +314,7 @@ void syscall(Frame *f)
         r = -ENOSYS;
     }
     f->rax = (uint64_t)r;
-    /* A signal met on the way out, with nothing of the kernel's held. There are no handlers yet: one that is not ignored ends the process. */
-    uint64_t pending = p->sigpending & ~p->sigign;
-    p->sigpending = 0;
-    if (pending) proc_exit(__builtin_ctzl(pending) + 1);
+    /* A signal to take, the process's end to join in, or a call that a signal cut short: seen to on the way out, with
+       nothing of the kernel's held. */
+    if (atomic_load(&t->attention) || r == -ERESTART) sig_deliver(f, (long)nr);
 }

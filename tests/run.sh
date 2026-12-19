@@ -26,14 +26,15 @@ boot() { # NAME CMDLINE [WHEN KEYS]...: the log, firmware's screen controls out,
     : > "$b/$name.done"
     wait
     rm -f "$b/$name.in" "$b/$name.done"
-    sed 's/\x1b\[[0-9;=?]*[A-Za-z]//g; s/\r//g' "$b/$name.raw" | grep -a '^\[\|^panic\|^backtrace\|^ r' > "$b/$name.log"
+    sed 's/\x1b\[[0-9;=?]*[A-Za-z]//g; s/\r//g' "$b/$name.raw" | sed -n '/^\[ *[0-9.]*\] micros$/,$p' > "$b/$name.log"
 }
-said() { grep -aq "\\] $1" "$b/test.log"; }
-boot test "test tty $TEST_CMDLINE" 'tty: type a line' 'hello micros\n' 'tty: type keys' 'abc'
-grep -a -e '\] test' -e '\] glibc' -e '\] files' -e '\] procs: [oF]' -e '\] tty: ok' -e 'panic' -e 'backtrace' -A6 "$b/test.log" |
-    grep -av '\] proc \|\] sys: \|^--' | tail -n 40
-if [ "$status" -ne 1 ] || ! said 'tests: all passed$' || ! said 'glibc: hello from glibc, 2 arguments, PATH=/bin, sum 2088960, sqrt 21097.456, ' ||
-    ! said 'files: ok$' || ! said 'procs: ok$' || ! said 'tty: ok, a line and then the keys abc$'; then
+said() { grep -aq "^$1" "$b/test.log"; }           # a program
+ksaid() { grep -aq "^\\[[ 0-9.]*\\] $1" "$b/test.log"; } # the kernel, which says when
+boot test "test tty $TEST_CMDLINE" 'tty: type a line' 'hello micros\n' 'tty: type keys' 'abc' 'signals: type ^C' '\003'
+grep -a -e '\] test' -e '^glibc' -e '^files' -e '^procs: [oF]' -e '^threads' -e '^signals: [oF]' -e '^tty: ok' -e 'panic' -e 'backtrace' -A6 "$b/test.log" |
+    grep -av '\] proc \|^sys: \|^--' | tail -n 40
+if [ "$status" -ne 1 ] || ! ksaid 'tests: all passed$' || ! said 'glibc: hello from glibc, 2 arguments, PATH=/bin, sum 2088960, sqrt 21097.456, ' ||
+    ! said 'files: ok$' || ! said 'procs: ok$' || ! said 'threads: ok ' || ! said 'signals: ok$' || ! said 'tty: ok, a line and then the keys abc$'; then
     echo "FAIL (qemu status $status; the log: $b/test.log)"
     exit 1
 fi

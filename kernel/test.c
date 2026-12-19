@@ -299,7 +299,10 @@ static void test_user(void)
     atomic_store(&parked_go, true);
     for (int i = 0; i < N + 2; i++) thread_join(t[i]);
     CHECK(!proc_spawn("no such file", (const char *const[]){"x", nullptr}, -1));
-    if (cmdline_get("tty")) CHECK(run("tty", "typed by tests/run.sh") == 0); /* waits for someone to type */
+    if (cmdline_get("tty")) { /* these wait for someone to type */
+        CHECK(run("tty", "typed by tests/run.sh") == 0);
+        CHECK(run("signals", "tty") == 0);
+    }
     while (rounds < 5 && !settled) {
         CHECK(run("sys", "one") == 42 << 8);
         CHECK(run("glibc", "one") == 7 << 8);
@@ -320,8 +323,10 @@ static void test_user(void)
             if (ps[i]) CHECK(proc_wait(ps[i]) == 42 << 8);
         CHECK(run("files", "all") == 0); /* the file system, and everything it made removed again */
         CHECK(run("procs", "all") == 0); /* fork, exec, wait, pipes: some 60 more processes */
+        CHECK(run("threads", "all") == 0); /* pthreads: locks, condition variables, signals, and processes that end with threads running */
+        CHECK(run("signals", "all") == 0); /* handlers, masks, interrupted calls, timers, poll */
         thread_sleep(50000000);          /* the kernel buries the last orphan */
-        nprocs += 7 + (int)countof(faults) + N;
+        nprocs += 9 + (int)countof(faults) + N;
         uint64_t now = pmm_free_bytes();
         settled = rounds++ && now >= before;
         before = now;

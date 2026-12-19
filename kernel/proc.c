@@ -1,20 +1,21 @@
-/* Processes: an address space, open files, a working directory and one thread; made by fork, turned into another
-   program by exec, ended by exit or by a fault, and waited for by their parent. What a process asks for it gets at
-   once: memory is there when mmap or brk returns, and fork copies all of a process's memory there and then, which is
-   why a program that only wants to start another should use vfork or posix_spawn (which borrow the parent's memory
-   until the exec). The exception is the stack, which starts small and grows when touched.
-   Not here yet: more than one thread in a process, signals other than the fatal ones. */
+/* Processes: an address space, open files, a working directory, and threads that share them; made by fork, turned into
+   another program by exec, ended by exit, a signal or a fault, and waited for by their parent. What a process asks for
+   it gets at once: memory is there when mmap or brk returns, and fork copies all of a process's memory there and then,
+   which is why a program that only wants to start another should use vfork or posix_spawn (which borrow the parent's
+   memory until the exec). The exception is the stack, which starts small and grows when touched.
+   A thread is the scheduler's Thread with a user half; each stays on the processor it was started on. */
 #include "k.h"
 
 #define ARG_MAX (1 * MiB) /* argv's and envp's strings together */
-#define ALL (1 << 30)
 static Spin procs; /* who is whose child, and how each one ended */
 static Proc *all;
 static Proc *dead; /* ended and nobody's to wait for: the reaper's */
+static Thread *dead_threads; /* threads that ended before their process: the reaper's too, linked by pnext */
 static WaitQ dead_wait;
 static atomic_int next_pid = 1;
 extern char ucopy_fault[], ucopy_fixup[];
 
+static Thread *me(void) { return this_cpu()->cur; }
 static Proc *cur(void) { return this_cpu()->cur->proc; }
 
 uint64_t rand64(void)
@@ -84,36 +85,101 @@ static void bury(Proc *p) /* procs held; p has ended, or is about to with no mor
 }
 static void reap(Proc *p) /* off every list */
 {
-    thread_join(p->thread);
+    thread_join(p->last);
     kfree(p);
 }
 static void reaper(void *)
 {
     for (;;) {
         uint64_t f = spin_lock(&procs);
-        while (!dead) wq_sleep(&dead_wait, &procs);
+        while (!dead && !dead_threads) wq_sleep(&dead_wait, &procs);
         Proc *p = dead;
-        dead = p->sibling;
+        Thread *t = p ? nullptr : dead_threads;
+        if (p)
+            dead = p->sibling;
+        else
+            dead_threads = t->pnext;
         spin_unlock(&procs, f);
-        reap(p);
+        if (p) {
+            reap(p);
+            continue;
+        }
+        p = t->arg; /* a thread whose process lives on, or waits for just this before it ends */
+        thread_join(t);
+        f = spin_lock(&p->sig);
+        p->unreaped--;
+        wq_wake(&p->thread_wait, ALL);
+        spin_unlock(&p->sig, f);
     }
 }
 void proc_init(void) { thread_spawn(reaper, nullptr, "reaper", 0); }
 
+void proc_kill_threads(Proc *p, Thread *survivor, int status)
+{
+    if (p->exiting && !p->survivor) return; /* ending already: the first reason stands */
+    p->exiting = true, p->survivor = survivor;
+    if (!survivor) p->status = status;
+    for (Thread *o = p->threads; o; o = o->pnext)
+        if (o != survivor) thread_attention(o, ATT_KILL);
+}
 void proc_exit(int status)
 {
     Proc *p = cur();
+    uint64_t f = spin_lock(&p->sig);
+    proc_kill_threads(p, nullptr, status);
+    spin_unlock(&p->sig, f);
+    thread_die(status);
+}
+/* The calling thread ends. If others remain, that is all; the last one out ends the process with the status the
+   process was ended with, or else its own. */
+void thread_die(int status)
+{
+    Thread *t = me();
+    Proc *p = t->proc;
+    if (t->tid_addr) { /* pthread_join waits for this */
+        uint32_t zero = 0;
+        if (!copy_out(t->tid_addr, &zero, 4)) futex_wake(p->space, t->tid_addr, 1);
+    }
+    uint64_t f = spin_lock(&p->sig);
+    Thread **pp = &p->threads;
+    while (*pp != t) pp = &(*pp)->pnext;
+    *pp = t->pnext;
+    bool last = !--p->nthreads;
+    wq_wake(&p->thread_wait, ALL);
+    if (!last) {
+        p->unreaped++;
+        sig_retarget(p); /* what this thread was going to take is another's now */
+        spin_unlock(&p->sig, f);
+        thread_leave_user();
+        t->arg = p;
+        f = spin_lock(&procs);
+        t->pnext = dead_threads, dead_threads = t;
+        wq_wake(&dead_wait, 1);
+        spin_unlock(&procs, f);
+        thread_exit();
+    }
+    if (!p->exiting || p->survivor) p->status = status;
+    p->exiting = true, p->survivor = nullptr;
+    while (p->unreaped) wq_sleep(&p->thread_wait, &p->sig); /* so that whoever waits for the process finds all of it gone */
+    spin_unlock(&p->sig, f);
+    alarm_cancel(p);
     thread_leave_user();
     space_put(p->space), files_put(p->files), node_put(p->cwd);
-    uint64_t f = spin_lock(&procs);
+    f = spin_lock(&procs);
     for (Proc *c = p->children, *n; c; c = n) { /* its children are nobody's now */
         n = c->sibling;
         c->parent = nullptr, c->detached = true;
         if (c->exited) bury(c);
     }
     p->children = nullptr;
-    p->exited = true, p->status = status;
+    p->exited = true, p->last = t;
     wq_wake(&p->event, ALL);
+    if (p->parent && sig_child(p->parent, p)) { /* a parent that has said it will not wait */
+        Proc **cp = &p->parent->children;
+        while (*cp != p) cp = &(*cp)->sibling;
+        *cp = p->sibling;
+        p->parent = nullptr, p->detached = true;
+    }
     if (p->parent)
         wq_wake(&p->parent->child_wait, ALL);
     else if (p->detached)
@@ -154,7 +220,10 @@ long proc_wait4(Proc *p, long pid, uint64_t ustatus, uint64_t options)
             spin_unlock(&procs, f);
             return any ? 0 : -ECHILD;
         }
-        wq_sleep(&p->child_wait, &procs);
+        if (wq_wait(&p->child_wait, &procs, 0, ATT_SIG | ATT_KILL) == INTERRUPTED) {
+            spin_unlock(&procs, f);
+            return -ERESTART;
+        }
     }
 }
 long proc_pgid(Proc *p, int pid, int set)
@@ -169,6 +238,40 @@ long proc_pgid(Proc *p, int pid, int set)
     spin_unlock(&procs, f);
     return r;
 }
+int proc_ppid(Proc *p)
+{
+    uint64_t f = spin_lock(&procs);
+    int pid = p->parent ? p->parent->pid : 0;
+    spin_unlock(&procs, f);
+    return pid;
+}
+Node *proc_cwd(Proc *p)
+{
+    uint64_t f = spin_lock(&p->sig);
+    Node *n = node_ref(p->cwd);
+    spin_unlock(&p->sig, f);
+    return n;
+}
+/* kill(2): pid > 0 that process, 0 the sender's group, -1 everyone but the sender and process 1, below -1 that group.
+   Signal 0 only asks whether there is anyone. */
+long proc_kill(Proc *from, long pid, int tid, int sig)
+{
+    SigInfo info = {.code = tid ? -6 /* SI_TKILL */ : 0, .pid = from ? from->pid : 0};
+    long r = -ESRCH;
+    if (sig < 0 || sig > 64) return -EINVAL;
+    uint64_t f = spin_lock(&procs);
+    for (Proc *p = all; p; p = p->next) {
+        if (pid > 0 ? p->pid != pid : pid == -1 ? p == from || p->pid == 1 : p->pgid != (pid ? -pid : from ? from->pgid : 0)) continue;
+        if (p->exited) { /* a zombie is there to be asked about, and takes nothing */
+            if (r == -ESRCH && !tid) r = 0;
+            continue;
+        }
+        long one = sig ? sig_send(p, tid, sig, &info) : 0;
+        if (r) r = one;
+    }
+    spin_unlock(&procs, f);
+    return r;
+}
 
 bool proc_trap(Frame *f)
 {
@@ -179,13 +282,13 @@ bool proc_trap(Frame *f)
     uint64_t addr = f->vec == 14 ? rdcr2() : 0;
     if (f->vec == 14 && p) {
         Space *s = p->space;
-        if (!(f->err & 1) && addr < s->stack_lo && addr >= STACK_TOP - STACK_MAX) { /* nothing there, just below its stack: more stack */
-            uint64_t lo = DOWN(addr, STACK_STEP);
-            if (!uvm_alloc(s->root, lo, s->stack_lo - lo, PTE_U | PTE_W | PTE_NX)) {
-                s->stack_lo = lo;
-                return true;
-            }
+        uint64_t lo = atomic_load(&s->stack_lo), want = DOWN(addr, STACK_STEP);
+        if (!(f->err & 1) && addr < lo && addr >= STACK_TOP - STACK_MAX && /* nothing there, just below its stack: more stack */
+            !uvm_alloc(s->root, want, lo - want, PTE_U | PTE_W | PTE_NX)) {
+            while (want < lo && !atomic_compare_exchange_weak(&s->stack_lo, &lo, want)) {}
+            return true;
         }
+        if (!(f->err & 1) && uvm_resolve(s->root, addr)) return true; /* another of its threads put memory there meanwhile */
         if (!(f->cs & 3) && f->rip == (uint64_t)ucopy_fault) { /* the kernel, copying for it: the system call fails instead */
             f->rip = (uint64_t)ucopy_fixup;
             return true;
@@ -193,6 +296,7 @@ bool proc_trap(Frame *f)
     }
     if (!(f->cs & 3)) return false;
     int sig = sigs[f->vec] ? sigs[f->vec] : 11;
+    if (sig_fault(sig, f->vec == 14 ? (f->err & 1 ? 2 : 1) : 0x80 /* SI_KERNEL */, addr)) return true; /* its own handler's to deal with */
     kprintf("proc %d (%s): %s at %lx", p->pid, p->name, what[f->vec] ? what[f->vec] : "exception", f->rip);
     if (f->vec == 14) kprintf(", address %lx", addr);
     kprintf(": killed, signal %d\n", sig);
@@ -279,7 +383,7 @@ static uint64_t stack_build(Space *s, const char *path, const Args *a, uint64_t 
     }
     memcpy(w, aux, sizeof aux);
     s->stack_lo = STACK_TOP - size;
-    bool ok = !uvm_alloc(s->root, s->stack_lo, size, PTE_U | PTE_W | PTE_NX) && !uvm_write(s->root, base, img, total);
+    bool ok = !uvm_alloc(s->root, STACK_TOP - size, size, PTE_U | PTE_W | PTE_NX) && !uvm_write(s->root, base, img, total);
     kfree(img);
     return ok ? base : 0; /* 16-aligned, as a program expects at its start */
 }
@@ -336,10 +440,26 @@ static long image(Proc *p, char *path /* PATH_MAX bytes */, Args *a, Space **spa
     }
 }
 
-static void user_start(void *arg)
+static void user_start(void *arg) /* a new thread's kernel half: into its program with the registers it was made with */
 {
+    Frame f = *(Frame *)arg;
+    kfree(arg);
     irq_off();
-    user_enter(&((Proc *)arg)->start);
+    if (atomic_load(&me()->attention)) sig_deliver(&f, -1); /* killed or signalled before it ever ran */
+    user_enter(&f);
+}
+static Thread *user_thread(Proc *p, const Frame *start, const char *name, int cpu) /* not started, and not yet among p's threads */
+{
+    Frame *f = kmalloc(sizeof *f);
+    Thread *t = f ? thread_create(user_start, f, name, cpu, p) : nullptr;
+    if (!t) kfree(f);
+    if (t) *f = *start;
+    return t;
+}
+static void user_thread_drop(Thread *t)
+{
+    kfree(t->arg);
+    thread_drop(t);
 }
 Proc *proc_spawn(const char *path, const char *const argv[], int cpu)
 {
@@ -347,6 +467,8 @@ Proc *proc_spawn(const char *path, const char *const argv[], int cpu)
     Proc *p = kzalloc(sizeof *p);
     char *full = kmalloc(PATH_MAX);
     Args a = {.buf = kmalloc(16 * KiB), .cap = 16 * KiB};
+    Thread *t = nullptr;
+    Frame start;
     bool ok = p && full && a.buf && strlen(path) < PATH_MAX - 8;
     for (int e = 0; ok && e < 2; e++)
         for (const char *const *v = e ? envp : argv; ok && *v; v++, e ? a.envc++ : a.argc++)
@@ -357,7 +479,7 @@ Proc *proc_spawn(const char *path, const char *const argv[], int cpu)
         ksnprintf(full, PATH_MAX, "%s%s", bare ? "/bin/" : "", path);
         p->pid = p->pgid = p->sid = atomic_fetch_add(&next_pid, 1), p->umask = 022;
         p->cwd = fs_root();
-        ok = (p->files = files_new()) && !image(p, full, &a, &p->space, &p->start, p->name) && (p->thread = thread_create(user_start, p, p->name, cpu, p));
+        ok = (p->files = files_new()) && !image(p, full, &a, &p->space, &start, p->name) && (t = user_thread(p, &start, p->name, cpu));
         if (!ok) {
             if (p->space) space_put(p->space);
             if (p->files) files_put(p->files);
@@ -369,60 +491,90 @@ Proc *proc_spawn(const char *path, const char *const argv[], int cpu)
         kfree(p);
         return nullptr;
     }
+    t->tid = p->pid, p->threads = t, p->nthreads = 1;
+    tty_foreground(p->pgid); /* what the kernel starts has the terminal */
     uint64_t f = spin_lock(&procs);
     list(p);
     spin_unlock(&procs, f);
-    thread_start(p->thread);
+    thread_start(t);
     return p;
 }
 
-/* clone(2), as far as it makes a process: fork (the child gets a copy of everything) and vfork (it runs in the
-   parent's memory, and the parent waits, until it execs or exits). */
-long proc_fork(Proc *p, Frame *f, uint64_t flags, uint64_t stack, uint64_t ptid, uint64_t ctid, uint64_t tls)
+/* clone(2). With CLONE_THREAD, another thread of the caller's process, on the next processor round. Without, a new
+   process: a copy of everything (fork), or one that runs in the caller's memory while the caller waits for it to exec
+   or exit (vfork). */
+long proc_clone(Frame *f, uint64_t flags, uint64_t stack, uint64_t ptid, uint64_t ctid, uint64_t tls)
 {
-    enum { VM = 0x100, FILES = 0x400, VFORK = 0x4000, THREAD = 0x10000, SETTLS = 0x80000, PARENT_SETTID = 0x100000,
+    enum { VM = 0x100, FILES = 0x400, SIGHAND = 0x800, VFORK = 0x4000, THREAD = 0x10000, SETTLS = 0x80000, PARENT_SETTID = 0x100000,
            CHILD_CLEARTID = 0x200000, CHILD_SETTID = 0x1000000 };
-    if ((flags & THREAD) || ((flags & VM) && !(flags & VFORK))) return -ENOSYS; /* threads: not yet */
-    Proc *c = kzalloc(sizeof *c);
-    if (!c) return -ENOMEM;
-    *c = (Proc){.pid = atomic_fetch_add(&next_pid, 1), .pgid = p->pgid, .sid = p->sid, .umask = p->umask, .sigign = p->sigign, .start = *f, .parent = p};
-    memcpy(c->name, p->name, sizeof c->name);
-    c->start.rax = 0; /* what fork returns in the child */
-    if (stack) c->start.rsp = stack;
-    if (flags & VM)
-        atomic_fetch_add(&p->space->refs, 1), c->space = p->space;
-    else
-        c->space = space_clone(p->space);
-    if (c->space) c->files = flags & FILES ? files_ref(p->files) : files_copy(p->files);
-    /* A child in the parent's memory stays on the parent's processor: that is where the memory's translations are kept right. */
-    if (c->files) c->thread = thread_create(user_start, c, c->name, flags & VM ? (int)this_cpu()->id : -1, c);
-    Thread *t = c->thread;
-    if (!t) {
-        if (c->files) files_put(c->files);
-        if (c->space) space_put(c->space);
-        kfree(c);
-        return -ENOMEM;
+    Thread *t = me(), *n;
+    Proc *p = t->proc, *c = nullptr;
+    Frame start = *f;
+    uint64_t fl;
+    start.rax = 0; /* what the call returns in the new thread */
+    if (stack) start.rsp = stack;
+    if ((flags & THREAD) && (flags & (VM | SIGHAND)) != (VM | SIGHAND)) return -EINVAL;
+    int id = atomic_fetch_add(&next_pid, 1);
+    if (flags & THREAD) {
+        if (!(n = user_thread(p, &start, t->name, -1))) return -ENOMEM;
+    } else {
+        if (!(c = kzalloc(sizeof *c))) return -ENOMEM;
+        c->pid = id, c->pgid = p->pgid, c->sid = p->sid, c->umask = p->umask, c->parent = p;
+        memcpy(c->name, p->name, sizeof c->name);
+        if (flags & VM)
+            atomic_fetch_add(&p->space->refs, 1), c->space = p->space;
+        else {
+            mutex_lock(&p->space->lock); /* nothing is mapped or unmapped under the copy */
+            c->space = space_clone(p->space);
+            mutex_unlock(&p->space->lock);
+        }
+        if (c->space) c->files = flags & FILES ? files_ref(p->files) : files_copy(p->files);
+        /* A child that borrows our memory while we sleep starts where the memory's translations already are. */
+        n = c->files ? user_thread(c, &start, c->name, flags & VFORK ? (int)this_cpu()->id : -1) : nullptr;
+        if (!n) {
+            if (c->files) files_put(c->files);
+            if (c->space) space_put(c->space);
+            kfree(c);
+            return -ENOMEM;
+        }
+        c->cwd = proc_cwd(p);
+        c->threads = n, c->nthreads = 1;
+        fl = spin_lock(&p->sig);
+        memcpy(c->act, p->act, sizeof c->act);
+        spin_unlock(&p->sig, fl);
     }
-    c->cwd = node_ref(p->cwd);
-    c->tid_addr = flags & CHILD_CLEARTID ? ctid : 0;
-    t->fsbase = flags & SETTLS ? tls : rdmsr(MSR_FS_BASE), t->gsbase = rdmsr(MSR_KERNEL_GS_BASE);
-    uint64_t fl = irq_save();
-    xsave(t->xsave); /* the vector and floating-point registers as they are now */
+    n->tid = id, n->tid_addr = flags & CHILD_CLEARTID ? ctid : 0;
+    n->sigmask = t->sigmask;
+    if (!(flags & VM)) n->alt_sp = t->alt_sp, n->alt_size = t->alt_size, n->alt_flags = t->alt_flags;
+    n->fsbase = flags & SETTLS ? tls : rdmsr(MSR_FS_BASE), n->gsbase = rdmsr(MSR_KERNEL_GS_BASE);
+    fl = irq_save();
+    xsave(n->xsave); /* the vector and floating-point registers as they are now */
     irq_restore(fl);
-    int pid = c->pid;
-    if (flags & PARENT_SETTID) copy_out(ptid, &pid, 4);
-    if (flags & CHILD_SETTID) flags & VM ? (void)copy_out(ctid, &pid, 4) : (void)uvm_write(c->space->root, ctid, &pid, 4);
+    if (flags & PARENT_SETTID) copy_out(ptid, &id, 4);
+    if (flags & CHILD_SETTID) flags & VM ? (void)copy_out(ctid, &id, 4) : (void)uvm_write(c->space->root, ctid, &id, 4);
+    if (!c) {
+        fl = spin_lock(&p->sig);
+        bool dying = p->exiting;
+        if (!dying) n->pnext = p->threads, p->threads = n, p->nthreads++;
+        spin_unlock(&p->sig, fl);
+        if (dying) { /* the process is ending under us: no new thread, and we are about to find out why */
+            user_thread_drop(n);
+            return -EAGAIN;
+        }
+        thread_start(n);
+        return id;
+    }
     fl = spin_lock(&procs);
     c->sibling = p->children, p->children = c;
     list(c);
     spin_unlock(&procs, fl);
-    thread_start(t);
+    thread_start(n);
     if (flags & VFORK) {
-        fl = spin_lock(&procs);
-        while (!c->exec_done && !c->exited) wq_sleep(&c->event, &procs); /* c stays ours to look at: only we can wait for it */
+        fl = spin_lock(&procs); /* c stays ours to look at: only our process can wait for it */
+        while (!c->exec_done && !c->exited && wq_wait(&c->event, &procs, 0, ATT_KILL) != INTERRUPTED) {}
         spin_unlock(&procs, fl);
     }
-    return pid;
+    return id;
 }
 
 static long args_in(Args *a, uint64_t uvec, int *count) /* a vector of strings in the process's memory */
@@ -436,8 +588,10 @@ static long args_in(Args *a, uint64_t uvec, int *count) /* a vector of strings i
     }
     return 0;
 }
-long proc_exec(Proc *p, Frame *f, uint64_t upath, uint64_t uargv, uint64_t uenvp)
+long proc_exec(Frame *f, uint64_t upath, uint64_t uargv, uint64_t uenvp)
 {
+    Thread *t = me();
+    Proc *p = t->proc;
     char *path = kmalloc(PATH_MAX), name[16];
     Args a = {.buf = kmalloc(ARG_MAX), .cap = ARG_MAX};
     Space *s = nullptr, *old = p->space;
@@ -448,11 +602,20 @@ long proc_exec(Proc *p, Frame *f, uint64_t upath, uint64_t uargv, uint64_t uenvp
     if (!r) r = image(p, path, &a, &s, &start, name);
     kfree(path), kfree(a.buf);
     if (r) return r;
-    /* From here there is no old program to return an error to. */
-    Thread *t = this_cpu()->cur;
-    uint64_t fl = irq_save();
+    /* From here there is no old program to return an error to. Its other threads go first. */
+    uint64_t fl = spin_lock(&p->sig);
+    if (!p->exiting) proc_kill_threads(p, t, 0);
+    while (p->survivor == t && (p->nthreads > 1 || p->unreaped)) wq_sleep(&p->thread_wait, &p->sig);
+    bool ours = p->survivor == t || !p->exiting;
+    if (ours) p->exiting = false, p->survivor = nullptr;
+    spin_unlock(&p->sig, fl);
+    if (!ours) { /* the process was ended, or another thread's exec got there first */
+        space_put(s);
+        thread_die(0);
+    }
+    fl = irq_save();
     p->space = s;
-    wrcr3(s->root);
+    user_root_set(s->root);
     memset(t->xsave, 0, xsave_size), *(uint32_t *)((char *)t->xsave + 24) = 0x1f80; /* registers as a new program finds them */
     xrstor(t->xsave), this_cpu()->fpu = t;
     wrmsr(MSR_FS_BASE, 0), wrmsr(MSR_KERNEL_GS_BASE, 0);
@@ -460,7 +623,8 @@ long proc_exec(Proc *p, Frame *f, uint64_t upath, uint64_t uargv, uint64_t uenvp
     space_put(old);
     files_exec(p->files);
     memcpy(p->name, name, sizeof name), memcpy(t->name, name, sizeof name);
-    p->tid_addr = 0;
+    t->tid = p->pid, t->tid_addr = 0; /* whichever thread it was, it is the process now */
+    sig_exec(p, t);
     fl = spin_lock(&procs);
     p->exec_done = true; /* a vfork parent has its memory to itself again */
     wq_wake(&p->event, ALL);

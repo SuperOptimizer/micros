@@ -87,9 +87,19 @@ static void user_switch(Cpu *c, Thread *prev, Thread *next)
         if (c->fpu != next) xrstor(next->xsave), c->fpu = next;
         wrmsr(MSR_FS_BASE, next->fsbase), wrmsr(MSR_KERNEL_GS_BASE, next->gsbase);
         uint64_t root = next->proc->space->root;
-        if ((rdcr3() & PTE_ADDR) != root) wrcr3(root);
+        if (c->user_root != root) user_root_set(root);
     }
     if (next->stack) c->kstack = c->tss.rsp[0] = (uint64_t)next->stack + STACK_SIZE; /* where it enters the kernel from user mode */
+}
+/* A process's threads run on several processors, so a change to its address space has to reach every processor that
+   may hold its translations: those whose user_root it is (vm.c). The order matters: the root is announced, with a
+   store that nothing passes, before it is loaded, so whoever changed a mapping and then did not find us here changed
+   it before we loaded anything. */
+void user_root_set(uint64_t root)
+{
+    Cpu *c = this_cpu();
+    atomic_store(&c->user_root, root);
+    wrcr3(root ? root : kernel_cr3);
 }
 void thread_leave_user(void)
 {
@@ -97,7 +107,7 @@ void thread_leave_user(void)
     Cpu *c = this_cpu();
     c->cur->proc = nullptr;
     if (c->fpu == c->cur) c->fpu = nullptr; /* a later thread may get this one's memory, and must not pass for it */
-    wrcr3(kernel_cr3);
+    user_root_set(0);
     irq_restore(f);
 }
 
@@ -111,8 +121,8 @@ void sched(void)
     while (c->sleepers && c->sleepers->wake_ns <= now) {
         Thread *t = c->sleepers;
         c->sleepers = t->next;
-        t->state = RUNNABLE;
-        rq_push(c, t);
+        t->state = RUNNABLE, t->timed = false, t->why = TIMEDOUT;
+        if (t != prev) rq_push(c, t); /* prev, whose time came before it had even left, is queued just below */
     }
     if (prev->state == RUNNABLE && prev != c->idle) rq_push(c, prev);
     Thread *next = c->rq_head;
@@ -171,6 +181,12 @@ Thread *thread_create(void (*fn)(void *), void *arg, const char *name, int cpu, 
     t->sp = (uint64_t)sp;
     return t;
 }
+void thread_drop(Thread *t)
+{
+    stack_put(t->stack);
+    kfree(t->xsave);
+    kfree(t);
+}
 void thread_start(Thread *t)
 {
     uint64_t f = spin_lock(&t->cpu->lock);
@@ -207,52 +223,111 @@ void thread_yield(void)
     sched();
     irq_restore(f);
 }
+/* t, blocked on c, among c's sleepers by its wake time; and out again (c->lock held) */
+static void sleepers_add(Cpu *c, Thread *t, uint64_t wake_ns)
+{
+    Thread **p = &c->sleepers;
+    t->wake_ns = wake_ns, t->timed = true;
+    while (*p && (*p)->wake_ns <= wake_ns) p = &(*p)->next;
+    t->next = *p, *p = t;
+}
+static void sleepers_del(Cpu *c, Thread *t)
+{
+    Thread **p = &c->sleepers;
+    while (*p != t) p = &(*p)->next;
+    *p = t->next, t->timed = false;
+}
+/* a blocked thread goes on (c->lock held): at once if its processor has not left it yet, through the run queue if it has */
+static void resume(Cpu *c, Thread *t, int why)
+{
+    if (t->timed) sleepers_del(c, t);
+    t->why = (uint8_t)why;
+    if (t->on_cpu)
+        t->state = RUNNABLE;
+    else
+        enqueue(c, t);
+}
 void thread_sleep(uint64_t ns)
 {
     uint64_t f = irq_save();
     Cpu *c = this_cpu();
-    Thread *t = c->cur, **p = &c->sleepers;
     spin_acquire(&c->lock);
-    t->wake_ns = now_ns() + ns, t->state = BLOCKED;
-    while (*p && (*p)->wake_ns <= t->wake_ns) p = &(*p)->next;
-    t->next = *p, *p = t;
+    c->cur->state = BLOCKED, c->cur->intr = 0;
+    sleepers_add(c, c->cur, now_ns() + ns);
     spin_release(&c->lock);
     sched();
     irq_restore(f);
 }
+int thread_sleep_until(uint64_t deadline_ns, unsigned intr)
+{
+    Spin l = {0};
+    WaitQ q = {0};
+    uint64_t f = spin_lock(&l);
+    int why = wq_wait(&q, &l, deadline_ns, intr);
+    spin_unlock(&l, f);
+    return why;
+}
 
-/* Waiting for something another thread or an interrupt handler will do. The waker may run between our release of l and
-   our switch away: it then finds us BLOCKED but still on_cpu, marks us RUNNABLE without queueing us, and sched() sees
-   that and keeps us. Both sides decide under our processor's lock, so a wake-up is never lost. */
-void wq_sleep(WaitQ *q, Spin *l)
+/* Waiting for something another thread or an interrupt handler will do, for a time to come, or for one of the things
+   in `intr` to need the thread's attention (a signal, the end of its process), whichever is first. The waker may run
+   between our release of l and our switch away: it then finds us BLOCKED but still on_cpu, marks us RUNNABLE without
+   queueing us, and sched() sees that and keeps us. All sides decide under our processor's lock, so nothing is lost.
+   A thread that the time or a signal brought back is still on q, and takes itself off; if a waker got to it first,
+   it was woken, whatever else happened. */
+int wq_wait(WaitQ *q, Spin *l, uint64_t deadline_ns, unsigned intr)
 {
     Thread *t = this_cpu()->cur;
-    spin_acquire(&t->cpu->lock);
-    t->state = BLOCKED;
-    spin_release(&t->cpu->lock);
-    t->next = nullptr;
+    Cpu *c = t->cpu;
+    spin_acquire(&c->lock);
+    if (intr & atomic_load(&t->attention)) { /* looked at under the lock thread_attention takes after setting it */
+        spin_release(&c->lock);
+        return INTERRUPTED;
+    }
+    t->state = BLOCKED, t->why = WOKEN, t->intr = (uint8_t)intr;
+    if (deadline_ns) sleepers_add(c, t, deadline_ns);
+    spin_release(&c->lock);
+    t->wnext = nullptr, t->wq = q;
     if (q->tail)
-        q->tail->next = t;
+        q->tail->wnext = t;
     else
         q->head = t;
     q->tail = t;
     spin_release(l);
     sched();
     spin_acquire(l);
+    if (!t->wq) return WOKEN;
+    for (Thread **p = &q->head, *prev = nullptr; *p; prev = *p, p = &(*p)->wnext)
+        if (*p == t) {
+            *p = t->wnext;
+            if (q->tail == t) q->tail = prev;
+            break;
+        }
+    t->wq = nullptr;
+    return t->why;
 }
+void wq_sleep(WaitQ *q, Spin *l) { wq_wait(q, l, 0, 0); }
 void wq_wake(WaitQ *q, int n)
 {
     for (Thread *t; n-- > 0 && (t = q->head);) {
-        q->head = t->next;
+        q->head = t->wnext;
         if (!q->head) q->tail = nullptr;
+        t->wq = nullptr;
         Cpu *c = t->cpu;
         uint64_t f = spin_lock(&c->lock);
-        if (t->on_cpu)
-            t->state = RUNNABLE;
-        else
-            enqueue(c, t);
+        if (t->state == BLOCKED) resume(c, t, WOKEN); /* else the time or a signal has it running already */
         spin_unlock(&c->lock, f);
     }
+}
+void thread_attention(Thread *t, unsigned bits)
+{
+    Cpu *c = t->cpu;
+    atomic_fetch_or(&t->attention, bits);
+    uint64_t f = spin_lock(&c->lock);
+    if (t->state == BLOCKED && (t->intr & bits))
+        resume(c, t, INTERRUPTED);
+    else if (t->on_cpu && c != this_cpu())
+        lapic_ipi(c->apic_id, VEC_RESCHED); /* if it is in its program, this brings it through the kernel, which looks (trap.c) */
+    spin_unlock(&c->lock, f);
 }
 
 void mutex_lock(Mutex *m)

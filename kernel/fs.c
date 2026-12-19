@@ -182,7 +182,7 @@ static Node *resolve(Proc *p, uint64_t dirfd, uint64_t upath, bool follow, char 
     if ((*err = copy_str(path, upath, PATH_MAX)) >= 0) {
         File *f = *path == '/' || (int)dirfd == AT_FDCWD ? nullptr : fd_get(p, dirfd);
         if (*path == '/' || (int)dirfd == AT_FDCWD)
-            at = node_ref(p->cwd);
+            at = proc_cwd(p);
         else if (f && f->node)
             at = node_ref(f->node);
         if (f) file_put(f);
@@ -328,14 +328,30 @@ typedef struct {
     int readers, writers; /* open ends */
     WaitQ rwait, wwait;
 } Pipe;
-#define ALL (1 << 30)
+/* What poll(2) waits for is any change in anything it can ask about: whoever changes such a thing says so here, and
+   every poller looks again. Crude, and never wrong. */
+static atomic_ulong poll_gen;
+static Spin poll_lock;
+static WaitQ poll_wait;
+void poll_notify(void)
+{
+    atomic_fetch_add(&poll_gen, 1);
+    uint64_t f = spin_lock(&poll_lock);
+    wq_wake(&poll_wait, ALL);
+    spin_unlock(&poll_lock, f);
+}
+
 static long pipe_read(File *f, uint64_t buf, uint64_t n, uint64_t)
 {
     Pipe *p = f->priv;
     long r = 0;
     if (!n) return 0;
     uint64_t fl = spin_lock(&p->lock);
-    while (!p->len && p->writers && !(f->flags & O_NONBLOCK)) wq_sleep(&p->rwait, &p->lock);
+    while (!p->len && p->writers && !(f->flags & O_NONBLOCK))
+        if (wq_wait(&p->rwait, &p->lock, 0, ATT_SIG | ATT_KILL) == INTERRUPTED) {
+            spin_unlock(&p->lock, fl);
+            return -ERESTART;
+        }
     if (p->len) {
         /* Copied under the lock: a fault in the process's buffer is fixed up or grows its stack without sleeping. */
         uint32_t c = (uint32_t)MIN(n, p->len), c1 = MIN(c, PIPE_SIZE - p->head);
@@ -344,6 +360,7 @@ static long pipe_read(File *f, uint64_t buf, uint64_t n, uint64_t)
         else {
             p->head = (p->head + c) % PIPE_SIZE, p->len -= c, r = c;
             wq_wake(&p->wwait, ALL);
+            poll_notify();
         }
     } else if (p->writers)
         r = -EAGAIN;
@@ -362,8 +379,8 @@ static long pipe_write(File *f, uint64_t buf, uint64_t n, uint64_t)
         else if (!room || (n <= PAGE && room < n)) { /* up to a page goes in whole or not at all */
             if (f->flags & O_NONBLOCK)
                 err = -EAGAIN;
-            else
-                wq_sleep(&p->wwait, &p->lock);
+            else if (wq_wait(&p->wwait, &p->lock, 0, ATT_SIG | ATT_KILL) == INTERRUPTED)
+                err = -ERESTART;
         } else {
             uint32_t c = MIN(room, want), tail = (p->head + p->len) % PIPE_SIZE, c1 = MIN(c, PIPE_SIZE - tail);
             if (copy_in(p->buf + tail, buf + done, c1) || copy_in(p->buf, buf + done + c1, c - c1))
@@ -371,12 +388,23 @@ static long pipe_write(File *f, uint64_t buf, uint64_t n, uint64_t)
             else {
                 p->len += c, done += c;
                 wq_wake(&p->rwait, ALL);
+                poll_notify();
             }
         }
     }
     spin_unlock(&p->lock, fl);
-    if (err == -EPIPE) this_cpu()->cur->proc->sigpending |= 1 << 12; /* SIGPIPE: not acted on here, where the file is still held */
+    Thread *t = this_cpu()->cur;
+    if (err == -EPIPE) sig_send(t->proc, t->tid, 13 /* SIGPIPE */, nullptr); /* acted on as the call returns, with the file let go */
     return done ? (long)done : err;
+}
+static uint32_t pipe_poll(File *f)
+{
+    Pipe *p = f->priv;
+    uint64_t fl = spin_lock(&p->lock);
+    uint32_t m = (f->flags & O_ACCMODE) == O_WRONLY ? (PIPE_SIZE - p->len >= PAGE ? POLLOUT : 0) | (p->readers ? 0 : POLLERR)
+                                                    : (p->len ? POLLIN : 0) | (p->writers ? 0 : POLLHUP);
+    spin_unlock(&p->lock, fl);
+    return m;
 }
 static void pipe_close(File *f)
 {
@@ -385,9 +413,10 @@ static void pipe_close(File *f)
     bool last = !((f->flags & O_ACCMODE) == O_WRONLY ? --p->writers + p->readers : --p->readers + p->writers);
     wq_wake(&p->rwait, ALL), wq_wake(&p->wwait, ALL);
     spin_unlock(&p->lock, fl);
+    poll_notify();
     if (last) page_free(V2P(p->buf), 4), kfree(p);
 }
-static const FileOps pipe_ops = {.read = pipe_read, .write = pipe_write, .close = pipe_close};
+static const FileOps pipe_ops = {.read = pipe_read, .write = pipe_write, .close = pipe_close, .poll = pipe_poll};
 
 static File *file_new(const FileOps *ops, uint32_t flags, Node *n /* its reference becomes the file's */)
 {
@@ -815,8 +844,10 @@ static long sys_chdir(Proc *p, Node *n /* its reference is taken */)
         node_put(n);
         return -ENOTDIR;
     }
+    uint64_t f = spin_lock(&p->sig);
     Node *old = p->cwd;
     p->cwd = n;
+    spin_unlock(&p->sig, f);
     node_put(old);
     return 0;
 }
@@ -827,8 +858,9 @@ static long sys_getcwd(Proc *p, uint64_t ubuf, uint64_t cap)
     long r = path ? 0 : -ENOMEM;
     if (r) return r;
     path[at] = 0;
+    Node *cwd = proc_cwd(p);
     mutex_lock(&tree);
-    for (Node *n = p->cwd; n != root && !r; n = n->parent) { /* each directory's name is in its parent */
+    for (Node *n = cwd; n != root && !r; n = n->parent) { /* each directory's name is in its parent */
         Ent *e = n->parent ? n->parent->ents : nullptr;
         while (e && e->node != n) e = e->next;
         if (!e || at < (uint64_t)e->len + 1)
@@ -837,6 +869,7 @@ static long sys_getcwd(Proc *p, uint64_t ubuf, uint64_t cap)
             at -= e->len, memcpy(path + at, e->name, e->len), path[--at] = '/';
     }
     mutex_unlock(&tree);
+    node_put(cwd);
     if (!r && !path[at]) path[--at] = '/';
     if (!r) r = PATH_MAX - at > cap ? -ERANGE : copy_out(ubuf, path + at, PATH_MAX - at) ? -EFAULT : (long)(PATH_MAX - at);
     kfree(path);
@@ -935,14 +968,104 @@ static long sys_statfs(uint64_t ubuf)
     return copy_out(ubuf, s, sizeof s);
 }
 
+/* poll(2)'s loop over what the caller asked about: how many are ready, once any is or the time has come. */
+typedef struct {
+    int32_t fd;
+    uint16_t events, revents;
+} PollFd;
+static long poll_wait_for(Proc *p, PollFd *fds, uint64_t n, uint64_t deadline /* 0: for ever; 1: not at all */)
+{
+    for (;;) {
+        uint64_t gen = atomic_load(&poll_gen);
+        long ready = 0;
+        for (uint64_t i = 0; i < n; i++) {
+            File *f = fds[i].fd < 0 ? nullptr : fd_get(p, (uint64_t)fds[i].fd);
+            uint32_t m = f ? (f->ops->poll ? f->ops->poll(f) : POLLIN | POLLOUT) : fds[i].fd < 0 ? 0 : POLLNVAL;
+            if (m & POLLIN) m |= 0x40; /* and under the names for "normal" data, which is all there is */
+            if (m & POLLOUT) m |= 0x100;
+            if (f) file_put(f);
+            ready += (fds[i].revents = (uint16_t)(m & (fds[i].events | POLLERR | POLLHUP | POLLNVAL))) != 0;
+        }
+        if (ready || deadline == 1) return ready;
+        uint64_t fl = spin_lock(&poll_lock);
+        int why = atomic_load(&poll_gen) != gen ? WOKEN : wq_wait(&poll_wait, &poll_lock, deadline, ATT_SIG | ATT_KILL);
+        spin_unlock(&poll_lock, fl);
+        if (why != WOKEN) return why == TIMEDOUT ? 0 : -EINTR;
+    }
+}
+static uint64_t poll_deadline(uint64_t ns) { return ns ? now_ns() + ns : 1; }
+/* poll and ppoll: uts a timespec or null (ms then counts, negative for ever); umask: signals blocked meanwhile */
+static long sys_poll(Proc *p, uint64_t ufds, uint64_t n, long ms, uint64_t uts, uint64_t umask, uint64_t masksize)
+{
+    Thread *t = this_cpu()->cur;
+    uint64_t ts[2], deadline = ms < 0 ? 0 : poll_deadline((uint64_t)ms * 1000000);
+    if (n > 4 * NFD) return -EINVAL;
+    if (uts && copy_in(ts, uts, 16)) return -EFAULT;
+    if (uts) deadline = poll_deadline(ts[0] * 1000000000 + ts[1]);
+    PollFd *fds = kmalloc(n * sizeof *fds + 8);
+    long r = !fds ? -ENOMEM : copy_in(fds, ufds, n * sizeof *fds);
+    if (!r) r = sig_mask_swap(t, umask, masksize);
+    if (!r) {
+        r = poll_wait_for(p, fds, n, deadline);
+        sig_mask_back(t, r == -EINTR);
+        if (r >= 0 && copy_out(ufds, fds, n * sizeof *fds)) r = -EFAULT;
+    }
+    kfree(fds);
+    return r;
+}
+/* select and pselect6, by way of poll: three sets of bits in, the same three out with only the ready ones left */
+static long sys_select(Proc *p, uint64_t n, const uint64_t uset[3], uint64_t deadline, uint64_t umask, uint64_t masksize)
+{
+    static const uint16_t want[3] = {POLLIN, POLLOUT, POLLPRI}, got[3] = {POLLIN | POLLHUP | POLLERR, POLLOUT | POLLERR, POLLPRI};
+    Thread *t = this_cpu()->cur;
+    uint64_t set[3][NFD / 64] = {0}, bytes = UP(n, 64) / 8;
+    PollFd *fds = n <= NFD ? kmalloc(NFD * sizeof *fds) : nullptr;
+    uint64_t nf = 0;
+    long r = n > NFD ? -EINVAL : !fds ? -ENOMEM : 0;
+    for (int s = 0; s < 3 && !r; s++)
+        if (uset[s]) r = copy_in(set[s], uset[s], bytes);
+    for (uint64_t fd = 0; fd < n && !r; fd++) {
+        uint16_t ev = 0;
+        for (int s = 0; s < 3; s++)
+            if (set[s][fd / 64] >> fd % 64 & 1) ev |= want[s];
+        if (ev) fds[nf++] = (PollFd){(int32_t)fd, ev, 0};
+    }
+    if (!r) r = sig_mask_swap(t, umask, masksize);
+    if (!r) {
+        r = poll_wait_for(p, fds, nf, deadline);
+        sig_mask_back(t, r == -EINTR);
+    }
+    if (r >= 0) {
+        memset(set, 0, sizeof set);
+        r = 0;
+        for (uint64_t i = 0; i < nf && r >= 0; i++) {
+            if (fds[i].revents & POLLNVAL) r = -EBADF;
+            for (int s = 0; s < 3 && r >= 0; s++)
+                if ((fds[i].events & want[s]) && (fds[i].revents & got[s])) set[s][fds[i].fd / 64] |= 1ull << fds[i].fd % 64, r++;
+        }
+        for (int s = 0; s < 3 && r >= 0; s++)
+            if (uset[s] && copy_out(uset[s], set[s], bytes)) r = -EFAULT;
+    }
+    kfree(fds);
+    return r;
+}
+
 bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
 {
     const uint64_t cwd = (uint64_t)AT_FDCWD;
+    uint64_t t[2] = {0}, m[2] = {0};
     uint32_t mode;
     long err;
     File *f;
     Node *n;
     switch (nr) {
+    case 7: *r = sys_poll(p, a[0], a[1], (int)a[2], 0, 0, 0); break;
+    case 271: *r = sys_poll(p, a[0], a[1], -1, a[2], a[3], a[4]); break; /* ppoll */
+    case 23:  /* select: the time in seconds and microseconds */
+    case 270: /* pselect6: in seconds and nanoseconds, and a pointer to a mask's address and size */
+        *r = (a[4] && copy_in(t, a[4], 16)) || (nr == 270 && a[5] && copy_in(m, a[5], 16)) ? -EFAULT :
+             sys_select(p, a[0], &a[1], a[4] ? poll_deadline(t[0] * 1000000000 + t[1] * (nr == 23 ? 1000 : 1)) : 0, m[0], m[1]);
+        break;
     case 0: *r = rw(p, a[0], a[1], a[2], false, nullptr); break;
     case 1: *r = rw(p, a[0], a[1], a[2], true, nullptr); break;
     case 2: *r = sys_open(p, cwd, a[0], a[1], a[2]); break;

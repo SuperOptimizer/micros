@@ -235,14 +235,35 @@ static bool split(uint64_t *e)
     *e = pa | PTE_P | PTE_W | PTE_U;
     return true;
 }
-static void flush_user(uint64_t root, uint64_t va, uint64_t len)
+/* A range of one address space out of the translation caches: this processor's, and every other's that has the space
+   loaded (a process's threads run on several, and a processor keeps the last space it ran through kernel threads).
+   A processor that loads the space after we looked has announced it first (user_root_set), and so reads the tables as
+   they are now. */
+typedef struct {
+    uint64_t root, va, len;
+} URange;
+static void flush_user_here(void *arg)
 {
-    /* A process runs on one processor (sched.c), so only this one can hold its translations. */
-    if ((rdcr3() & PTE_ADDR) != root) return;
-    if (len > FLUSH_PAGES * PAGE)
+    URange *r = arg;
+    if (this_cpu()->user_root != r->root) return;
+    if (r->len > FLUSH_PAGES * PAGE)
         wrcr3(rdcr3());
     else
-        for (uint64_t off = 0; off < len; off += PAGE) invlpg(va + off);
+        for (uint64_t off = 0; off < r->len; off += PAGE) invlpg(r->va + off);
+}
+static void flush_user(uint64_t root, uint64_t va, uint64_t len)
+{
+    URange r = {root, va, len};
+    uint64_t f = irq_save();
+    Cpu *me = this_cpu();
+    flush_user_here(&r);
+    irq_restore(f);
+    atomic_thread_fence(memory_order_seq_cst); /* our changes to the tables are out before we read who has them */
+    for (int i = 0; i < ncpu; i++)
+        if (cpus[i] != me && atomic_load(&cpus[i]->user_root) == root) {
+            smp_call(flush_user_here, &r);
+            break;
+        }
 }
 
 /* Zeroed memory at [va, va + len): 2 MiB pages wherever the range and free memory allow, 4 KiB ones for the rest;
@@ -284,9 +305,20 @@ enum { FREE, PROTECT, ZERO };
 /* Every page in [va, va + len) that is there: freed, given `flags`, or zeroed. */
 static void uvm_each(uint64_t root, uint64_t va, uint64_t len, int op, uint64_t flags)
 {
+    /* Pages taken out of the tables are not free until no processor can still reach them through a cached
+       translation: they wait here, physical address and order, and go back to the allocator after the flush. */
+    uint64_t gone[128];
+    unsigned ngone = 0;
     uint64_t *r = P2V(root), f = spin_lock(&lock), start = va, end = va + len;
     while (va < end) {
         int level;
+        if (ngone == countof(gone)) {
+            spin_unlock(&lock, f);
+            flush_user(root, start, va - start);
+            while (ngone) ngone--, page_free(gone[ngone] & PTE_ADDR, (unsigned)(gone[ngone] & 0xff));
+            start = va;
+            f = spin_lock(&lock);
+        }
         uint64_t *e = leaf(r, va, &level);
         if (!e) {
             va = NEXT(va, level);
@@ -311,13 +343,14 @@ static void uvm_each(uint64_t root, uint64_t va, uint64_t len, int op, uint64_t 
         if (op == PROTECT)
             *e = (*e & (PTE_ADDR | PTE_PS)) | flags | PTE_P;
         else {
-            page_free(*e & PTE_ADDR, 9 * (unsigned)level);
+            gone[ngone++] = (*e & PTE_ADDR & ~(SIZE(level) - 1)) | 9 * (unsigned)level;
             *e = 0;
         }
         va += SIZE(level);
     }
     spin_unlock(&lock, f);
-    if (op != ZERO) flush_user(root, start, len);
+    if (op != ZERO) flush_user(root, start, end - start);
+    while (ngone) ngone--, page_free(gone[ngone] & PTE_ADDR, (unsigned)(gone[ngone] & 0xff));
 }
 void uvm_free(uint64_t root, uint64_t va, uint64_t len) { uvm_each(root, va, len, FREE, 0); }
 void uvm_protect(uint64_t root, uint64_t va, uint64_t len, uint64_t flags) { uvm_each(root, va, len, PROTECT, flags); }

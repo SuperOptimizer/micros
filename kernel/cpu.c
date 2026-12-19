@@ -4,7 +4,8 @@
 Cpu *cpus[MAX_CPUS];
 int ncpu;
 uint32_t cpu_features;
-uint32_t xsave_size;
+uint32_t xsave_size, mxcsr_mask;
+uint64_t xsave_features;
 void syscall_entry(void);
 
 #define IST_SIZE (16 * KiB)
@@ -79,9 +80,16 @@ void cpu_init(Cpu *c)
     wrcr4(cr4 & ~(1ull << 7));          /* PGE off and on: every TLB entry gone, so the new PAT holds */
     wrcr4(cr4);
     cpuid(0xd, 0, r);
-    xsetbv(0, (r[0] | (uint64_t)r[3] << 32) & 0xe7); /* x87, SSE, AVX and AVX-512 state, where the processor has them */
+    xsave_features = (r[0] | (uint64_t)r[3] << 32) & 0xe7; /* x87, SSE, AVX and AVX-512 state, where the processor has them */
+    xsetbv(0, xsave_features);
     cpuid(0xd, 0, r);
     xsave_size = r[1]; /* for what is enabled now */
+    if (c->id == 0) {
+        static uint8_t fx[512] __attribute__((aligned(16)));
+        __asm__ volatile("fxsave64 %0" : "=m"(fx));
+        memcpy(&mxcsr_mask, fx + 28, 4);
+        if (!mxcsr_mask) mxcsr_mask = 0xffbf;
+    }
     /* system calls: `syscall` to syscall_entry with our segments; `sysret`'s are 0x18 and 0x20, the user ones above */
     wrmsr(MSR_STAR, (uint64_t)0x10 << 48 | (uint64_t)0x08 << 32);
     wrmsr(MSR_LSTAR, (uint64_t)syscall_entry);

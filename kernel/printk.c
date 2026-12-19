@@ -9,10 +9,10 @@ typedef struct {
     size_t n, cap;
 } Out;
 
-static void console_putc(char c)
+static void console_putc(char c, bool ours)
 {
-    static bool mid; /* inside a line: each one starts with the time since boot */
-    if (!mid && c != '\n') {
+    static bool mid; /* inside a line: each of the kernel's own starts with the time since boot */
+    if (ours && !mid && c != '\n') {
         char t[24];
         uint64_t us = now_ns() / 1000;
         int n = ksnprintf(t, sizeof t, "[%4lu.%06lu] ", us / 1000000, us % 1000000);
@@ -25,7 +25,7 @@ static void console_putc(char c)
 static void put(Out *o, char c)
 {
     if (!o->buf)
-        console_putc(c);
+        console_putc(c, true);
     else if (o->n + 1 < o->cap)
         o->buf[o->n] = c;
     o->n++;
@@ -90,7 +90,7 @@ static void vfmt(Out *o, const char *f, va_list ap)
 void console_write(const char *s, size_t n)
 {
     uint64_t f = spin_lock(&print_lock);
-    for (size_t i = 0; i < n; i++) console_putc(s[i]);
+    for (size_t i = 0; i < n; i++) console_putc(s[i], false); /* as the program wrote it */
     spin_unlock(&print_lock, f);
 }
 void kvprintf(const char *fmt, va_list ap)

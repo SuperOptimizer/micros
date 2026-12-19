@@ -1,0 +1,457 @@
+/* Signals, as Linux's programs expect them. A signal is sent to a process (any thread that does not block it takes
+   it) or to one thread; it waits as a bit until a thread that may take it is on its way back into its program, and
+   there it is acted on: ignored, the end of the process, or a call of the program's handler, for which the thread's
+   registers are put on its own stack in the layout Linux uses (a handler may read and change them) and come back
+   through rt_sigreturn. A sleep that a signal may end returns early for it; the system call then fails with EINTR, or
+   is made again when the handler asked for that (SA_RESTART) or when there turned out to be nothing to run.
+   Stopping and continuing a process (SIGSTOP, ^Z) is not here: those signals do nothing unless they are caught. */
+#include "k.h"
+
+enum { SIG_DFL = 0, SIG_IGN = 1 };
+enum { SA_NOCLDWAIT = 2, SA_RESTORER = 0x04000000, SA_ONSTACK = 0x08000000, SA_RESTART = 0x10000000, SA_NODEFER = 0x40000000, SA_RESETHAND = 0x80000000 };
+enum { SIGILL = 4, SIGTRAP = 5, SIGBUS = 7, SIGFPE = 8, SIGKILL = 9, SIGSEGV = 11, SIGALRM = 14, SIGCHLD = 17, SIGCONT = 18, SIGSTOP = 19,
+       SIGTSTP = 20, SIGTTIN = 21, SIGTTOU = 22, SIGURG = 23, SIGWINCH = 28 };
+#define BIT(sig)    (1ull << ((sig) - 1))
+#define UNBLOCKABLE (BIT(SIGKILL) | BIT(SIGSTOP))
+#define FAULTS      (BIT(SIGILL) | BIT(SIGTRAP) | BIT(SIGBUS) | BIT(SIGFPE) | BIT(SIGSEGV))
+/* what does nothing unless the program says otherwise */
+#define DFL_IGNORE  (BIT(SIGCHLD) | BIT(SIGURG) | BIT(SIGWINCH) | BIT(SIGCONT) | BIT(SIGSTOP) | BIT(SIGTSTP) | BIT(SIGTTIN) | BIT(SIGTTOU))
+
+static bool ignored(Proc *p, int sig)
+{
+    uint64_t h = p->act[sig - 1].handler;
+    return h == SIG_IGN || (h == SIG_DFL && (DFL_IGNORE & BIT(sig)));
+}
+/* p->sig held: t's attention is on a signal exactly when one it does not block is pending */
+static void recalc(Proc *p, Thread *t)
+{
+    if ((t->sigpending | p->sigpending) & ~t->sigmask) {
+        if (!(atomic_load(&t->attention) & ATT_SIG)) thread_attention(t, ATT_SIG);
+    } else
+        atomic_fetch_and(&t->attention, ~ATT_SIG);
+}
+void sig_retarget(Proc *p)
+{
+    for (Thread *t = p->threads; t; t = t->pnext) recalc(p, t);
+}
+/* p->sig held */
+static void set_mask(Proc *p, Thread *t, uint64_t mask)
+{
+    uint64_t old = t->sigmask;
+    t->sigmask = mask & ~UNBLOCKABLE;
+    if (p->sigpending & t->sigmask & ~old)
+        sig_retarget(p); /* what this thread now blocks, another may take */
+    else
+        recalc(p, t);
+}
+
+long sig_send(Proc *p, int tid, int sig, const SigInfo *info)
+{
+    uint64_t bit = BIT(sig), f = spin_lock(&p->sig);
+    Thread *t = p->threads;
+    long r = 0;
+    if (tid)
+        while (t && t->tid != tid) t = t->pnext;
+    if (!t)
+        r = tid ? -ESRCH : 0; /* a process with no thread left is past signals */
+    else if (sig == SIGKILL)
+        proc_kill_threads(p, nullptr, SIGKILL);
+    else if (tid) {
+        if (!ignored(p, sig) || (t->sigmask & bit)) t->sigpending |= bit, recalc(p, t); /* what is blocked may be wanted by the time it is not */
+    } else {
+        while (t && (t->sigmask & bit)) t = t->pnext; /* someone to take it now */
+        if (!t || !ignored(p, sig)) {
+            p->sigpending |= bit, p->info[sig - 1] = info ? *info : (SigInfo){0};
+            if (t) recalc(p, t);
+        }
+    }
+    spin_unlock(&p->sig, f);
+    return r;
+}
+bool sig_child(Proc *parent, Proc *child)
+{
+    uint64_t f = spin_lock(&parent->sig);
+    SigAct a = parent->act[SIGCHLD - 1];
+    spin_unlock(&parent->sig, f);
+    bool killed = child->status & 0x7f;
+    if (a.handler != SIG_IGN)
+        sig_send(parent, 0, SIGCHLD, &(SigInfo){.code = killed ? 2 : 1, .pid = child->pid, .val = (uint64_t)(killed ? child->status & 0x7f : child->status >> 8)});
+    return a.handler == SIG_IGN || (a.flags & SA_NOCLDWAIT);
+}
+bool sig_fault(int sig, int code, uint64_t addr)
+{
+    Thread *t = this_cpu()->cur;
+    Proc *p = t->proc;
+    uint64_t f = spin_lock(&p->sig);
+    bool caught = p->act[sig - 1].handler > SIG_IGN && !(t->sigmask & BIT(sig)); /* blocked or not caught: the fault is the end */
+    if (caught) {
+        t->sigpending |= BIT(sig), t->fault = (SigInfo){.code = code, .val = addr};
+        atomic_fetch_or(&t->attention, ATT_SIG); /* seen on the way out of this very exception */
+    }
+    spin_unlock(&p->sig, f);
+    return caught;
+}
+void sig_exec(Proc *p, Thread *t)
+{
+    uint64_t f = spin_lock(&p->sig);
+    for (int i = 0; i < 64; i++)
+        if (p->act[i].handler > SIG_IGN) p->act[i] = (SigAct){0};
+    t->alt_sp = t->alt_size = 0, t->alt_flags = 0;
+    spin_unlock(&p->sig, f);
+}
+
+/* ---- a handler's call and its return ---- */
+
+typedef struct {
+    uint64_t r8, r9, r10, r11, r12, r13, r14, r15, rdi, rsi, rbp, rbx, rdx, rax, rcx, rsp, rip, rflags;
+    uint16_t cs, gs, fs, ss;
+    uint64_t err, trapno, oldmask, cr2, fpstate, reserved[8];
+} SigContext;
+typedef struct { /* Linux's rt_sigframe: where the handler returns to, a ucontext, a siginfo */
+    uint64_t restorer;
+    uint64_t flags, link, ss_sp;
+    int32_t ss_flags, pad;
+    uint64_t ss_size;
+    SigContext mc;
+    uint64_t mask;
+    int32_t info[32];
+} SigFrame;
+static_assert(sizeof(SigContext) == 256 && sizeof(SigFrame) == 440 && offsetof(SigFrame, mc) == 48 && offsetof(SigFrame, info) == 312);
+#define FLAGS_USER 0x50dd5ull /* the flags a program may set: the arithmetic ones, trap, direction, resume, alignment check */
+
+static bool on_altstack(Thread *t, uint64_t sp) { return t->alt_size && sp - t->alt_sp - 1 < t->alt_size; }
+/* A saved register image that came back from a program made safe to load: a bit it must not have would fault here. */
+static void fp_sanitize(uint8_t *x)
+{
+    uint32_t mxcsr;
+    uint64_t have;
+    memcpy(&mxcsr, x + 24, 4), memcpy(&have, x + 512, 8);
+    mxcsr &= mxcsr_mask, have &= xsave_features;
+    memcpy(x + 24, &mxcsr, 4), memcpy(x + 512, &have, 8);
+    memset(x + 520, 0, 56);
+}
+static void fp_reset(Thread *t) /* as a new program finds them */
+{
+    uint64_t f = irq_save();
+    memset(t->xsave, 0, xsave_size), *(uint32_t *)((char *)t->xsave + 24) = 0x1f80;
+    xrstor(t->xsave), this_cpu()->fpu = t;
+    irq_restore(f);
+}
+/* The thread's registers onto its stack, and the thread into the handler. False: there was no stack to put them on. */
+static bool frame_push(Thread *t, Frame *f, int sig, const SigInfo *info, const SigAct *act)
+{
+    Proc *p = t->proc;
+    bool fault = (FAULTS & BIT(sig)) && info->code > 0;
+    uint64_t sp = f->rsp - 128; /* past what the program may keep below its stack pointer */
+    if ((act->flags & SA_ONSTACK) && t->alt_size && !on_altstack(t, f->rsp)) sp = t->alt_sp + t->alt_size;
+    uint64_t fp = DOWN(sp - (xsave_size + 4), 64), at = DOWN(fp - sizeof(SigFrame), 16) - 8; /* as after a call instruction */
+    uint32_t sw[12] = {0x46505853, xsave_size + 4, (uint32_t)xsave_features, (uint32_t)(xsave_features >> 32), xsave_size}, end = 0x46505845;
+    uint64_t fl = spin_lock(&p->sig), mask = t->restore_mask ? t->sigsaved : t->sigmask;
+    spin_unlock(&p->sig, fl);
+    SigFrame fr = {
+        .restorer = act->flags & SA_RESTORER ? act->restorer : 0,
+        .flags = 3, /* the register image is there in full, and ss is in the context */
+        .ss_sp = t->alt_sp, .ss_flags = !t->alt_size ? 2 : on_altstack(t, f->rsp) ? 1 : 0, .ss_size = t->alt_size,
+        .mc = {f->r8, f->r9, f->r10, f->r11, f->r12, f->r13, f->r14, f->r15, f->rdi, f->rsi, f->rbp, f->rbx, f->rdx, f->rax, f->rcx, f->rsp, f->rip,
+               f->rflags, (uint16_t)f->cs, 0, 0, (uint16_t)f->ss, fault ? f->err : 0, fault ? f->vec : 0, mask, fault ? info->val : 0, fp, {0}},
+        .mask = mask,
+        .info = {sig, 0, info->code},
+    };
+    if (sig == SIGCHLD)
+        fr.info[4] = info->pid, fr.info[6] = (int32_t)info->val;
+    else if (fault)
+        memcpy(&fr.info[4], &info->val, 8);
+    else
+        fr.info[4] = info->pid;
+    fl = irq_save();
+    xsave(t->xsave); /* the vector and floating-point registers as the program left them; nothing in the kernel changes them */
+    irq_restore(fl);
+    if (act->handler >= USER_END || copy_out(fp, t->xsave, xsave_size) || copy_out(fp + 464, sw, sizeof sw) || copy_out(fp + xsave_size, &end, 4) ||
+        copy_out(at, &fr, sizeof fr))
+        return false;
+    fl = spin_lock(&p->sig);
+    t->restore_mask = false;
+    set_mask(p, t, mask | act->mask | (act->flags & SA_NODEFER ? 0 : BIT(sig)));
+    spin_unlock(&p->sig, fl);
+    f->rdi = (uint64_t)sig, f->rsi = at + offsetof(SigFrame, info), f->rdx = at + offsetof(SigFrame, flags), f->rax = 0;
+    f->rsp = at, f->rip = act->handler, f->cs = 0x23, f->ss = 0x1b;
+    f->rflags &= ~0x40500ull; /* direction, trap, alignment check */
+    fp_reset(t);
+    return true;
+}
+static long sig_return(Thread *t, Frame *f)
+{
+    Proc *p = t->proc;
+    SigFrame fr;
+    bool ok = !copy_in(&fr, f->rsp - 8, sizeof fr) && fr.mc.rip < USER_END; /* the handler's `ret` took the first word */
+    if (ok && fr.mc.fpstate) {
+        uint64_t fl = irq_save(); /* no switch away between the copy and the load: a switch would save over the copy */
+        if ((ok = !copy_in(t->xsave, fr.mc.fpstate, xsave_size))) fp_sanitize(t->xsave);
+        if (ok) xrstor(t->xsave), this_cpu()->fpu = t;
+        irq_restore(fl);
+        if (!ok) fp_reset(t);
+    }
+    if (!ok) {
+        kprintf("proc %d (%s): no signal frame to return through at %lx: killed, signal %d\n", p->pid, p->name, f->rsp, SIGSEGV);
+        proc_exit(SIGSEGV);
+    }
+    const SigContext *m = &fr.mc;
+    f->r8 = m->r8, f->r9 = m->r9, f->r10 = m->r10, f->r11 = m->r11, f->r12 = m->r12, f->r13 = m->r13, f->r14 = m->r14, f->r15 = m->r15;
+    f->rdi = m->rdi, f->rsi = m->rsi, f->rbp = m->rbp, f->rbx = m->rbx, f->rdx = m->rdx, f->rax = m->rax, f->rcx = m->rcx;
+    f->rsp = m->rsp, f->rip = m->rip, f->rflags = (m->rflags & FLAGS_USER) | 0x202, f->cs = 0x23, f->ss = 0x1b;
+    uint64_t fl = spin_lock(&p->sig);
+    t->restore_mask = false;
+    set_mask(p, t, fr.mask);
+    spin_unlock(&p->sig, fl);
+    return 0;
+}
+
+void sig_deliver(Frame *f, long nr)
+{
+    Thread *t = this_cpu()->cur;
+    Proc *p = t->proc;
+    for (;;) {
+        irq_off(); /* from the last look until the thread is back in its program, where an interrupt brings it here again */
+        if (!atomic_load(&t->attention)) break;
+        irq_on();
+        uint64_t fl = spin_lock(&p->sig);
+        if (p->exiting && p->survivor != t) {
+            spin_unlock(&p->sig, fl);
+            thread_die(0);
+        }
+        atomic_fetch_and(&t->attention, ~ATT_KILL);
+        uint64_t pend = (t->sigpending | p->sigpending) & ~t->sigmask, own = pend & t->sigpending & FAULTS;
+        if (!pend) {
+            if (t->restore_mask) /* sigsuspend and its like, and no handler ran: back to the mask it had, and look again */
+                t->restore_mask = false, set_mask(p, t, t->sigsaved);
+            else
+                atomic_fetch_and(&t->attention, ~ATT_SIG);
+            spin_unlock(&p->sig, fl);
+            continue;
+        }
+        int sig = __builtin_ctzl(own ? own : pend) + 1; /* its own instruction's fault before anything else */
+        SigInfo info = {.code = -6 /* sent to this thread */};
+        if (t->sigpending & BIT(sig)) {
+            t->sigpending &= ~BIT(sig);
+            if (own) info = t->fault;
+        } else
+            p->sigpending &= ~BIT(sig), info = p->info[sig - 1];
+        SigAct act = p->act[sig - 1];
+        bool skip = ignored(p, sig);
+        if ((act.flags & SA_RESETHAND) && act.handler > SIG_IGN) p->act[sig - 1].handler = SIG_DFL;
+        spin_unlock(&p->sig, fl);
+        if (skip) continue;
+        if (act.handler == SIG_DFL) proc_exit(sig);
+        if (nr >= 0 && (long)f->rax == -ERESTART) { /* the call the signal cut short: again after the handler, or failed */
+            if (act.flags & SA_RESTART)
+                f->rax = (uint64_t)nr, f->rip -= 2;
+            else
+                f->rax = (uint64_t)-EINTR;
+        }
+        nr = -1;
+        if (!frame_push(t, f, sig, &info, &act)) {
+            kprintf("proc %d (%s): no stack for the handler of signal %d at %lx: killed, signal %d\n", p->pid, p->name, sig, f->rsp, SIGSEGV);
+            proc_exit(SIGSEGV);
+        }
+    }
+    if (nr >= 0 && (long)f->rax == -ERESTART) f->rax = (uint64_t)nr, f->rip -= 2; /* nothing ran: the call as if never interrupted */
+}
+
+/* ---- alarms ---- */
+
+static Spin alarms;
+static Proc *alarm_list; /* those with one set */
+static WaitQ alarm_wait;
+static void alarmd(void *)
+{
+    irq_off();
+    spin_acquire(&alarms);
+    for (;;) {
+        uint64_t now = now_ns(), next = 0;
+        for (Proc **pp = &alarm_list, *p; (p = *pp);) {
+            if (p->alarm_ns <= now) {
+                sig_send(p, 0, SIGALRM, &(SigInfo){.code = 0x80});
+                if (!p->alarm_every) {
+                    *pp = p->alarm_next, p->alarm_ns = 0;
+                    continue;
+                }
+                p->alarm_ns = MAX(p->alarm_ns + p->alarm_every, now + 1);
+            }
+            if (!next || p->alarm_ns < next) next = p->alarm_ns;
+            pp = &p->alarm_next;
+        }
+        wq_wait(&alarm_wait, &alarms, next, 0);
+    }
+}
+/* SIGALRM for p in ns nanoseconds, and every `every` after that; ns 0: none. Returns how long the one before had left. */
+static uint64_t alarm_set(Proc *p, uint64_t ns, uint64_t every, uint64_t *was_every)
+{
+    static atomic_bool started;
+    if (ns && !atomic_exchange(&started, true)) thread_spawn(alarmd, nullptr, "alarm", 0);
+    uint64_t f = spin_lock(&alarms), now = now_ns(), left = p->alarm_ns ? MAX(p->alarm_ns, now + 1) - now : 0;
+    if (was_every) *was_every = p->alarm_ns ? p->alarm_every : 0;
+    for (Proc **pp = &alarm_list; *pp; pp = &(*pp)->alarm_next)
+        if (*pp == p) {
+            *pp = p->alarm_next;
+            break;
+        }
+    p->alarm_ns = ns ? now + ns : 0, p->alarm_every = every;
+    if (ns) p->alarm_next = alarm_list, alarm_list = p;
+    wq_wake(&alarm_wait, 1);
+    spin_unlock(&alarms, f);
+    return left;
+}
+void alarm_cancel(Proc *p)
+{
+    if (p->alarm_ns) alarm_set(p, 0, 0, nullptr);
+}
+
+/* ---- system calls ---- */
+
+long sig_mask_swap(Thread *t, uint64_t umask, uint64_t size)
+{
+    uint64_t m;
+    if (!umask) return 0;
+    if (size != 8) return -EINVAL;
+    if (copy_in(&m, umask, 8)) return -EFAULT;
+    uint64_t f = spin_lock(&t->proc->sig);
+    t->sigsaved = t->sigmask, t->restore_mask = true;
+    set_mask(t->proc, t, m);
+    spin_unlock(&t->proc->sig, f);
+    return 0;
+}
+void sig_mask_back(Thread *t, bool interrupted)
+{
+    if (!t->restore_mask || interrupted) return; /* interrupted: the handler runs under the temporary mask's signal, then sig_deliver puts it back */
+    uint64_t f = spin_lock(&t->proc->sig);
+    t->restore_mask = false;
+    set_mask(t->proc, t, t->sigsaved);
+    spin_unlock(&t->proc->sig, f);
+}
+static long sys_sigaction(Proc *p, uint64_t sig, uint64_t new, uint64_t old, uint64_t size)
+{
+    SigAct a, was;
+    if (!sig || sig > 64 || size != 8) return -EINVAL;
+    if (new && (sig == SIGKILL || sig == SIGSTOP)) return -EINVAL;
+    if (new && copy_in(&a, new, sizeof a)) return -EFAULT;
+    uint64_t f = spin_lock(&p->sig);
+    was = p->act[sig - 1];
+    if (new) {
+        p->act[sig - 1] = a;
+        if (ignored(p, (int)sig)) { /* what was waiting to be taken is dropped with it */
+            p->sigpending &= ~BIT(sig);
+            for (Thread *t = p->threads; t; t = t->pnext) t->sigpending &= ~BIT(sig);
+            sig_retarget(p);
+        }
+    }
+    spin_unlock(&p->sig, f);
+    return old && copy_out(old, &was, sizeof was) ? -EFAULT : 0;
+}
+static long sys_sigprocmask(Thread *t, uint64_t how, uint64_t new, uint64_t old, uint64_t size)
+{
+    uint64_t was = t->sigmask, m;
+    if (size != 8) return -EINVAL;
+    if (new) {
+        if (copy_in(&m, new, 8)) return -EFAULT;
+        if (how > 2) return -EINVAL;
+        uint64_t f = spin_lock(&t->proc->sig);
+        set_mask(t->proc, t, how == 0 ? was | m : how == 1 ? was & ~m : m);
+        spin_unlock(&t->proc->sig, f);
+    }
+    return old && copy_out(old, &was, 8) ? -EFAULT : 0;
+}
+/* sigtimedwait: one of `set`, which the caller has blocked, taken without any handler. */
+static long sys_sigtimedwait(Thread *t, uint64_t uset, uint64_t uinfo, uint64_t uts, uint64_t size)
+{
+    Proc *p = t->proc;
+    uint64_t set, ts[2], deadline = 0;
+    int why = WOKEN;
+    if (size != 8) return -EINVAL;
+    if (copy_in(&set, uset, 8) || (uts && copy_in(ts, uts, 16))) return -EFAULT;
+    if (uts) deadline = now_ns() + ts[0] * 1000000000 + ts[1];
+    set &= ~UNBLOCKABLE;
+    for (bool waited = false;; waited = true) {
+        uint64_t f = spin_lock(&p->sig), pend = (t->sigpending | p->sigpending) & set, mask = t->sigmask;
+        int sig = pend ? __builtin_ctzl(pend) + 1 : 0;
+        SigInfo info = {.code = -6};
+        if (sig && (t->sigpending & BIT(sig)))
+            t->sigpending &= ~BIT(sig);
+        else if (sig)
+            p->sigpending &= ~BIT(sig), info = p->info[sig - 1];
+        if (sig) recalc(p, t);
+        bool wait = !sig && !waited && !(uts && deadline <= now_ns());
+        if (wait) set_mask(p, t, mask & ~set); /* unblocked while we sleep, so that their arrival ends the sleep */
+        spin_unlock(&p->sig, f);
+        if (sig) {
+            int32_t out[32] = {sig, 0, info.code, 0, info.pid, 0, (int32_t)info.val};
+            return uinfo && copy_out(uinfo, out, sizeof out) ? -EFAULT : sig;
+        }
+        if (!wait) return why == INTERRUPTED ? -EINTR : -EAGAIN; /* a signal outside the set, which a handler is owed; or the time */
+        why = thread_sleep_until(deadline, ATT_SIG | ATT_KILL);
+        f = spin_lock(&p->sig);
+        set_mask(p, t, mask);
+        spin_unlock(&p->sig, f);
+    }
+}
+static long sys_sigaltstack(Thread *t, uint64_t new, uint64_t old, uint64_t sp)
+{
+    struct {
+        uint64_t sp;
+        int32_t flags, pad;
+        uint64_t size;
+    } s = {t->alt_sp, !t->alt_size ? 2 : on_altstack(t, sp) ? 1 : 0, 0, t->alt_size}, n;
+    if (new) {
+        if (copy_in(&n, new, sizeof n)) return -EFAULT;
+        if (on_altstack(t, sp)) return -EPERM;
+        if (!(n.flags & 2) && n.size < 2048) return -ENOMEM;
+        t->alt_sp = n.sp, t->alt_size = n.flags & 2 ? 0 : n.size, t->alt_flags = (uint32_t)n.flags;
+    }
+    return old && copy_out(old, &s, sizeof s) ? -EFAULT : 0;
+}
+static long sys_itimer(Proc *p, uint64_t which, uint64_t new, uint64_t old)
+{
+    uint64_t v[4] = {0}, left, every; /* interval then value, each seconds and microseconds */
+    if (which) return -EINVAL;        /* the real-time one only */
+    if (new && copy_in(v, new, sizeof v)) return -EFAULT;
+    if (new)
+        left = alarm_set(p, v[2] * 1000000000 + v[3] * 1000, v[0] * 1000000000 + v[1] * 1000, &every);
+    else {
+        uint64_t f = spin_lock(&alarms), now = now_ns();
+        left = p->alarm_ns ? MAX(p->alarm_ns, now + 1) - now : 0, every = left ? p->alarm_every : 0;
+        spin_unlock(&alarms, f);
+    }
+    uint64_t o[4] = {every / 1000000000, every % 1000000000 / 1000, left / 1000000000, left % 1000000000 / 1000};
+    return old && copy_out(old, o, sizeof o) ? -EFAULT : 0;
+}
+
+long sig_syscall(Thread *t, Frame *f, uint64_t nr, const uint64_t a[6])
+{
+    Proc *p = t->proc;
+    uint64_t v, fl;
+    long r;
+    switch (nr) {
+    case 13: return sys_sigaction(p, a[0], a[1], a[2], a[3]);
+    case 14: return sys_sigprocmask(t, a[0], a[1], a[2], a[3]);
+    case 15: return sig_return(t, f);
+    case 34: /* pause */
+        thread_sleep_until(0, ATT_SIG | ATT_KILL);
+        return -EINTR;
+    case 36: return sys_itimer(p, a[0], 0, a[1]);
+    case 37: return (long)((alarm_set(p, a[0] * 1000000000, 0, nullptr) + 999999999) / 1000000000); /* alarm */
+    case 38: return sys_itimer(p, a[0], a[1], a[2]);
+    case 62: return proc_kill(p, (int)a[0], 0, (int)a[1]);
+    case 127: /* rt_sigpending */
+        fl = spin_lock(&p->sig), v = (t->sigpending | p->sigpending) & t->sigmask, spin_unlock(&p->sig, fl);
+        return a[1] != 8 ? -EINVAL : copy_out(a[0], &v, 8);
+    case 128: return sys_sigtimedwait(t, a[0], a[1], a[2], a[3]);
+    case 130: /* rt_sigsuspend */
+        if (!a[0]) return -EFAULT;
+        if ((r = sig_mask_swap(t, a[0], a[1]))) return r;
+        thread_sleep_until(0, ATT_SIG | ATT_KILL);
+        return -EINTR;
+    case 131: return sys_sigaltstack(t, a[0], a[1], f->rsp);
+    case 200: return (int)a[0] <= 0 ? -EINVAL : proc_kill(p, p->pid, (int)a[0], (int)a[1]);                   /* tkill: one of our own threads */
+    case 234: return (int)a[0] <= 0 || (int)a[1] <= 0 ? -EINVAL : proc_kill(p, (int)a[0], (int)a[1], (int)a[2]); /* tgkill */
+    }
+    return -ENOSYS;
+}

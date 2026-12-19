@@ -76,10 +76,17 @@ static void exception(Frame *f)
     panic_exit();
 }
 
+/* An interrupt or a fault that came out of a process ends here, about to go back in: the place where the thread sees
+   to what has come up for it meanwhile, a signal or the end of its process. */
+static void back_to_user(Frame *f)
+{
+    if ((f->cs & 3) && atomic_load(&this_cpu()->cur->attention)) sig_deliver(f, -1);
+}
 void trap(Frame *f)
 {
     if (f->vec < 32) {
         if (!proc_trap(f)) exception(f);
+        back_to_user(f);
         return;
     }
     Cpu *c = this_cpu();
@@ -92,4 +99,5 @@ void trap(Frame *f)
     if (ours) lapic_eoi();
     /* Interrupts only arrive where they are on, and every lock turns them off: so this is a safe place to leave a thread. */
     if (c->need_resched && sched_up) sched();
+    back_to_user(f);
 }
