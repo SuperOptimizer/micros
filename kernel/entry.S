@@ -1,4 +1,5 @@
-/* Where the kernel starts, where interrupts come in, and where one thread's stack is left for another's. */
+/* Where the kernel starts, where interrupts and system calls come in, and where one thread's stack is left for
+   another's. */
 
     .section .text.entry, "ax"
     .globl _start
@@ -51,6 +52,7 @@ isr_common:
     xor %ebp, %ebp
     cld
     call trap                   /* the stack is 16-aligned here: the CPU aligned it, then 22 words went on */
+isr_return:
     pop %rax
     pop %rbx
     pop %rcx
@@ -71,6 +73,61 @@ isr_common:
     swapgs
 1:  add $16, %rsp
     iretq
+
+/* A process's `syscall`: rcx = where it goes on, r11 = its flags, interrupts off (FMASK), everything else still its own.
+   We build the same Frame an interrupt leaves, on the thread's kernel stack, and return the same way: iretq, which takes
+   any register values a process can ask for. (sysretq is quicker and does not: a fast path for later.) */
+    .globl syscall_entry
+syscall_entry:
+    swapgs
+    mov %rsp, %gs:16
+    mov %gs:8, %rsp
+    pushq $0x1b                 /* ss */
+    pushq %gs:16                /* rsp */
+    push %r11                   /* rflags */
+    pushq $0x23                 /* cs */
+    push %rcx                   /* rip */
+    pushq $0                    /* err */
+    pushq $0                    /* vec */
+    push %r15
+    push %r14
+    push %r13
+    push %r12
+    push %r11
+    push %r10
+    push %r9
+    push %r8
+    push %rbp
+    push %rdi
+    push %rsi
+    push %rdx
+    push %rcx
+    push %rbx
+    push %rax
+    mov %rsp, %rdi
+    xor %ebp, %ebp
+    call syscall                /* 22 words below a 16-aligned top */
+    cli
+    jmp isr_return
+
+/* void user_enter(Frame *f): into a process for the first time, as if returning to it. Interrupts off. */
+    .globl user_enter
+user_enter:
+    mov %rdi, %rsp
+    jmp isr_return
+
+/* long ucopy(void *dst, const void *src, size_t n): a copy to or from a process's memory, which may not be there. The
+   page-fault handler knows the one instruction that can fault and continues at ucopy_fixup (proc.c). */
+    .globl ucopy, ucopy_fault, ucopy_fixup
+ucopy:
+    mov %rdx, %rcx
+ucopy_fault:
+    rep movsb
+    xor %eax, %eax
+    ret
+ucopy_fixup:
+    mov $-1, %rax
+    ret
 
 /* void ctx_switch(uint64_t *save_sp, uint64_t sp): the callee-saved registers onto this stack, its pointer into *save_sp,
    then the same off the other stack. A new thread's stack is built to look like one that was left here (sched.c). */

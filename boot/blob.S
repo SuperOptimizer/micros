@@ -1,4 +1,4 @@
-/* the kernel, inside the loader */
+/* the kernel and its first files (a tar archive), inside the loader */
     .section .rdata, "dr"
     .globl kernel_elf
     .globl kernel_elf_end
@@ -6,3 +6,9 @@
 kernel_elf:
     .incbin KERNEL_ELF
 kernel_elf_end:
+    .globl initrd
+    .globl initrd_end
+    .balign 16
+initrd:
+    .incbin INITRD
+initrd_end:

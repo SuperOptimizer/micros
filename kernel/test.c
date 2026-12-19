@@ -230,13 +230,15 @@ static void test_nvme(void)
     CHECK(pci_find_class(1, 8, 2, nullptr) && b);
     if (!b) return;
     CHECK(b->block_size == 512 && b->nblocks == 16 * MiB / 512);
-    uint64_t pa = page_alloc(ORDER_2M), *buf = P2V(pa);
+    uint64_t pa = page_alloc(ORDER_2M + 1), *buf = P2V(pa); /* 4 MiB */
+    CHECK(pa);
+    if (!pa) return;
     CHECK(!b->rw(b, 0, 1, buf, false) && sectors_ok(buf, 0, 1));           /* one PRP */
     CHECK(!b->rw(b, 100, 16, buf, false) && sectors_ok(buf, 100, 16));     /* two */
     CHECK(!b->rw(b, 2048, 2048, buf, false) && sectors_ok(buf, 2048, 2048)); /* a list */
     uint64_t *odd = (uint64_t *)((char *)buf + 512);                       /* a buffer that starts inside a page */
     CHECK(!b->rw(b, 7777, 300, odd, false) && sectors_ok(odd, 7777, 300));
-    CHECK(!b->rw(b, 0, 8192, buf, false) && sectors_ok(buf + 4096 * 64, 4096, 4096)); /* 4 MiB: more than one command; the buffer holds the second */
+    CHECK(!b->rw(b, 0, 8192, buf, false) && sectors_ok(buf, 0, 8192));     /* all 4 MiB: more than one command */
     CHECK(b->rw(b, b->nblocks, 1, buf, false) == -1);                      /* past the end */
 
     for (uint64_t i = 0; i < 1024 * 64; i++) buf[i] = ~mix(i); /* write, read back, and put the disk as it was */
@@ -249,7 +251,7 @@ static void test_nvme(void)
     for (uint64_t i = 0; i < 1024 * 64; i++) buf[i] = mix(30000 * 64 + i);
     CHECK(!b->rw(b, 30000, 1024, buf, true));
     CHECK(!b->rw(b, 30000, 1024, buf, false) && sectors_ok(buf, 30000, 1024));
-    page_free(pa, ORDER_2M);
+    page_free(pa, ORDER_2M + 1);
 
     enum { N = 12 }; /* readers on every processor at once: completions by interrupt, slots shared */
     Reader r[N];
@@ -267,6 +269,60 @@ static void test_nvme(void)
     kprintf("test: nvme ok (%d readers, %lu KiB in %lu ms)\n", N, (uint64_t)N * 20 * 64, us / 1000);
 }
 
+static int run(const char *path, const char *arg)
+{
+    Proc *p = proc_spawn(path, (const char *const[]){path, arg, nullptr}, -1);
+    return p ? proc_wait(p) : -1;
+}
+static atomic_bool parked_go;
+static void parked(void *)
+{
+    while (!atomic_load(&parked_go)) thread_sleep(1000000);
+}
+/* Processes: programs from the initrd (tests/user, tests/glibc), each ending the way it should, and none keeping a page.
+   Everything runs twice and free memory is compared between the two: what the kernel keeps for reuse (heap classes, and
+   the thread stacks that are first made here, all at once) is there after the first. */
+static void test_user(void)
+{
+    enum { N = 24 }; /* more processes than processors */
+    static const struct {
+        const char *what;
+        int signal;
+    } faults[] = {{"null", 11}, {"kernel", 11}, {"readonly", 11}, {"none", 11}, {"noexec", 11}, {"unmapped", 11}, {"wild", 11},
+                  {"hlt", 11},  {"cli", 11},    {"port", 11},     {"cr3", 11},  {"int", 11},    {"ud", 4},        {"div", 8},
+                  {"abort", 6}, {"stack", 11}};
+    int cpu = ncpu > 1 ? 1 : 0, nprocs = 0;
+    uint64_t before = 0;
+    Thread *t[N + 2];
+    for (int i = 0; i < N + 2; i++) t[i] = thread_spawn(parked, nullptr, "parked", -1);
+    atomic_store(&parked_go, true);
+    for (int i = 0; i < N + 2; i++) thread_join(t[i]);
+    CHECK(!proc_spawn("no such file", (const char *const[]){"x", nullptr}, -1));
+    for (int round = 0; round < 2; round++) {
+        CHECK(run("sys", "one") == 42 << 8);
+        CHECK(run("glibc", "one") == 7 << 8);
+        const char *const a[] = {"fpu", "a", nullptr}, *const b[] = {"fpu", "b", nullptr};
+        Proc *pa = proc_spawn("fpu", a, cpu), *pb = proc_spawn("fpu", b, cpu); /* two on one processor */
+        CHECK(pa && pb);
+        if (pa) CHECK(proc_wait(pa) == 0);
+        if (pb) CHECK(proc_wait(pb) == 0);
+        for (unsigned i = 0; i < countof(faults); i++) {
+            int status = run("fault", faults[i].what);
+            if (status != faults[i].signal) kprintf("test: fault %s ended with status %d\n", faults[i].what, status);
+            CHECK(status == faults[i].signal);
+        }
+        CHECK(run("fault", "nothing") == 0);
+        Proc *ps[N]; /* all mapping and unmapping at once */
+        for (int i = 0; i < N; i++) CHECK((ps[i] = proc_spawn("sys", (const char *const[]){"sys", "one", nullptr}, -1)));
+        for (int i = 0; i < N; i++)
+            if (ps[i]) CHECK(proc_wait(ps[i]) == 42 << 8);
+        nprocs += 5 + (int)countof(faults) + N;
+        if (round == 0) before = pmm_free_bytes();
+    }
+    CHECK(pmm_free_bytes() == before);
+    kprintf("test: user ok (%d processes; %u kinds of fault ended only their process; no memory kept)\n", nprocs, (unsigned)countof(faults));
+}
+
 void run_tests(void)
 {
     if (!strcmp(cmdline_get("test"), "panic")) *(volatile int *)8 = 1; /* the fault path itself: tests/run.sh expects the report */
@@ -278,6 +334,7 @@ void run_tests(void)
     test_sched();
     test_smp();
     test_nvme();
+    test_user();
     kprintf("test: %lu KiB kept by the heap's classes and the stack cache\n", (before - pmm_free_bytes()) / KiB);
     kprintf(failed ? "tests: %d FAILED\n" : "tests: all passed\n", failed);
     emu_exit(failed ? 1 : 0);

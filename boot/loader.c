@@ -4,7 +4,7 @@
 #include "efi.h"
 #include "../include/bootinfo.h"
 
-extern const uint8_t kernel_elf[], kernel_elf_end[];
+extern const uint8_t kernel_elf[], kernel_elf_end[], initrd[], initrd_end[];
 
 typedef struct {
     uint8_t ident[16];
@@ -277,6 +277,10 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
         uint32_t n = li->load_options_size / 2;
         for (uint32_t i = 0; i < n && i < PAGE - 1 && o[i]; i++) c[i] = o[i] >= 32 && o[i] < 127 ? (char)o[i] : ' ';
         bi->cmdline = (uint64_t)c;
+    }
+    if ((bi->initrd_size = (uint64_t)(initrd_end - initrd))) { /* out of this image, whose memory the kernel takes as free */
+        bi->initrd = alloc_pages(UP(bi->initrd_size, PAGE) / PAGE, 0);
+        memcpy((void *)bi->initrd, initrd, bi->initrd_size);
     }
     EFI_GOP *gop;
     if (!BS->locate_protocol(&g_gop, NULL, (void **)&gop) && gop->mode && gop->mode->info &&

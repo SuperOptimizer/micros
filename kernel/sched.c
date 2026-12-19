@@ -1,27 +1,12 @@
-/* Kernel threads. Each processor has a run queue and its threads stay on it: the work here is a few long-running
-   workers a core, so there is no migration to pay for. Round-robin by time slice, and no timer tick at all while a
-   processor has at most one thread that wants to run. */
+/* Threads. Each processor has a run queue and its threads stay on it: the work here is a few long-running workers a
+   core, so there is no migration to pay for. Round-robin by time slice, and no timer tick at all while a processor has
+   at most one thread that wants to run. A process's thread is a kernel thread that also has a user half (proc.c). */
 #include "k.h"
 
 #define STACK_SIZE (64 * KiB)
 #define SLICE_NS   10000000ull
 
 enum { RUNNABLE, BLOCKED, DEAD };
-struct Thread {
-    uint64_t sp; /* its stack pointer while it is not running (entry.S, ctx_switch) */
-    void *stack;
-    Cpu *cpu;
-    int state;   /* under cpu->lock */
-    bool on_cpu; /* its stack is in use; cleared under cpu->lock once the processor has left it */
-    uint64_t wake_ns;
-    Thread *next; /* in the one list it is on: run queue, sleepers or a WaitQ */
-    void (*fn)(void *);
-    void *arg;
-    Spin join_lock;
-    WaitQ joiners;
-    bool done;
-    char name[16];
-};
 bool sched_up;
 /* Dead threads' stacks, kept mapped for the next thread: making one is page-table work and unmaking one is a TLB
    flush on every processor. A free stack's first word links to the next. */
@@ -89,6 +74,33 @@ static void switched(void)
     }
 }
 
+/* What the processor holds for a process's thread and no kernel thread cares about: its address space, its vector and
+   floating-point registers, its fs and gs bases. A kernel thread runs on whatever was left there, so going from a
+   process to a kernel thread and back costs none of this again. */
+static void user_switch(Cpu *c, Thread *prev, Thread *next)
+{
+    if (prev->proc) {
+        xsave(prev->xsave);
+        prev->fsbase = rdmsr(MSR_FS_BASE), prev->gsbase = rdmsr(MSR_KERNEL_GS_BASE); /* the process can set them itself (FSGSBASE) */
+    }
+    if (next->proc) {
+        if (c->fpu != next) xrstor(next->xsave), c->fpu = next;
+        wrmsr(MSR_FS_BASE, next->fsbase), wrmsr(MSR_KERNEL_GS_BASE, next->gsbase);
+        uint64_t root = proc_root(next->proc);
+        if ((rdcr3() & PTE_ADDR) != root) wrcr3(root);
+    }
+    if (next->stack) c->kstack = c->tss.rsp[0] = (uint64_t)next->stack + STACK_SIZE; /* where it enters the kernel from user mode */
+}
+void thread_leave_user(void)
+{
+    uint64_t f = irq_save();
+    Cpu *c = this_cpu();
+    c->cur->proc = nullptr;
+    if (c->fpu == c->cur) c->fpu = nullptr; /* a later thread may get this one's memory, and must not pass for it */
+    wrcr3(kernel_cr3);
+    irq_restore(f);
+}
+
 void sched(void)
 {
     Cpu *c = this_cpu();
@@ -120,6 +132,7 @@ void sched(void)
     c->switches++;
     c->cur = next, c->prev = prev;
     next->on_cpu = true;
+    user_switch(c, prev, next);
     ctx_switch(&prev->sp, next->sp);
     switched(); /* we are prev again, some time later */
 }
@@ -131,11 +144,20 @@ void thread_main(Thread *t) /* a new thread's first steps, from entry.S */
     t->fn(t->arg);
     thread_exit();
 }
-Thread *thread_spawn(void (*fn)(void *), void *arg, const char *name, int cpu)
+Thread *thread_spawn_user(void (*fn)(void *), void *arg, const char *name, int cpu, Proc *p)
 {
     static atomic_uint rr;
     Thread *t = kzalloc(sizeof *t);
     if (!t) return nullptr;
+    if (p) {
+        /* All zeroes restores as every register in its initial state; MXCSR alone is always taken from the image. */
+        if (!(t->xsave = kzalloc(xsave_size))) {
+            kfree(t);
+            return nullptr;
+        }
+        *(uint32_t *)((char *)t->xsave + 24) = 0x1f80;
+        t->proc = p;
+    }
     if (cpu < 0) /* the next processor round */
         do cpu = (int)(atomic_fetch_add(&rr, 1) % (unsigned)ncpu);
         while (!atomic_load(&cpus[cpu]->online));
@@ -152,6 +174,7 @@ Thread *thread_spawn(void (*fn)(void *), void *arg, const char *name, int cpu)
     spin_unlock(&t->cpu->lock, f);
     return t;
 }
+Thread *thread_spawn(void (*fn)(void *), void *arg, const char *name, int cpu) { return thread_spawn_user(fn, arg, name, cpu, nullptr); }
 void thread_exit(void)
 {
     irq_off();
@@ -167,6 +190,7 @@ void thread_join(Thread *t)
     uint64_t f = spin_lock(&t->join_lock);
     while (!t->done) wq_sleep(&t->joiners, &t->join_lock);
     spin_unlock(&t->join_lock, f);
+    kfree(t->xsave);
     kfree(t);
 }
 void thread_yield(void)

@@ -87,6 +87,12 @@ static void vfmt(Out *o, const char *f, va_list ap)
     }
 }
 
+void console_write(const char *s, size_t n)
+{
+    uint64_t f = spin_lock(&print_lock);
+    for (size_t i = 0; i < n; i++) console_putc(s[i]);
+    spin_unlock(&print_lock, f);
+}
 void kvprintf(const char *fmt, va_list ap)
 {
     Out o = {0};

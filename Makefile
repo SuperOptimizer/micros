@@ -6,6 +6,7 @@
 #   make where A="ffffffff80001234 ..."   a panic's addresses as functions and lines
 CC  := clang
 LD  := ld.lld
+HOSTCC ?= cc
 B   := build
 SMP ?= 4
 MEM ?= 2G
@@ -18,6 +19,9 @@ KCFLAGS := --target=x86_64-unknown-none-elf -march=x86-64-v3 -mgeneral-regs-only
            -O2 -g -Wall -Wextra -Werror -MMD -Iinclude -Ikernel
 BCFLAGS := --target=x86_64-unknown-windows -std=c23 -ffreestanding -fshort-wchar -fno-stack-protector -mno-red-zone \
            -mgeneral-regs-only -mno-stack-arg-probe -O2 -Wall -Wextra -Werror -MMD -Iinclude
+
+UCFLAGS := --target=x86_64-unknown-none-elf -march=x86-64-v3 -std=c23 -ffreestanding -fno-pic -fno-stack-protector \
+           -O2 -Wall -Wextra -Werror
 
 KSRC := $(sort $(wildcard kernel/*.c kernel/*.S))
 KOBJ := $(patsubst kernel/%,$(B)/kernel/%.o,$(KSRC))
@@ -37,12 +41,28 @@ $(B)/kernel.elf: $(KOBJ) kernel/kernel.ld
 $(B)/boot/loader.o: boot/loader.c
 	@mkdir -p $(@D)
 	$(CC) $(BCFLAGS) -c $< -o $@
-$(B)/boot/blob.o: boot/blob.S $(B)/kernel.elf
+$(B)/boot/blob.o: boot/blob.S $(B)/kernel.elf $(B)/initrd.tar
 	@mkdir -p $(@D)
-	$(CC) $(BCFLAGS) -DKERNEL_ELF='"$(B)/kernel.elf"' -c $< -o $@
+	$(CC) $(BCFLAGS) -DKERNEL_ELF='"$(B)/kernel.elf"' -DINITRD='"$(B)/initrd.tar"' -c $< -o $@
 $(EFI): $(B)/boot/loader.o $(B)/boot/blob.o
 	@mkdir -p $(@D)
 	lld-link -subsystem:efi_application -entry:efi_main -nodefaultlib -out:$@ $^
+
+# The first files, a tar archive inside the loader. For now they are the test programs: tests/user with no C library at
+# all, tests/glibc linked statically against the build machine's (so `make` needs a C compiler with a static libc).
+UPROGS := $(patsubst tests/user/%.c,$(B)/user/%,$(sort $(wildcard tests/user/*.c))) $(B)/user/glibc
+$(B)/obj/%.o: tests/user/%.c tests/user/u.h
+	@mkdir -p $(@D)
+	$(CC) $(UCFLAGS) -c $< -o $@
+$(B)/user/%: $(B)/obj/%.o
+	@mkdir -p $(@D)
+	$(LD) -static -e _start -o $@ $<
+$(B)/user/glibc: tests/glibc/hello.c
+	@mkdir -p $(@D)
+	$(HOSTCC) -static -O2 -o $@ $< -lm
+$(B)/initrd.tar: $(UPROGS)
+	tar --format=ustar -C $(B)/user -cf $@ $(notdir $(UPROGS))
+.SECONDARY:
 
 # QEMU: a q35 machine with UEFI firmware, the ESP as a directory, an NVMe disk.
 $(B)/vars.fd:

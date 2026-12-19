@@ -19,10 +19,14 @@
 #define P2V(pa) ((void *)((uint64_t)(pa) + DMAP_BASE)) /* physical memory through the direct map */
 #define V2P(va) ((uint64_t)(va) - DMAP_BASE)
 #define MAX_CPUS 256
+/* A process's memory is below this. The last page of the lower half is nobody's: a `syscall` at its very end would
+   leave a return address that no processor can return to. */
+#define USER_END 0x00007ffffffff000ull
 
 typedef struct Cpu Cpu;
 typedef struct Thread Thread;
-/* what an interrupt or exception leaves on the stack (isr.S) */
+typedef struct Proc Proc;
+/* what an interrupt, an exception or a system call leaves on the stack (entry.S) */
 typedef struct {
     uint64_t rax, rbx, rcx, rdx, rsi, rdi, rbp, r8, r9, r10, r11, r12, r13, r14, r15;
     uint64_t vec, err, rip, cs, rflags, rsp, ss;
@@ -84,6 +88,7 @@ void uart_init(void);
 void uart_putc(char c);
 void fbcon_init(void);
 void fbcon_putc(char c);
+void console_write(const char *s, size_t n); /* a process's output: whole, not cut into by another's line */
 int fwcfg_read(const char *name, void *buf, int cap); /* a QEMU fw_cfg file: its length, or -1 */
 
 /* cpu.c: per-processor state */
@@ -93,9 +98,12 @@ typedef struct [[gnu::packed]] {
     uint16_t rsv3, iomap;
 } Tss;
 struct Cpu {
-    Cpu *self; /* gs:0 */
+    Cpu *self;         /* gs:0 */
+    uint64_t kstack;   /* gs:8: the top of the running thread's kernel stack, where a system call starts (entry.S) */
+    uint64_t user_rsp; /* gs:16: the process's stack pointer, for the few instructions until it is in the Frame */
     uint32_t id, apic_id;
     Thread *cur, *idle;
+    Thread *fpu; /* whose vector and floating-point registers the processor holds: the last process thread to run here */
     atomic_bool online, call_pending;
     bool need_resched;
     uint64_t gdt[7];
@@ -106,11 +114,13 @@ struct Cpu {
     uint64_t timer_ns; /* when the timer is set for; 0: not set */
     uint64_t switches, irqs;
 };
+static_assert(offsetof(Cpu, kstack) == 8 && offsetof(Cpu, user_rsp) == 16);
 extern Cpu *cpus[MAX_CPUS];
 extern int ncpu;
+extern uint32_t xsave_size; /* of a thread's saved vector and floating-point state */
 void cpu_init(Cpu *c);  /* on the processor itself: segments, traps, control registers */
 Cpu *cpu_alloc(uint32_t apic_id);
-enum { CPU_X2APIC = 1, CPU_TSC_DEADLINE = 2, CPU_INVTSC = 4, CPU_HYPERVISOR = 8 };
+enum { CPU_X2APIC = 1, CPU_TSC_DEADLINE = 2, CPU_INVTSC = 4, CPU_HYPERVISOR = 8, CPU_RDRAND = 16 };
 extern uint32_t cpu_features;
 
 /* trap.c */
@@ -139,7 +149,7 @@ void page_free(uint64_t pa, unsigned order);
 uint64_t pmm_free_bytes(void);
 uint64_t pmm_total_bytes(void);
 
-/* vm.c: the kernel's address space */
+/* vm.c: address spaces: the kernel's, and each process's lower half */
 #define PTE_P    0x1ull
 #define PTE_W    0x2ull
 #define PTE_U    0x4ull
@@ -160,6 +170,17 @@ void *vm_alloc_stack(uint64_t size);                                   /* its lo
 void vm_free_stack(void *base, uint64_t size);
 void *phys_ptr(uint64_t pa, uint64_t len); /* firmware data: through the direct map when it reaches, else mapped */
 void vm_drop_low(void);                    /* the lower half (the loader's identity mapping) out of the kernel's tables */
+extern uint64_t kernel_cr3;
+/* A process's address space is the physical address of its top-level table. Its memory is there from the moment it is
+   mapped: nothing is filled in by page faults. */
+uint64_t space_new(void);                                               /* or 0 */
+void space_free(uint64_t root);                                         /* and all its memory; not while a processor uses it */
+int uvm_alloc(uint64_t root, uint64_t va, uint64_t len, uint64_t flags); /* zeroed memory where there is none yet; 0 or -1 */
+void uvm_free(uint64_t root, uint64_t va, uint64_t len);
+void uvm_protect(uint64_t root, uint64_t va, uint64_t len, uint64_t flags);
+void uvm_zero(uint64_t root, uint64_t va, uint64_t len);
+int uvm_write(uint64_t root, uint64_t va, const void *src, uint64_t n); /* into a space that need not be the current one */
+uint64_t uvm_resolve(uint64_t root, uint64_t va);
 
 /* kmalloc.c */
 void *kmalloc(size_t n); /* 16-aligned (64 for 64 bytes and up); null when out of memory */
@@ -222,13 +243,34 @@ void smp_init(void);
 void smp_call(void (*fn)(void *), void *arg); /* fn on every other running processor, in interrupt context; returns when
                                                  all are done. Not with a spinlock held: its other takers could not answer. */
 
-/* sched.c: kernel threads. A thread lives on one processor (pinned workers are the common case here). */
+/* sched.c: threads. A thread lives on one processor (pinned workers are the common case here). */
 typedef struct {
     Thread *head, *tail; /* guarded by the lock of whatever is being waited for */
 } WaitQ;
+struct Thread {
+    uint64_t sp; /* its stack pointer while it is not running (entry.S, ctx_switch) */
+    void *stack;
+    Cpu *cpu;
+    int state;   /* under cpu->lock */
+    bool on_cpu; /* its stack is in use; cleared under cpu->lock once the processor has left it */
+    uint64_t wake_ns;
+    Thread *next; /* in the one list it is on: run queue, sleepers or a WaitQ */
+    void (*fn)(void *);
+    void *arg;
+    Spin join_lock;
+    WaitQ joiners;
+    bool done;
+    char name[16];
+    /* a process's thread: what the processor holds for it besides the general registers */
+    Proc *proc;
+    void *xsave;
+    uint64_t fsbase, gsbase;
+};
 void sched_init(void);
 void sched_init_cpu(Cpu *c); /* on c: what is running becomes its idle thread */
-Thread *thread_spawn(void (*fn)(void *), void *arg, const char *name, int cpu); /* cpu -1: the least loaded */
+Thread *thread_spawn(void (*fn)(void *), void *arg, const char *name, int cpu); /* cpu -1: the next one round */
+Thread *thread_spawn_user(void (*fn)(void *), void *arg, const char *name, int cpu, Proc *p); /* p's address space under it */
+void thread_leave_user(void); /* the running thread is done with its process: a kernel thread again, on the kernel's tables */
 void thread_join(Thread *t); /* waits for it and frees it: every thread is joined exactly once */
 [[noreturn]] void thread_exit(void);
 void thread_yield(void);
@@ -279,6 +321,19 @@ typedef struct Blk {
 } Blk;
 extern Blk *blks;
 void nvme_init(void);
+
+/* initrd.c: the files the loader brought, a tar archive in memory */
+bool initrd_find(const char *path, const void **data, uint64_t *size);
+
+/* proc.c: processes. One thread each for now, and Linux's system calls, so that a static Linux binary runs unchanged. */
+uint64_t proc_root(Proc *p);  /* its address space */
+Proc *proc_spawn(const char *path, const char *const argv[], int cpu); /* a file of the initrd; null if it cannot run */
+int proc_wait(Proc *p);       /* its end, as wait(2) tells it: exit code << 8, or the signal that killed it; frees p */
+bool proc_trap(Frame *f);     /* an exception in a process or in a copy on its behalf: true if the instruction can go on */
+void syscall(Frame *f);       /* from entry.S */
+void user_enter(Frame *f);    /* entry.S: into user mode with these registers; interrupts off */
+long ucopy(void *dst, const void *src, size_t n); /* entry.S: a copy that may fault; 0, or -1 if it did */
+uint64_t rand64(void);
 
 /* test.c */
 void run_tests(void); /* does not return under an emulator: it exits with the result */

@@ -61,6 +61,16 @@ static void init(void *)
     nvme_init();
     if (testing) run_tests();
     kprintf("micros: up, %lu MiB free\n", pmm_free_bytes() / MiB);
+    const char *prog = cmdline_get("init"); /* init=PROGRAM: a file of the initrd to run */
+    if (prog && *prog) {
+        Proc *p = proc_spawn(prog, (const char *const[]){prog, nullptr}, -1);
+        if (!p)
+            kprintf("init: cannot run %s\n", prog);
+        else {
+            int status = proc_wait(p);
+            kprintf("init: %s ended, %s %d\n", prog, status & 0x7f ? "signal" : "exit status", status & 0x7f ? status & 0x7f : status >> 8);
+        }
+    }
 }
 
 void kmain(BootInfo *bi)

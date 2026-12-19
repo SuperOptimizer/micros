@@ -79,7 +79,7 @@ static void exception(Frame *f)
 void trap(Frame *f)
 {
     if (f->vec < 32) {
-        exception(f);
+        if (!proc_trap(f)) exception(f);
         return;
     }
     Cpu *c = this_cpu();

@@ -62,6 +62,15 @@ static inline void xsetbv(uint32_t i, uint64_t v)
 {
     __asm__ volatile("xsetbv" : : "c"(i), "a"((uint32_t)v), "d"((uint32_t)(v >> 32)));
 }
+/* All the vector and floating-point state XCR0 enables, to and from a 64-aligned area. The kernel itself never uses it. */
+static inline void xsave(void *area) { __asm__ volatile("xsave64 (%0)" : : "r"(area), "a"(~0u), "d"(~0u) : "memory"); }
+static inline void xrstor(const void *area) { __asm__ volatile("xrstor64 (%0)" : : "r"(area), "a"(~0u), "d"(~0u) : "memory"); }
+static inline bool rdrand(uint64_t *v) /* only where CPUID says so */
+{
+    bool ok;
+    __asm__ volatile(".byte 0x48, 0x0f, 0xc7, 0xf0" /* rdrand %rax */ : "=a"(*v), "=@ccc"(ok));
+    return ok;
+}
 
 #define CR_RW(n)                                                                                                       \
     static inline uint64_t rdcr##n(void)                                                                               \

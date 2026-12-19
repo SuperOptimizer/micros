@@ -4,6 +4,8 @@
 Cpu *cpus[MAX_CPUS];
 int ncpu;
 uint32_t cpu_features;
+uint32_t xsave_size;
+void syscall_entry(void);
 
 #define IST_SIZE (16 * KiB)
 static Cpu cpu0; /* the boot processor's: needed before there is an allocator */
@@ -61,6 +63,7 @@ void cpu_init(Cpu *c)
         cpuid(1, 0, r);
         if (r[2] >> 21 & 1) cpu_features |= CPU_X2APIC;
         if (r[2] >> 24 & 1) cpu_features |= CPU_TSC_DEADLINE;
+        if (r[2] >> 30 & 1) cpu_features |= CPU_RDRAND;
         if (r[2] >> 31 & 1) cpu_features |= CPU_HYPERVISOR;
         cpuid(0x80000007, 0, r);
         if (r[3] >> 8 & 1) cpu_features |= CPU_INVTSC;
@@ -77,4 +80,10 @@ void cpu_init(Cpu *c)
     wrcr4(cr4);
     cpuid(0xd, 0, r);
     xsetbv(0, (r[0] | (uint64_t)r[3] << 32) & 0xe7); /* x87, SSE, AVX and AVX-512 state, where the processor has them */
+    cpuid(0xd, 0, r);
+    xsave_size = r[1]; /* for what is enabled now */
+    /* system calls: `syscall` to syscall_entry with our segments; `sysret`'s are 0x18 and 0x20, the user ones above */
+    wrmsr(MSR_STAR, (uint64_t)0x10 << 48 | (uint64_t)0x08 << 32);
+    wrmsr(MSR_LSTAR, (uint64_t)syscall_entry);
+    wrmsr(MSR_FMASK, 0x47700); /* on entry: interrupts, direction, trap, nested task, alignment check and IOPL off */
 }

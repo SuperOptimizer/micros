@@ -1,62 +1,57 @@
-/* The kernel's address space: the page tables the loader built, kept and extended. One upper half, shared by every
-   processor (and later by every process). */
+/* Address spaces. The kernel's: the page tables the loader built, kept and extended, one upper half shared by every
+   processor and every process. A process's: a top-level table of its own whose upper half is a copy of the kernel's
+   (which never changes: vm_init) and whose lower half is its memory. That is allocated when it is mapped, in 2 MiB
+   pages where it can be: a running program takes no page faults (its stack growing is the one exception, proc.c). */
 #include "k.h"
 
-static uint64_t *pml4;
-static Spin lock;
+uint64_t kernel_cr3;
+static uint64_t *kroot;
+static Spin lock;                    /* all page tables, for now */
 static uint64_t kva_next = KVA_BASE; /* KVA is handed out upwards and not taken back yet */
 static bool has_1g;
+#define SIZE(level) (PAGE << 9 * (level)) /* what an entry at a level maps: 0 4 KiB, 1 2 MiB, 2 1 GiB */
+#define RESERVE (32 * MiB)               /* free memory that processes cannot take: the kernel's own needs */
 
-/* The entry that maps va at `level` (0: 4 KiB, 1: 2 MiB, 2: 1 GiB), the tables above it made on the way if `make`. */
-static uint64_t *entry(uint64_t va, int level, bool make)
+/* The entry that maps va at `level`, the tables above it made on the way if `make`. Null if they are not there, or if
+   a larger page already maps va. */
+static uint64_t *entry(uint64_t *root, uint64_t va, int level, bool make)
 {
-    uint64_t *t = pml4;
+    uint64_t *t = root;
     for (int l = 3; l > level; l--) {
         uint64_t *e = &t[va >> (12 + 9 * l) & 511];
         if (!(*e & PTE_P)) {
             if (!make) return nullptr;
             uint64_t pa = page_zalloc(0);
-            if (!pa) panic("out of memory for page tables");
-            *e = pa | PTE_P | PTE_W;
+            if (!pa) return nullptr;
+            *e = pa | PTE_P | PTE_W | (va < USER_END ? PTE_U : 0);
         } else if (*e & PTE_PS)
-            panic("vm: %lx is inside a larger page", va);
+            return nullptr;
         t = P2V(*e & PTE_ADDR);
     }
     return &t[va >> (12 + 9 * level) & 511];
 }
-
-void vm_map(uint64_t va, uint64_t pa, uint64_t len, uint64_t flags)
+/* The leaf that maps va and its level; or null and the level at which nothing is there. */
+static uint64_t *leaf(uint64_t *root, uint64_t va, int *level)
 {
-    assert(!((va | pa | len) & (PAGE - 1)));
-    uint64_t f = spin_lock(&lock);
-    while (len) {
-        int level = 0;
-        if (has_1g && !((va | pa) & (GiB - 1)) && len >= GiB)
-            level = 2;
-        else if (!((va | pa) & (2 * MiB - 1)) && len >= 2 * MiB)
-            level = 1;
-        uint64_t size = PAGE << 9 * level, *e = entry(va, level, true);
-        if (*e & PTE_P) panic("vm: %lx is mapped already", va);
-        *e = pa | flags | PTE_P | (level ? PTE_PS : 0);
-        va += size, pa += size, len -= size;
-    }
-    spin_unlock(&lock, f);
-}
-
-/* The leaf that maps va and its level, or null. */
-static uint64_t *leaf(uint64_t va, int *level)
-{
-    uint64_t *t = pml4;
+    uint64_t *t = root;
     for (int l = 3;; l--) {
         uint64_t *e = &t[va >> (12 + 9 * l) & 511];
+        *level = l;
         if (!(*e & PTE_P)) return nullptr;
-        if (l == 0 || (*e & PTE_PS)) {
-            *level = l;
-            return e;
-        }
+        if (l == 0 || (*e & PTE_PS)) return e;
         t = P2V(*e & PTE_ADDR);
     }
 }
+#define NEXT(va, level) (DOWN(va, SIZE(level)) + SIZE(level)) /* past the entry that covers va */
+static uint64_t resolve(uint64_t *root, uint64_t va)
+{
+    int level;
+    uint64_t f = spin_lock(&lock), *e = leaf(root, va, &level), pa = 0;
+    if (e) pa = (*e & PTE_ADDR & ~(SIZE(level) - 1)) | (va & (SIZE(level) - 1));
+    spin_unlock(&lock, f);
+    return pa;
+}
+
 /* A range is flushed page by page up to this many pages; past it, the whole TLB goes. */
 #define FLUSH_PAGES 32
 typedef struct {
@@ -78,30 +73,42 @@ static void flush_all_cpus(Range *r)
     if (sched_up) smp_call(flush, r);
 }
 
+/* ---- the kernel's ---- */
+
+void vm_map(uint64_t va, uint64_t pa, uint64_t len, uint64_t flags)
+{
+    assert(!((va | pa | len) & (PAGE - 1)));
+    uint64_t f = spin_lock(&lock);
+    while (len) {
+        int level = 0;
+        if (has_1g && !((va | pa) & (GiB - 1)) && len >= GiB)
+            level = 2;
+        else if (!((va | pa) & (2 * MiB - 1)) && len >= 2 * MiB)
+            level = 1;
+        uint64_t *e = entry(kroot, va, level, true);
+        if (!e || (*e & PTE_P)) panic("vm: cannot map %lx (%s)", va, e ? "mapped already" : "no memory, or inside a larger page");
+        *e = pa | flags | PTE_P | (level ? PTE_PS : 0);
+        va += SIZE(level), pa += SIZE(level), len -= SIZE(level);
+    }
+    spin_unlock(&lock, f);
+}
 void vm_unmap(uint64_t va, uint64_t len)
 {
     Range r = {va, len};
     uint64_t f = spin_lock(&lock);
     for (uint64_t end = va + len; va < end;) {
-        int level = 0;
-        uint64_t *e = leaf(va, &level), size = PAGE << 9 * level;
+        int level;
+        uint64_t *e = leaf(kroot, va, &level);
         if (e) {
-            if ((va & (size - 1)) || va + size > end) panic("vm: unmapping part of a large page at %lx", va);
+            if ((va & (SIZE(level) - 1)) || va + SIZE(level) > end) panic("vm: unmapping part of a large page at %lx", va);
             *e = 0;
         }
-        va += size;
+        va = NEXT(va, level);
     }
     spin_unlock(&lock, f);
     flush_all_cpus(&r); /* after the lock is released: see smp_call */
 }
-uint64_t vm_resolve(uint64_t va)
-{
-    int level;
-    uint64_t f = spin_lock(&lock), *e = leaf(va, &level), pa = 0;
-    if (e) pa = (*e & PTE_ADDR & ~((PAGE << 9 * level) - 1)) | (va & ((PAGE << 9 * level) - 1));
-    spin_unlock(&lock, f);
-    return pa;
-}
+uint64_t vm_resolve(uint64_t va) { return resolve(kroot, va); }
 
 static uint64_t kva_take(uint64_t len, uint64_t align, uint64_t phase)
 {
@@ -144,14 +151,151 @@ void vm_init(void)
     uint32_t r[4];
     cpuid(0x80000001, 0, r);
     has_1g = r[3] >> 26 & 1;
-    pml4 = P2V(rdcr3() & PTE_ADDR);
-    /* Every upper-half slot gets its table now, so the top level never changes again: a process's own top level can
-       copy these 256 entries once and always see the same kernel. */
+    kernel_cr3 = rdcr3() & PTE_ADDR;
+    kroot = P2V(kernel_cr3);
+    /* Every upper-half slot gets its table now, so the top level never changes again: a process's own top level
+       copies these 256 entries once and always sees the same kernel. */
     for (int i = 256; i < 512; i++)
-        if (!(pml4[i] & PTE_P)) pml4[i] = page_zalloc(0) | PTE_P | PTE_W;
+        if (!(kroot[i] & PTE_P)) kroot[i] = page_zalloc(0) | PTE_P | PTE_W;
 }
 void vm_drop_low(void)
 {
-    memset(pml4, 0, 256 * 8);
+    memset(kroot, 0, 256 * 8);
     flush_all_cpus(nullptr);
+}
+
+/* ---- a process's ---- */
+
+uint64_t space_new(void)
+{
+    uint64_t pa = page_zalloc(0);
+    if (pa) memcpy((uint64_t *)P2V(pa) + 256, kroot + 256, 256 * 8);
+    return pa;
+}
+static void free_table(uint64_t *t, int level, int n)
+{
+    for (int i = 0; i < n; i++) {
+        uint64_t e = t[i];
+        if (!(e & PTE_P)) continue;
+        if (level == 0 || (e & PTE_PS))
+            page_free(e & PTE_ADDR & ~(SIZE(level) - 1), 9 * (unsigned)level);
+        else {
+            free_table(P2V(e & PTE_ADDR), level - 1, 512);
+            page_free(e & PTE_ADDR, 0);
+        }
+    }
+}
+void space_free(uint64_t root) /* not the address space in use on any processor */
+{
+    free_table(P2V(root), 3, 256);
+    page_free(root, 0);
+}
+uint64_t uvm_resolve(uint64_t root, uint64_t va) { return resolve(P2V(root), va); }
+
+/* A 2 MiB page as 512 small ones with the same permissions: for an unmap or a protection change of part of it. The
+   buddy allocator takes the pieces back one by one just as well. */
+static bool split(uint64_t *e)
+{
+    uint64_t pa = page_alloc(0), *t = P2V(pa), base = *e & PTE_ADDR, flags = *e & ~PTE_ADDR & ~PTE_PS;
+    if (!pa) return false;
+    for (int i = 0; i < 512; i++) t[i] = (base + (uint64_t)i * PAGE) | flags;
+    *e = pa | PTE_P | PTE_W | PTE_U;
+    return true;
+}
+static void flush_user(uint64_t root, uint64_t va, uint64_t len)
+{
+    /* A process runs on one processor (sched.c), so only this one can hold its translations. */
+    if ((rdcr3() & PTE_ADDR) != root) return;
+    if (len > FLUSH_PAGES * PAGE)
+        wrcr3(rdcr3());
+    else
+        for (uint64_t off = 0; off < len; off += PAGE) invlpg(va + off);
+}
+
+/* Zeroed memory at [va, va + len): 2 MiB pages wherever the range and free memory allow, 4 KiB ones for the rest;
+   pages already there are kept. 0, or -1 when memory runs out (what was mapped stays, for the caller to free). */
+int uvm_alloc(uint64_t root, uint64_t va, uint64_t len, uint64_t flags)
+{
+    uint64_t *r = P2V(root), f = spin_lock(&lock), end = va + len;
+    int ret = 0;
+    while (va < end) {
+        int level;
+        uint64_t *e = leaf(r, va, &level), pa;
+        if (e) {
+            va = NEXT(va, level);
+            continue;
+        }
+        if (pmm_free_bytes() < RESERVE) {
+            ret = -1;
+            break;
+        }
+        if (!(va & (2 * MiB - 1)) && end - va >= 2 * MiB && (e = entry(r, va, 1, true)) && !(*e & PTE_P) && (pa = page_alloc(ORDER_2M))) {
+            spin_unlock(&lock, f); /* zeroing 2 MiB is long enough to let interrupts in */
+            memset(P2V(pa), 0, 2 * MiB);
+            f = spin_lock(&lock);
+            *e = pa | flags | PTE_P | PTE_PS;
+            va += 2 * MiB;
+            continue;
+        }
+        if (!(e = entry(r, va, 0, true)) || !(pa = page_zalloc(0))) {
+            ret = -1;
+            break;
+        }
+        *e = pa | flags | PTE_P;
+        va += PAGE;
+    }
+    spin_unlock(&lock, f);
+    return ret;
+}
+enum { FREE, PROTECT, ZERO };
+/* Every page in [va, va + len) that is there: freed, given `flags`, or zeroed. */
+static void uvm_each(uint64_t root, uint64_t va, uint64_t len, int op, uint64_t flags)
+{
+    uint64_t *r = P2V(root), f = spin_lock(&lock), start = va, end = va + len;
+    while (va < end) {
+        int level;
+        uint64_t *e = leaf(r, va, &level);
+        if (!e) {
+            va = NEXT(va, level);
+            continue;
+        }
+        if (op == ZERO) { /* as much of this page as is in the range; not under the lock, which only the tables need */
+            uint64_t base = DOWN(va, SIZE(level)), n = MIN(end, base + SIZE(level)) - va;
+            char *p = (char *)P2V(*e & PTE_ADDR & ~(SIZE(level) - 1)) + (va - base);
+            spin_unlock(&lock, f);
+            memset(p, 0, n);
+            f = spin_lock(&lock);
+            va += n;
+            continue;
+        }
+        if (level && ((va & (SIZE(level) - 1)) || end - va < SIZE(level))) { /* part of a large page */
+            if (level != 1 || !split(e)) {
+                va = NEXT(va, level);
+                continue;
+            }
+            e = leaf(r, va, &level);
+        }
+        if (op == PROTECT)
+            *e = (*e & (PTE_ADDR | PTE_PS)) | flags | PTE_P;
+        else {
+            page_free(*e & PTE_ADDR, 9 * (unsigned)level);
+            *e = 0;
+        }
+        va += SIZE(level);
+    }
+    spin_unlock(&lock, f);
+    if (op != ZERO) flush_user(root, start, len);
+}
+void uvm_free(uint64_t root, uint64_t va, uint64_t len) { uvm_each(root, va, len, FREE, 0); }
+void uvm_protect(uint64_t root, uint64_t va, uint64_t len, uint64_t flags) { uvm_each(root, va, len, PROTECT, flags); }
+void uvm_zero(uint64_t root, uint64_t va, uint64_t len) { uvm_each(root, va, len, ZERO, 0); }
+int uvm_write(uint64_t root, uint64_t va, const void *src, uint64_t n)
+{
+    while (n) {
+        uint64_t pa = uvm_resolve(root, va), c = MIN(n, PAGE - (va & (PAGE - 1)));
+        if (!pa) return -1;
+        memcpy(P2V(pa), src, c);
+        va += c, src = (const char *)src + c, n -= c;
+    }
+    return 0;
 }
