@@ -48,20 +48,24 @@ $(EFI): $(B)/boot/loader.o $(B)/boot/blob.o
 	@mkdir -p $(@D)
 	lld-link -subsystem:efi_application -entry:efi_main -nodefaultlib -out:$@ $^
 
-# The first files, a tar archive inside the loader. For now they are the test programs: tests/user with no C library at
-# all, tests/glibc linked statically against the build machine's (so `make` needs a C compiler with a static libc).
-UPROGS := $(patsubst tests/user/%.c,$(B)/user/%,$(sort $(wildcard tests/user/*.c))) $(B)/user/glibc
+# The first files, a tar archive inside the loader: what the kernel's file system starts with. For now they are the
+# test programs in /bin: tests/user with no C library at all, tests/glibc linked statically against the build machine's
+# (so `make` needs a C compiler with a static libc). Anything in ROOT (a directory) goes in as well.
+ROOT ?=
+UPROGS := $(patsubst tests/user/%.c,$(B)/root/bin/%,$(sort $(wildcard tests/user/*.c))) \
+          $(patsubst tests/glibc/%.c,$(B)/root/bin/%,$(sort $(wildcard tests/glibc/*.c)))
 $(B)/obj/%.o: tests/user/%.c tests/user/u.h
 	@mkdir -p $(@D)
 	$(CC) $(UCFLAGS) -c $< -o $@
-$(B)/user/%: $(B)/obj/%.o
+$(B)/root/bin/%: $(B)/obj/%.o
 	@mkdir -p $(@D)
 	$(LD) -static -e _start -o $@ $<
-$(B)/user/glibc: tests/glibc/hello.c
+$(B)/root/bin/%: tests/glibc/%.c
 	@mkdir -p $(@D)
-	$(HOSTCC) -static -O2 -o $@ $< -lm
-$(B)/initrd.tar: $(UPROGS)
-	tar --format=ustar -C $(B)/user -cf $@ $(notdir $(UPROGS))
+	$(HOSTCC) -static -O2 -Wall -Wextra -o $@ $< -lm
+$(B)/initrd.tar: $(UPROGS) tests/root $(wildcard tests/root/* tests/root/*/*) $(ROOT)
+	cp -a tests/root/. $(if $(ROOT),$(ROOT)/.) $(B)/root/
+	tar --format=ustar --owner=0 --group=0 -C $(B)/root -cf $@ .
 .SECONDARY:
 
 # QEMU: a q35 machine with UEFI firmware, the ESP as a directory, an NVMe disk.

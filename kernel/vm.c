@@ -10,7 +10,7 @@ static Spin lock;                    /* all page tables, for now */
 static uint64_t kva_next = KVA_BASE; /* KVA is handed out upwards and not taken back yet */
 static bool has_1g;
 #define SIZE(level) (PAGE << 9 * (level)) /* what an entry at a level maps: 0 4 KiB, 1 2 MiB, 2 1 GiB */
-#define RESERVE (32 * MiB)               /* free memory that processes cannot take: the kernel's own needs */
+
 
 /* The entry that maps va at `level`, the tables above it made on the way if `make`. Null if they are not there, or if
    a larger page already maps va. */
@@ -191,6 +191,39 @@ void space_free(uint64_t root) /* not the address space in use on any processor 
     page_free(root, 0);
 }
 uint64_t uvm_resolve(uint64_t root, uint64_t va) { return resolve(P2V(root), va); }
+
+/* One page of `from`, at `level`, copied into `to` at the same address with the same permissions. A 2 MiB page stays
+   one if there is a free block for it, and becomes 512 small ones if not. */
+static int copy_page(uint64_t *to, uint64_t va, uint64_t e, int level)
+{
+    uint64_t src = e & PTE_ADDR & ~(SIZE(level) - 1), flags = e & ~PTE_ADDR, pa;
+    if (pmm_free_bytes() < RESERVE + SIZE(level)) return -1;
+    if (level && !(pa = page_alloc(9 * (unsigned)level))) {
+        for (uint64_t off = 0; off < SIZE(level); off += SIZE(level - 1))
+            if (copy_page(to, va + off, (src + off) | (flags & ~(level == 1 ? PTE_PS : 0)), level - 1)) return -1;
+        return 0;
+    }
+    if (!level && !(pa = page_alloc(0))) return -1;
+    memcpy(P2V(pa), P2V(src), SIZE(level)); /* not under the lock: the tables are not touched */
+    uint64_t f = spin_lock(&lock), *d = entry(to, va, level, true);
+    if (d) *d = pa | flags;
+    spin_unlock(&lock, f);
+    if (!d) page_free(pa, 9 * (unsigned)level);
+    return d ? 0 : -1;
+}
+static int copy_table(uint64_t *to, uint64_t *t, int level, uint64_t va, int n)
+{
+    for (int i = 0; i < n; i++) {
+        uint64_t e = t[i], at = va + (uint64_t)i * SIZE(level);
+        if (!(e & PTE_P)) continue;
+        if (level == 0 || (e & PTE_PS) ? copy_page(to, at, e, level) : copy_table(to, P2V(e & PTE_ADDR), level - 1, at, 512)) return -1;
+    }
+    return 0;
+}
+/* All of one process's memory again in another's empty address space: fork. The process whose memory it is must be
+   the caller, so nothing changes under the copy. 0, or -1 when memory runs out (what was copied stays, for the caller
+   to free with the space). */
+int uvm_copy(uint64_t to, uint64_t from) { return copy_table(P2V(to), P2V(from), 3, 0, 256); }
 
 /* A 2 MiB page as 512 small ones with the same permissions: for an unmap or a protection change of part of it. The
    buddy allocator takes the pieces back one by one just as well. */

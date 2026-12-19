@@ -1,45 +1,20 @@
-/* Processes: an address space, one thread, and Linux's x86-64 system calls by their numbers, so that a static Linux
-   binary runs here unchanged. What a process asks for it gets at once: memory is there when mmap or brk returns, in
-   2 MiB pages where the request is large enough, and nothing is filled in later by faults. The exception is the stack,
-   which starts small and grows when touched.
-   Not here yet: files, more than one thread, fork and exec, signals other than the fatal ones. */
+/* Processes: an address space, open files, a working directory and one thread; made by fork, turned into another
+   program by exec, ended by exit or by a fault, and waited for by their parent. What a process asks for it gets at
+   once: memory is there when mmap or brk returns, and fork copies all of a process's memory there and then, which is
+   why a program that only wants to start another should use vfork or posix_spawn (which borrow the parent's memory
+   until the exec). The exception is the stack, which starts small and grows when touched.
+   Not here yet: more than one thread in a process, signals other than the fatal ones. */
 #include "k.h"
 
-#define USER_MIN   (64 * KiB)            /* nothing is mapped below: a null pointer faults */
-#define PIE_BASE   0x0000555555400000ull /* where a position-independent executable goes */
-#define MMAP_BASE  0x0000600000000000ull /* mmap hands out addresses from MMAP_TOP down to here */
-#define MMAP_TOP   0x00007f0000000000ull
-#define STACK_TOP  0x00007fffffe00000ull
-#define STACK_MAX  (8 * MiB)
-#define STACK_INIT (128 * KiB)
-#define STACK_STEP (64 * KiB)
-
-enum { EPERM = 1, ENOENT = 2, ESRCH = 3, EBADF = 9, EAGAIN = 11, ENOMEM = 12, EFAULT = 14, EEXIST = 17, ENODEV = 19, EINVAL = 22,
-       ENOTTY = 25, ESPIPE = 29, ERANGE = 34, ENOSYS = 38 };
-
-typedef struct Vma {
-    uint64_t start, end;
-    struct Vma *next;
-} Vma;
-struct Proc {
-    int pid;
-    char name[16];
-    uint64_t root;      /* its address space */
-    uint64_t entry, sp; /* where it starts */
-    uint64_t brk0, brk; /* the heap after its image: where it began, where it ends */
-    uint64_t stack_lo;  /* the lowest address of its stack that has memory */
-    Vma *vmas;          /* the ranges mmap gave out, highest first, neighbours merged */
-    uint64_t tid_addr;
-    Thread *thread;
-    Spin lock;
-    WaitQ waiters;
-    bool exited;
-    int status;
-};
+#define ARG_MAX (1 * MiB) /* argv's and envp's strings together */
+#define ALL (1 << 30)
+static Spin procs; /* who is whose child, and how each one ended */
+static Proc *all;
+static Proc *dead; /* ended and nobody's to wait for: the reaper's */
+static WaitQ dead_wait;
 static atomic_int next_pid = 1;
 extern char ucopy_fault[], ucopy_fixup[];
 
-uint64_t proc_root(Proc *p) { return p->root; }
 static Proc *cur(void) { return this_cpu()->cur->proc; }
 
 uint64_t rand64(void)
@@ -54,34 +29,145 @@ uint64_t rand64(void)
     v = (v ^ v >> 27) * 0x94d049bb133111eb;
     return v ^ v >> 31;
 }
+long copy_str(char *dst, uint64_t src, uint64_t max)
+{
+    for (uint64_t i = 0, c; i < max; i += c) { /* a page of the process's at a time, so nothing past the string's own pages is touched */
+        c = MIN(max - i, PAGE - ((src + i) & (PAGE - 1)));
+        if (copy_in(dst + i, src + i, c)) return -EFAULT;
+        for (uint64_t j = i; j < i + c; j++)
+            if (!dst[j]) return (long)j;
+    }
+    return -ENAMETOOLONG;
+}
 
-/* ---- a process's memory, from the kernel ---- */
+/* ---- address spaces ---- */
 
-static bool urange(uint64_t a, uint64_t n) { return a < USER_END && n <= USER_END - a; }
-static long copy_in(void *dst, uint64_t src, uint64_t n) { return urange(src, n) && !ucopy(dst, (void *)src, n) ? 0 : -EFAULT; }
-static long copy_out(uint64_t dst, const void *src, uint64_t n) { return urange(dst, n) && !ucopy((void *)dst, src, n) ? 0 : -EFAULT; }
+static Space *space_create(void)
+{
+    Space *s = kzalloc(sizeof *s);
+    if (s && !(s->root = space_new())) kfree(s), s = nullptr;
+    if (s) s->refs = 1;
+    return s;
+}
+void space_put(Space *s) /* not the one this processor is on, if it is the last reference */
+{
+    if (atomic_fetch_sub(&s->refs, 1) != 1) return;
+    space_free(s->root);
+    for (Vma *v = s->vmas, *n; v; v = n) n = v->next, kfree(v);
+    kfree(s);
+}
+static Space *space_clone(Space *from) /* the caller's own, copied: fork */
+{
+    Space *s = space_create();
+    Vma **pp = s ? &s->vmas : nullptr, *c = nullptr;
+    if (!s) return nullptr;
+    s->brk0 = from->brk0, s->brk = from->brk, s->stack_lo = from->stack_lo;
+    for (Vma *v = from->vmas; v && (c = kmalloc(sizeof *c)); v = v->next, pp = &c->next) *c = (Vma){v->start, v->end, nullptr}, *pp = c;
+    if ((from->vmas && !c) || uvm_copy(s->root, from->root)) space_put(s), s = nullptr;
+    return s;
+}
 
-[[noreturn]] static void proc_exit(int status)
+/* ---- the end of one ---- */
+
+static void list(Proc *p) { p->next = all, all = p; } /* procs held */
+static void unlist(Proc *p)
+{
+    Proc **pp = &all;
+    while (*pp != p) pp = &(*pp)->next;
+    *pp = p->next;
+}
+static void bury(Proc *p) /* procs held; p has ended, or is about to with no more use of itself */
+{
+    unlist(p);
+    p->sibling = dead, dead = p;
+    wq_wake(&dead_wait, 1);
+}
+static void reap(Proc *p) /* off every list */
+{
+    thread_join(p->thread);
+    kfree(p);
+}
+static void reaper(void *)
+{
+    for (;;) {
+        uint64_t f = spin_lock(&procs);
+        while (!dead) wq_sleep(&dead_wait, &procs);
+        Proc *p = dead;
+        dead = p->sibling;
+        spin_unlock(&procs, f);
+        reap(p);
+    }
+}
+void proc_init(void) { thread_spawn(reaper, nullptr, "reaper", 0); }
+
+void proc_exit(int status)
 {
     Proc *p = cur();
     thread_leave_user();
-    space_free(p->root);
-    for (Vma *v = p->vmas, *n; v; v = n) n = v->next, kfree(v);
-    uint64_t f = spin_lock(&p->lock);
+    space_put(p->space), files_put(p->files), node_put(p->cwd);
+    uint64_t f = spin_lock(&procs);
+    for (Proc *c = p->children, *n; c; c = n) { /* its children are nobody's now */
+        n = c->sibling;
+        c->parent = nullptr, c->detached = true;
+        if (c->exited) bury(c);
+    }
+    p->children = nullptr;
     p->exited = true, p->status = status;
-    wq_wake(&p->waiters, 1);
-    spin_unlock(&p->lock, f); /* whoever waits owns p from here */
+    wq_wake(&p->event, ALL);
+    if (p->parent)
+        wq_wake(&p->parent->child_wait, ALL);
+    else if (p->detached)
+        bury(p);
+    spin_unlock(&procs, f); /* whoever waits for p owns it from here */
     thread_exit();
 }
 int proc_wait(Proc *p)
 {
-    uint64_t f = spin_lock(&p->lock);
-    while (!p->exited) wq_sleep(&p->waiters, &p->lock);
-    spin_unlock(&p->lock, f);
+    uint64_t f = spin_lock(&procs);
+    while (!p->exited) wq_sleep(&p->event, &procs);
+    unlist(p);
+    spin_unlock(&procs, f);
     int status = p->status;
-    thread_join(p->thread);
-    kfree(p);
+    reap(p);
     return status;
+}
+long proc_wait4(Proc *p, long pid, uint64_t ustatus, uint64_t options)
+{
+    uint64_t f = spin_lock(&procs);
+    for (;;) {
+        Proc **pp = &p->children, *c;
+        bool any = false;
+        for (; (c = *pp); pp = &c->sibling) { /* pid: that child; -1: any; 0 or -group: any in the group */
+            if (pid > 0 ? c->pid != pid : pid != -1 && c->pgid != (pid ? -pid : p->pgid)) continue;
+            any = true;
+            if (c->exited) break;
+        }
+        if (c) {
+            *pp = c->sibling;
+            unlist(c);
+            spin_unlock(&procs, f);
+            int status = c->status, id = c->pid;
+            reap(c);
+            return ustatus && copy_out(ustatus, &status, 4) ? -EFAULT : id;
+        }
+        if (!any || (options & 1)) { /* no such child; or WNOHANG, and none has ended */
+            spin_unlock(&procs, f);
+            return any ? 0 : -ECHILD;
+        }
+        wq_sleep(&p->child_wait, &procs);
+    }
+}
+long proc_pgid(Proc *p, int pid, int set)
+{
+    uint64_t f = spin_lock(&procs);
+    Proc *t = !pid || pid == p->pid ? p : p->children;
+    while (t != p && t && t->pid != pid) t = t->sibling;
+    if (!t && set < 0) /* reading: anyone's */
+        for (t = all; t && t->pid != pid; t = t->next) {}
+    long r = t ? t->pgid : -ESRCH;
+    if (t && set >= 0) t->pgid = set ? set : t->pid, r = 0;
+    spin_unlock(&procs, f);
+    return r;
 }
 
 bool proc_trap(Frame *f)
@@ -92,10 +178,11 @@ bool proc_trap(Frame *f)
     Proc *p = cur();
     uint64_t addr = f->vec == 14 ? rdcr2() : 0;
     if (f->vec == 14 && p) {
-        if (!(f->err & 1) && addr < p->stack_lo && addr >= STACK_TOP - STACK_MAX) { /* nothing there, just below its stack: more stack */
+        Space *s = p->space;
+        if (!(f->err & 1) && addr < s->stack_lo && addr >= STACK_TOP - STACK_MAX) { /* nothing there, just below its stack: more stack */
             uint64_t lo = DOWN(addr, STACK_STEP);
-            if (!uvm_alloc(p->root, lo, p->stack_lo - lo, PTE_U | PTE_W | PTE_NX)) {
-                p->stack_lo = lo;
+            if (!uvm_alloc(s->root, lo, s->stack_lo - lo, PTE_U | PTE_W | PTE_NX)) {
+                s->stack_lo = lo;
                 return true;
             }
         }
@@ -113,7 +200,7 @@ bool proc_trap(Frame *f)
     proc_exit(sig);
 }
 
-/* ---- starting one ---- */
+/* ---- a program into an address space ---- */
 
 typedef struct {
     uint8_t ident[16];
@@ -127,370 +214,257 @@ typedef struct {
     uint32_t type, flags;
     uint64_t offset, vaddr, paddr, filesz, memsz, align;
 } Phdr;
+typedef struct {
+    char *buf; /* argv's strings one after another, then envp's */
+    uint64_t len, cap;
+    int argc, envc;
+} Args;
 
-/* The image's segments into p's space. Static executables only: one with an interpreter (a dynamic linker) is refused. */
-static bool load(Proc *p, const uint8_t *img, uint64_t size, uint64_t *phdr, uint64_t *phnum)
+/* The file's segments into s. Static executables only: one with an interpreter (a dynamic linker) is refused. */
+static bool load(Space *s, Node *n, uint64_t *entry, uint64_t *phdr, uint64_t *phnum)
 {
-    const Ehdr *eh = (const Ehdr *)img;
-    if (size < sizeof *eh || memcmp(eh->ident, "\177ELF\2\1", 6) || eh->machine != 62 || (eh->type != 2 && eh->type != 3) ||
-        eh->phentsize != sizeof(Phdr) || eh->phoff > size || eh->phnum > (size - eh->phoff) / sizeof(Phdr))
+    Ehdr eh;
+    Phdr ph[32];
+    if (node_read(n, &eh, sizeof eh, 0) != sizeof eh || memcmp(eh.ident, "\177ELF\2\1", 6) || eh.machine != 62 || (eh.type != 2 && eh.type != 3) ||
+        eh.phentsize != sizeof(Phdr) || eh.phnum > countof(ph) || node_read(n, ph, eh.phnum * sizeof *ph, eh.phoff) != (long)(eh.phnum * sizeof *ph))
         return false;
-    const Phdr *ph = (const Phdr *)(img + eh->phoff);
-    uint64_t bias = eh->type == 3 ? PIE_BASE : 0, top = 0;
-    *phdr = 0, *phnum = eh->phnum;
-    for (int i = 0; i < eh->phnum; i++) {
+    uint64_t bias = eh.type == 3 ? PIE_BASE : 0, top = 0;
+    *phdr = 0, *phnum = eh.phnum;
+    for (int i = 0; i < eh.phnum; i++) {
         if (ph[i].type == 3) return false;
         if (ph[i].type != 1) continue;
-        if (ph[i].vaddr >= MMAP_BASE - bias || ph[i].memsz >= MMAP_BASE - bias - ph[i].vaddr || ph[i].filesz > ph[i].memsz ||
-            ph[i].offset > size || ph[i].filesz > size - ph[i].offset)
-            return false;
+        if (ph[i].vaddr >= MMAP_BASE - bias || ph[i].memsz >= MMAP_BASE - bias - ph[i].vaddr || ph[i].filesz > ph[i].memsz) return false;
         uint64_t va = ph[i].vaddr + bias, lo = DOWN(va, PAGE), hi = UP(va + ph[i].memsz, PAGE);
         uint64_t flags = PTE_U | (ph[i].flags & 2 ? PTE_W : 0) | (ph[i].flags & 1 ? 0 : PTE_NX);
-        if (lo < USER_MIN || uvm_alloc(p->root, lo, hi - lo, flags) || uvm_write(p->root, va, img + ph[i].offset, ph[i].filesz)) return false;
-        if (ph[i].offset <= eh->phoff && eh->phoff - ph[i].offset < ph[i].filesz) *phdr = va + eh->phoff - ph[i].offset;
+        if (lo < USER_MIN || uvm_alloc(s->root, lo, hi - lo, flags)) return false;
+        for (uint64_t done = 0, c; done < ph[i].filesz; done += c) { /* straight from the file into the pages it will run from */
+            c = MIN(ph[i].filesz - done, PAGE - ((va + done) & (PAGE - 1)));
+            if (node_read(n, P2V(uvm_resolve(s->root, va + done)), c, ph[i].offset + done) != (long)c) return false;
+        }
+        if (ph[i].offset <= eh.phoff && eh.phoff - ph[i].offset < ph[i].filesz) *phdr = va + eh.phoff - ph[i].offset;
         top = MAX(top, hi);
     }
-    p->entry = eh->entry + bias, p->brk0 = p->brk = top;
-    return top && p->entry < top;
+    *entry = eh.entry + bias, s->brk0 = s->brk = top;
+    return top && *entry < top;
 }
 
 /* What a program finds on its stack: argc, argv, envp, the auxiliary vector, and above them the strings they point to.
-   All of it fits the stack's top page for now. Returns the stack pointer, or 0. */
-static uint64_t stack_build(Proc *p, const char *path, const char *const argv[], uint64_t phdr, uint64_t phnum)
+   Returns the stack pointer, or 0. */
+static uint64_t stack_build(Space *s, const char *path, const Args *a, uint64_t entry, uint64_t phdr, uint64_t phnum)
 {
-    enum { MAXARG = 64 };
-    static const char *const envp[] = {"PATH=/bin", "HOME=/", nullptr};
-    uint64_t base = STACK_TOP - PAGE, top = PAGE, ua[MAXARG], ue[MAXARG], argc = 0, envc = 0, rnd[2] = {rand64(), rand64()};
-    char *page = kzalloc(PAGE);
-    if (!page) return 0;
-#define PUSH(src, n) (top -= (n), memcpy(page + top, src, n), base + top)
-    uint64_t urnd = PUSH(rnd, 16), uplat = PUSH("x86_64", 7), ufn = 0;
-    bool ok = strlen(path) < 256;
-    if (ok) ufn = PUSH(path, strlen(path) + 1);
-    for (; ok && argv[argc]; argc++)
-        if ((ok = argc < MAXARG && strlen(argv[argc]) < top - PAGE / 2)) ua[argc] = PUSH(argv[argc], strlen(argv[argc]) + 1);
-    for (; ok && envp[envc]; envc++) ue[envc] = PUSH(envp[envc], strlen(envp[envc]) + 1);
     uint32_t id[4], id7[4];
     cpuid(1, 0, id);
     cpuid(7, 0, id7);
-    uint64_t aux[][2] = {{3, phdr}, {4, sizeof(Phdr)}, {5, phnum}, {6, PAGE}, {7, 0}, {8, 0}, {9, p->entry}, {11, 0}, {12, 0}, {13, 0},
-                         {14, 0}, {16, id[3]}, {17, 100}, {23, 0}, {25, urnd}, {26, id7[1] & 1 ? 2 : 0 /* fs and gs bases can be set in user mode */},
-                         {15, uplat}, {31, ufn}, {0, 0}};
-    uint64_t n = 1 + argc + 1 + envc + 1 + 2 * countof(aux), sp = 0;
-    top = DOWN(top, 16) - UP(n, 2) * 8; /* the stack pointer is 16-aligned when a program starts */
-    if (ok && top < PAGE) { /* the strings left at least half the page, the vectors are far smaller: it has not wrapped */
-        uint64_t *w = (uint64_t *)(page + top);
-        *w++ = argc;
-        for (uint64_t i = 0; i < argc; i++) *w++ = ua[i];
-        *w++ = 0;
-        for (uint64_t i = 0; i < envc; i++) *w++ = ue[i];
-        *w++ = 0;
-        memcpy(w, aux, sizeof aux);
-        if (!uvm_write(p->root, base, page, PAGE)) sp = base + top;
+    uint64_t plen = strlen(path) + 1, strings = UP(a->len + plen + 7 + 16, 16), rnd[2] = {rand64(), rand64()};
+    uint64_t aux[][2] = {{3, phdr}, {4, sizeof(Phdr)}, {5, phnum}, {6, PAGE}, {7, 0},    {8, 0},  {9, entry}, {11, 0}, {12, 0}, {13, 0},
+                         {14, 0},   {16, id[3]},       {17, 100},  {23, 0},   {25, 0},   {26, id7[1] & 1 ? 2 : 0 /* fs and gs bases can be set in user mode */},
+                         {15, 0},   {31, 0},           {0, 0}};
+    uint64_t nvec = 1 + (uint64_t)a->argc + 1 + (uint64_t)a->envc + 1 + 2 * countof(aux), total = strings + UP(nvec, 2) * 8;
+    uint64_t size = UP(total + STACK_INIT, STACK_STEP), base = STACK_TOP - total, at = base + total - strings;
+    char *img = total <= STACK_MAX / 2 ? kzalloc(total) : nullptr, *str = a->buf;
+    if (!img) return 0;
+    uint64_t *w = (uint64_t *)img;
+    memcpy(img + (at - base), a->buf, a->len);
+    *w++ = (uint64_t)a->argc;
+    for (int i = 0; i < a->argc + a->envc; i++) {
+        if (i == a->argc) *w++ = 0;
+        size_t l = strlen(str) + 1;
+        *w++ = at, at += l, str += l;
     }
-    kfree(page);
-    return sp;
+    w += a->envc ? 1 : 2; /* the vectors' ends: zeroes already */
+    for (unsigned i = 0; i < countof(aux); i++) { /* the three that point at strings: the file's name, the platform's, random bytes */
+        const void *src = aux[i][0] == 31 ? (const void *)path : aux[i][0] == 15 ? (const void *)"x86_64" : aux[i][0] == 25 ? (const void *)rnd : nullptr;
+        size_t l = aux[i][0] == 31 ? plen : aux[i][0] == 15 ? 7 : 16;
+        if (src) memcpy(img + (at - base), src, l), aux[i][1] = at, at += l;
+    }
+    memcpy(w, aux, sizeof aux);
+    s->stack_lo = STACK_TOP - size;
+    bool ok = !uvm_alloc(s->root, s->stack_lo, size, PTE_U | PTE_W | PTE_NX) && !uvm_write(s->root, base, img, total);
+    kfree(img);
+    return ok ? base : 0; /* 16-aligned, as a program expects at its start */
 }
+
+/* A script's first line, "#!interpreter [argument]", in front of the arguments: the interpreter replaces argv[0], and
+   the script's own path follows it. The path becomes the interpreter's. */
+static long shebang(char *line, char *path, Args *a)
+{
+    char *in = line + 2, *arg, *e;
+    while (*in == ' ' || *in == '\t') in++;
+    for (e = in; *e && *e != '\n'; e++) {}
+    while (e > in && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r')) e--;
+    *e = 0;
+    for (arg = in; *arg && *arg != ' ' && *arg != '\t'; arg++) {}
+    if (*arg) *arg++ = 0;
+    while (*arg == ' ' || *arg == '\t') arg++;
+    if (!*in) return -ENOEXEC;
+    size_t il = strlen(in) + 1, al = *arg ? strlen(arg) + 1 : 0, pl = strlen(path) + 1, old = a->argc ? strlen(a->buf) + 1 : 0;
+    if (a->len - old + il + al + pl > a->cap) return -E2BIG;
+    memmove(a->buf + il + al + pl, a->buf + old, a->len - old);
+    memcpy(a->buf, in, il), memcpy(a->buf + il, arg, al), memcpy(a->buf + il + al, path, pl);
+    a->len += il + al + pl - old, a->argc += 1 + (al != 0) + !old;
+    memcpy(path, in, il);
+    return 0;
+}
+/* The program a path names, loaded into a new address space with its stack built: what a process starts in. */
+static long image(Proc *p, char *path /* PATH_MAX bytes */, Args *a, Space **space, Frame *start, char name[16])
+{
+    for (int depth = 0;; depth++) {
+        char head[256];
+        long err, got;
+        uint64_t entry, phdr, phnum, sp = 0;
+        Node *n = fs_exec(p, path, &err);
+        if (!n) return err;
+        if ((got = node_read(n, head, sizeof head - 1, 0)) > 2 && head[0] == '#' && head[1] == '!') {
+            node_put(n);
+            head[got] = 0;
+            if ((err = depth < 4 ? shebang(head, path, a) : -ELOOP)) return err;
+            continue;
+        }
+        Space *s = space_create();
+        bool ok = s && load(s, n, &entry, &phdr, &phnum) && (sp = stack_build(s, path, a, entry, phdr, phnum));
+        node_put(n);
+        if (!ok) {
+            if (s) space_put(s);
+            return s && !sp && pmm_free_bytes() > 2 * RESERVE ? -ENOEXEC : -ENOMEM;
+        }
+        const char *base = path;
+        for (const char *c = path; *c; c++)
+            if (*c == '/') base = c + 1;
+        strlcpy(name, base, 16);
+        *space = s, *start = (Frame){.rip = entry, .cs = 0x23, .rflags = 0x202, .rsp = sp, .ss = 0x1b};
+        return 0;
+    }
+}
+
 static void user_start(void *arg)
 {
-    Proc *p = arg;
-    Frame f = {.rip = p->entry, .cs = 0x23, .rflags = 0x202, .rsp = p->sp, .ss = 0x1b};
     irq_off();
-    user_enter(&f);
+    user_enter(&((Proc *)arg)->start);
 }
 Proc *proc_spawn(const char *path, const char *const argv[], int cpu)
 {
-    const void *img;
-    uint64_t size, phdr, phnum;
-    if (!initrd_find(path, &img, &size)) return nullptr;
+    static const char *const envp[] = {"PATH=/bin", "HOME=/", "TERM=vt100", nullptr};
     Proc *p = kzalloc(sizeof *p);
-    if (!p) return nullptr;
-    const char *name = path;
-    for (const char *s = path; *s; s++)
-        if (*s == '/') name = s + 1;
-    strlcpy(p->name, name, sizeof p->name);
-    p->pid = atomic_fetch_add(&next_pid, 1);
-    p->stack_lo = STACK_TOP - STACK_INIT;
-    if ((p->root = space_new())) {
-        if (load(p, img, size, &phdr, &phnum) && !uvm_alloc(p->root, p->stack_lo, STACK_INIT, PTE_U | PTE_W | PTE_NX) &&
-            (p->sp = stack_build(p, path, argv, phdr, phnum)) && (p->thread = thread_spawn_user(user_start, p, p->name, cpu, p)))
-            return p;
-        space_free(p->root);
-    }
-    kfree(p);
-    return nullptr;
-}
-
-/* ---- mmap's ranges ---- */
-
-static bool vma_overlap(Proc *p, uint64_t start, uint64_t end)
-{
-    for (Vma *v = p->vmas; v && v->end > start; v = v->next)
-        if (v->start < end) return true;
-    return false;
-}
-/* [start, end), which overlaps none, is mmap's. False: no memory to note it. */
-static bool vma_add(Proc *p, uint64_t start, uint64_t end)
-{
-    Vma **pa = nullptr, **pp = &p->vmas; /* pa: the link to the range just above the new one; pp: to the one below */
-    while (*pp && (*pp)->start > start) pa = pp, pp = &(*pp)->next;
-    Vma *below = *pp, *above = pa ? *pa : nullptr;
-    bool ja = above && above->start == end, jb = below && below->end == start;
-    if (ja && jb) {
-        above->start = below->start, above->next = below->next;
-        kfree(below);
-    } else if (ja)
-        above->start = start;
-    else if (jb)
-        below->end = end;
-    else {
-        Vma *v = kmalloc(sizeof *v);
-        if (!v) return false;
-        *v = (Vma){start, end, below};
-        *pp = v;
-    }
-    return true;
-}
-/* Nothing in [start, end) is mmap's any more. False: no memory to cut a range in two, and nothing has changed. */
-static bool vma_remove(Proc *p, uint64_t start, uint64_t end)
-{
-    for (Vma **pp = &p->vmas, *v; (v = *pp) && v->end > start;) {
-        if (v->start >= end)
-            pp = &v->next;
-        else if (v->start < start && v->end > end) {
-            Vma *lo = kmalloc(sizeof *lo);
-            if (!lo) return false;
-            *lo = (Vma){v->start, start, v->next};
-            v->start = end, v->next = lo;
-            break;
-        } else if (v->start < start)
-            v->end = start, pp = &v->next;
-        else if (v->end > end)
-            v->start = end, pp = &v->next;
-        else {
-            *pp = v->next;
-            kfree(v);
+    char *full = kmalloc(PATH_MAX);
+    Args a = {.buf = kmalloc(16 * KiB), .cap = 16 * KiB};
+    bool ok = p && full && a.buf && strlen(path) < PATH_MAX - 8;
+    for (int e = 0; ok && e < 2; e++)
+        for (const char *const *v = e ? envp : argv; ok && *v; v++, e ? a.envc++ : a.argc++)
+            if ((ok = a.len + strlen(*v) < a.cap)) memcpy(a.buf + a.len, *v, strlen(*v) + 1), a.len += strlen(*v) + 1;
+    if (ok) {
+        bool bare = true; /* a bare name is a program of /bin */
+        for (const char *c = path; *c; c++) bare &= *c != '/';
+        ksnprintf(full, PATH_MAX, "%s%s", bare ? "/bin/" : "", path);
+        p->pid = p->pgid = p->sid = atomic_fetch_add(&next_pid, 1), p->umask = 022;
+        p->cwd = fs_root();
+        ok = (p->files = files_new()) && !image(p, full, &a, &p->space, &p->start, p->name) && (p->thread = thread_create(user_start, p, p->name, cpu, p));
+        if (!ok) {
+            if (p->space) space_put(p->space);
+            if (p->files) files_put(p->files);
+            node_put(p->cwd);
         }
     }
-    return true;
-}
-/* The highest free range of len bytes, on a 2 MiB boundary if it is large enough for such pages; or 0. */
-static uint64_t vma_gap(Proc *p, uint64_t len)
-{
-    uint64_t align = len >= 2 * MiB ? 2 * MiB : PAGE, hi = MMAP_TOP;
-    for (Vma *v = p->vmas;; v = v->next) {
-        uint64_t lo = v ? MAX(v->end, MMAP_BASE) : MMAP_BASE;
-        if (hi > lo && hi - lo >= len && DOWN(hi - len, align) >= lo) return DOWN(hi - len, align);
-        if (!v || v->start <= MMAP_BASE) return 0;
-        hi = MIN(hi, v->start);
+    kfree(full), kfree(a.buf);
+    if (!ok) {
+        kfree(p);
+        return nullptr;
     }
+    uint64_t f = spin_lock(&procs);
+    list(p);
+    spin_unlock(&procs, f);
+    thread_start(p->thread);
+    return p;
 }
 
-/* ---- system calls ---- */
-
-static uint64_t prot_flags(uint64_t prot) /* PROT_READ 1, WRITE 2, EXEC 4; none: memory the process cannot touch */
+/* clone(2), as far as it makes a process: fork (the child gets a copy of everything) and vfork (it runs in the
+   parent's memory, and the parent waits, until it execs or exits). */
+long proc_fork(Proc *p, Frame *f, uint64_t flags, uint64_t stack, uint64_t ptid, uint64_t ctid, uint64_t tls)
 {
-    return (prot & 7 ? PTE_U : 0) | (prot & 2 ? PTE_W : 0) | (prot & 4 ? 0 : PTE_NX);
-}
-static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64_t flags)
-{
-    enum { FIXED = 0x10, ANON = 0x20, NOREPLACE = 0x100000 };
-    if (!len || len > USER_END || (addr & (PAGE - 1))) return -EINVAL;
-    len = UP(len, PAGE);
-    if (!(flags & ANON)) return -ENODEV; /* files: when there are files */
-    if ((prot & 7) && len > pmm_free_bytes()) return -ENOMEM;
-    if (flags & (FIXED | NOREPLACE)) {
-        if (addr < USER_MIN || !urange(addr, len)) return -ENOMEM;
-        if (flags & NOREPLACE) {
-            if (vma_overlap(p, addr, addr + len)) return -EEXIST;
-        } else {
-            if (!vma_remove(p, addr, addr + len)) return -ENOMEM;
-            uvm_free(p->root, addr, len);
-        }
-    } else if (addr < MMAP_BASE || addr >= MMAP_TOP || len > MMAP_TOP - addr || vma_overlap(p, addr, addr + len)) { /* no hint we can follow */
-        if (!(addr = vma_gap(p, len))) return -ENOMEM;
-    }
-    if (!vma_add(p, addr, addr + len)) return -ENOMEM;
-    if ((prot & 7) && uvm_alloc(p->root, addr, len, prot_flags(prot))) {
-        uvm_free(p->root, addr, len);
-        vma_remove(p, addr, addr + len); /* if even that fails, the range stays reserved and empty */
+    enum { VM = 0x100, FILES = 0x400, VFORK = 0x4000, THREAD = 0x10000, SETTLS = 0x80000, PARENT_SETTID = 0x100000,
+           CHILD_CLEARTID = 0x200000, CHILD_SETTID = 0x1000000 };
+    if ((flags & THREAD) || ((flags & VM) && !(flags & VFORK))) return -ENOSYS; /* threads: not yet */
+    Proc *c = kzalloc(sizeof *c);
+    if (!c) return -ENOMEM;
+    *c = (Proc){.pid = atomic_fetch_add(&next_pid, 1), .pgid = p->pgid, .sid = p->sid, .umask = p->umask, .sigign = p->sigign, .start = *f, .parent = p};
+    memcpy(c->name, p->name, sizeof c->name);
+    c->start.rax = 0; /* what fork returns in the child */
+    if (stack) c->start.rsp = stack;
+    if (flags & VM)
+        atomic_fetch_add(&p->space->refs, 1), c->space = p->space;
+    else
+        c->space = space_clone(p->space);
+    if (c->space) c->files = flags & FILES ? files_ref(p->files) : files_copy(p->files);
+    /* A child in the parent's memory stays on the parent's processor: that is where the memory's translations are kept right. */
+    if (c->files) c->thread = thread_create(user_start, c, c->name, flags & VM ? (int)this_cpu()->id : -1, c);
+    Thread *t = c->thread;
+    if (!t) {
+        if (c->files) files_put(c->files);
+        if (c->space) space_put(c->space);
+        kfree(c);
         return -ENOMEM;
     }
-    return (long)addr;
-}
-static long sys_munmap(Proc *p, uint64_t addr, uint64_t len)
-{
-    if ((addr & (PAGE - 1)) || !len || !urange(addr, len)) return -EINVAL;
-    len = UP(len, PAGE);
-    if (!vma_remove(p, addr, addr + len)) return -ENOMEM;
-    uvm_free(p->root, addr, len);
-    return 0;
-}
-static long sys_mprotect(Proc *p, uint64_t addr, uint64_t len, uint64_t prot)
-{
-    if ((addr & (PAGE - 1)) || !urange(addr, len)) return -EINVAL;
-    len = UP(len, PAGE);
-    if (prot & 7) /* what mmap reserved without access gets its memory now that it can be touched */
-        for (Vma *v = p->vmas; v && v->end > addr; v = v->next) {
-            uint64_t a = MAX(v->start, addr), b = MIN(v->end, addr + len);
-            if (a < b && uvm_alloc(p->root, a, b - a, prot_flags(prot))) return -ENOMEM;
-        }
-    uvm_protect(p->root, addr, len, prot_flags(prot));
-    return 0;
-}
-static long sys_brk(Proc *p, uint64_t addr)
-{
-    uint64_t old = UP(p->brk, PAGE), new = UP(addr, PAGE);
-    if (addr < p->brk0 || addr > MMAP_BASE) return (long)p->brk;
-    if (new > old && uvm_alloc(p->root, old, new - old, PTE_U | PTE_W | PTE_NX)) {
-        uvm_free(p->root, old, new - old);
-        return (long)p->brk;
+    c->cwd = node_ref(p->cwd);
+    c->tid_addr = flags & CHILD_CLEARTID ? ctid : 0;
+    t->fsbase = flags & SETTLS ? tls : rdmsr(MSR_FS_BASE), t->gsbase = rdmsr(MSR_KERNEL_GS_BASE);
+    uint64_t fl = irq_save();
+    xsave(t->xsave); /* the vector and floating-point registers as they are now */
+    irq_restore(fl);
+    int pid = c->pid;
+    if (flags & PARENT_SETTID) copy_out(ptid, &pid, 4);
+    if (flags & CHILD_SETTID) flags & VM ? (void)copy_out(ctid, &pid, 4) : (void)uvm_write(c->space->root, ctid, &pid, 4);
+    fl = spin_lock(&procs);
+    c->sibling = p->children, p->children = c;
+    list(c);
+    spin_unlock(&procs, fl);
+    thread_start(t);
+    if (flags & VFORK) {
+        fl = spin_lock(&procs);
+        while (!c->exec_done && !c->exited) wq_sleep(&c->event, &procs); /* c stays ours to look at: only we can wait for it */
+        spin_unlock(&procs, fl);
     }
-    if (new < old) uvm_free(p->root, new, old - new);
-    return (long)(p->brk = addr);
+    return pid;
 }
 
-static long sys_write(uint64_t fd, uint64_t buf, uint64_t n)
+static long args_in(Args *a, uint64_t uvec, int *count) /* a vector of strings in the process's memory */
 {
-    char b[256];
-    if (fd != 1 && fd != 2) return -EBADF;
-    for (uint64_t done = 0, c; done < n; done += c) {
-        c = MIN(n - done, sizeof b);
-        if (copy_in(b, buf + done, c)) return done ? (long)done : -EFAULT;
-        console_write(b, c);
+    for (uint64_t ptr; uvec; uvec += 8, (*count)++) {
+        if (copy_in(&ptr, uvec, 8)) return -EFAULT;
+        if (!ptr) break;
+        long l = copy_str(a->buf + a->len, ptr, a->cap - a->len);
+        if (l < 0) return l == -ENAMETOOLONG ? -E2BIG : l;
+        a->len += (uint64_t)l + 1;
     }
-    return (long)n;
-}
-static long sys_writev(uint64_t fd, uint64_t iov, uint64_t n)
-{
-    long total = 0;
-    if (n > 1024) return -EINVAL;
-    for (uint64_t i = 0; i < n; i++) {
-        uint64_t v[2];
-        if (copy_in(v, iov + 16 * i, 16)) return total ? total : -EFAULT;
-        long r = sys_write(fd, v[0], v[1]);
-        if (r < 0) return total ? total : r;
-        total += r;
-        if ((uint64_t)r < v[1]) break;
-    }
-    return total;
-}
-static long sys_fstat(uint64_t fd, uint64_t st)
-{
-    struct {
-        uint64_t dev, ino, nlink;
-        uint32_t mode, uid, gid, pad;
-        uint64_t rdev, size, blksize, blocks, times[6], unused[3];
-    } s = {.ino = fd + 1, .nlink = 1, .mode = 0020620 /* a character device */, .rdev = 0x8800 + fd, .blksize = 1024};
-    static_assert(sizeof s == 144);
-    return fd > 2 ? -EBADF : copy_out(st, &s, sizeof s);
-}
-static long put_time(uint64_t ts, uint64_t ns) { return copy_out(ts, (uint64_t[2]){ns / 1000000000, ns % 1000000000}, 16); }
-static long sys_sleep(uint64_t req, bool absolute)
-{
-    uint64_t t[2];
-    if (copy_in(t, req, 16)) return -EFAULT;
-    if (t[1] >= 1000000000 || t[0] >> 33) return -EINVAL;
-    uint64_t ns = t[0] * 1000000000 + t[1], now = now_ns();
-    if (absolute) ns = ns > now ? ns - now : 0;
-    if (ns) thread_sleep(ns);
     return 0;
 }
-static long sys_getrandom(uint64_t buf, uint64_t n)
+long proc_exec(Proc *p, Frame *f, uint64_t upath, uint64_t uargv, uint64_t uenvp)
 {
-    for (uint64_t done = 0; done < n; done += 8) {
-        uint64_t v = rand64();
-        if (copy_out(buf + done, &v, MIN(n - done, 8))) return -EFAULT;
-    }
-    return (long)n;
-}
-static long sys_uname(uint64_t buf)
-{
-    static const char names[6][65] = {"Linux" /* whose system calls these are */, "micros", "6.6.0-micros", "micros", "x86_64", ""};
-    return copy_out(buf, names, sizeof names);
-}
-static long sys_arch_prctl(uint64_t code, uint64_t arg)
-{
-    uint64_t v;
-    switch (code) {
-    case 0x1001: /* the process's gs base waits in the other register while we use ours */
-    case 0x1002:
-        if (arg >= USER_END) return -EPERM;
-        wrmsr(code == 0x1002 ? MSR_FS_BASE : MSR_KERNEL_GS_BASE, arg);
-        return 0;
-    case 0x1003:
-    case 0x1004:
-        v = rdmsr(code == 0x1003 ? MSR_FS_BASE : MSR_KERNEL_GS_BASE);
-        return copy_out(arg, &v, 8);
-    }
-    return -EINVAL;
-}
-static long sys_prlimit(uint64_t resource, uint64_t old)
-{
-    uint64_t lim[2] = {~0ull, ~0ull};
-    if (resource == 3) lim[0] = STACK_MAX;       /* stack */
-    if (resource == 7) lim[0] = lim[1] = 1024;   /* open files */
-    return old ? copy_out(old, lim, 16) : 0;
-}
-static long sys_kill(Proc *p, uint64_t pid, uint64_t sig)
-{
-    if (pid != (uint64_t)p->pid) return -ESRCH;
-    if (sig > 64) return -EINVAL;
-    if (sig && sig != 17 && sig != 18 && sig != 23 && sig != 28) proc_exit((int)sig); /* no handlers yet: what is not ignored kills */
+    char *path = kmalloc(PATH_MAX), name[16];
+    Args a = {.buf = kmalloc(ARG_MAX), .cap = ARG_MAX};
+    Space *s = nullptr, *old = p->space;
+    Frame start;
+    long r = path && a.buf ? copy_str(path, upath, PATH_MAX) : -ENOMEM;
+    if (r >= 0) r = args_in(&a, uargv, &a.argc);
+    if (!r) r = args_in(&a, uenvp, &a.envc);
+    if (!r) r = image(p, path, &a, &s, &start, name);
+    kfree(path), kfree(a.buf);
+    if (r) return r;
+    /* From here there is no old program to return an error to. */
+    Thread *t = this_cpu()->cur;
+    uint64_t fl = irq_save();
+    p->space = s;
+    wrcr3(s->root);
+    memset(t->xsave, 0, xsave_size), *(uint32_t *)((char *)t->xsave + 24) = 0x1f80; /* registers as a new program finds them */
+    xrstor(t->xsave), this_cpu()->fpu = t;
+    wrmsr(MSR_FS_BASE, 0), wrmsr(MSR_KERNEL_GS_BASE, 0);
+    irq_restore(fl);
+    space_put(old);
+    files_exec(p->files);
+    memcpy(p->name, name, sizeof name), memcpy(t->name, name, sizeof name);
+    p->tid_addr = 0;
+    fl = spin_lock(&procs);
+    p->exec_done = true; /* a vfork parent has its memory to itself again */
+    wq_wake(&p->event, ALL);
+    spin_unlock(&procs, fl);
+    *f = start;
     return 0;
-}
-
-void syscall(Frame *f)
-{
-    static atomic_ulong warned[8];
-    Proc *p = cur();
-    uint64_t a = f->rdi, b = f->rsi, c = f->rdx, d = f->r10, zero[4] = {0};
-    long r;
-    irq_on();
-    switch (f->rax) {
-    case 0: r = a ? -EBADF : 0; break;                                         /* read: nothing to read yet */
-    case 1: r = sys_write(a, b, c); break;
-    case 3: r = a > 2 ? -EBADF : 0; break;                                     /* close */
-    case 5: r = sys_fstat(a, b); break;
-    case 8: r = a > 2 ? -EBADF : -ESPIPE; break;                               /* lseek */
-    case 9: r = sys_mmap(p, a, b, c, d); break;
-    case 10: r = sys_mprotect(p, a, b, c); break;
-    case 11: r = sys_munmap(p, a, b); break;
-    case 12: r = sys_brk(p, a); break;
-    case 13: r = c ? copy_out(c, zero, 32) : 0; break;                         /* rt_sigaction: noted nowhere, nothing is delivered */
-    case 14: r = c ? copy_out(c, zero, MIN(d, 8)) : 0; break;                  /* rt_sigprocmask */
-    case 16: r = a > 2 ? -EBADF : -ENOTTY; break;                              /* ioctl: no terminal */
-    case 20: r = sys_writev(a, b, c); break;
-    case 24: thread_yield(), r = 0; break;                                     /* sched_yield */
-    case 28:                                                                   /* madvise: 4, "don't need", promises zeroes */
-        r = (a & (PAGE - 1)) || !urange(a, b) ? -EINVAL : 0;
-        if (!r && c == 4) uvm_zero(p->root, a, UP(b, PAGE));
-        break;
-    case 35: r = sys_sleep(a, false); break;                                   /* nanosleep */
-    case 39: case 186: r = p->pid; break;                                      /* getpid, gettid */
-    case 60: case 231: proc_exit((int)(a & 0xff) << 8);                        /* exit, exit_group */
-    case 62: r = sys_kill(p, a, b); break;
-    case 63: r = sys_uname(a); break;
-    case 79: r = b < 2 ? -ERANGE : copy_out(a, "/", 2) ? -EFAULT : 2; break;   /* getcwd */
-    case 102: case 104: case 107: case 108: case 110: r = 0; break;            /* get*id: one user, no parent */
-    case 131: r = b ? copy_out(b, (uint64_t[3]){0, 2 /* disabled */, 0}, 24) : 0; break; /* sigaltstack */
-    case 158: r = sys_arch_prctl(a, b); break;
-    case 202: r = (b & 0x7f) == 1 ? 0 : -ENOSYS; break;                        /* futex: with one thread, a wake wakes nobody */
-    case 218: p->tid_addr = a, r = p->pid; break;                              /* set_tid_address */
-    case 228: r = a > 11 ? -EINVAL : put_time(b, now_ns()); break;             /* clock_gettime: every clock is time since boot */
-    case 229: r = a > 11 ? -EINVAL : b ? put_time(b, 1) : 0; break;            /* clock_getres */
-    case 230: r = a > 11 ? -EINVAL : sys_sleep(c, b & 1); break;               /* clock_nanosleep */
-    case 234: r = sys_kill(p, b, c); break;                                    /* tgkill: the one thread */
-    case 257: case 262: r = f->rax == 262 && (d & 0x1000) && a <= 2 ? sys_fstat(a, c) : -ENOENT; break; /* openat; newfstatat */
-    case 267: r = -ENOENT; break;                                              /* readlinkat */
-    case 273: r = 0; break;                                                    /* set_robust_list */
-    case 302: r = a && a != (uint64_t)p->pid ? -ESRCH : sys_prlimit(b, d); break;
-    case 318: r = sys_getrandom(a, b); break;
-    default: /* said once a call: what a program wanted that is not here */
-        if (f->rax != 334 /* rseq: every program asks, none needs it */ &&
-            !(atomic_fetch_or(&warned[f->rax >> 6 & 7], 1ul << (f->rax & 63)) >> (f->rax & 63) & 1))
-            kprintf("proc %d (%s): system call %lu is not here\n", p->pid, p->name, f->rax);
-        r = -ENOSYS;
-    }
-    f->rax = (uint64_t)r;
 }

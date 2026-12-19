@@ -1,0 +1,319 @@
+/* Linux's x86-64 system calls, by their numbers: the ones about memory, time, identity and processes here, the ones
+   about files in fs.c. A call that is not here is said once on the console and fails with ENOSYS. */
+#include "k.h"
+
+/* ---- mmap's ranges ---- */
+
+static bool vma_overlap(Space *s, uint64_t start, uint64_t end)
+{
+    for (Vma *v = s->vmas; v && v->end > start; v = v->next)
+        if (v->start < end) return true;
+    return false;
+}
+/* [start, end), which overlaps none, is mmap's. False: no memory to note it. */
+static bool vma_add(Space *s, uint64_t start, uint64_t end)
+{
+    Vma **pa = nullptr, **pp = &s->vmas; /* pa: the link to the range just above the new one; pp: to the one below */
+    while (*pp && (*pp)->start > start) pa = pp, pp = &(*pp)->next;
+    Vma *below = *pp, *above = pa ? *pa : nullptr;
+    bool ja = above && above->start == end, jb = below && below->end == start;
+    if (ja && jb) {
+        above->start = below->start, above->next = below->next;
+        kfree(below);
+    } else if (ja)
+        above->start = start;
+    else if (jb)
+        below->end = end;
+    else {
+        Vma *v = kmalloc(sizeof *v);
+        if (!v) return false;
+        *v = (Vma){start, end, below};
+        *pp = v;
+    }
+    return true;
+}
+/* Nothing in [start, end) is mmap's any more. False: no memory to cut a range in two, and nothing has changed. */
+static bool vma_remove(Space *s, uint64_t start, uint64_t end)
+{
+    for (Vma **pp = &s->vmas, *v; (v = *pp) && v->end > start;) {
+        if (v->start >= end)
+            pp = &v->next;
+        else if (v->start < start && v->end > end) {
+            Vma *lo = kmalloc(sizeof *lo);
+            if (!lo) return false;
+            *lo = (Vma){v->start, start, v->next};
+            v->start = end, v->next = lo;
+            break;
+        } else if (v->start < start)
+            v->end = start, pp = &v->next;
+        else if (v->end > end)
+            v->start = end, pp = &v->next;
+        else {
+            *pp = v->next;
+            kfree(v);
+        }
+    }
+    return true;
+}
+/* The highest free range of len bytes, on a 2 MiB boundary if it is large enough for such pages; or 0. */
+static uint64_t vma_gap(Space *s, uint64_t len)
+{
+    uint64_t align = len >= 2 * MiB ? 2 * MiB : PAGE, hi = MMAP_TOP;
+    for (Vma *v = s->vmas;; v = v->next) {
+        uint64_t lo = v ? MAX(v->end, MMAP_BASE) : MMAP_BASE;
+        if (hi > lo && hi - lo >= len && DOWN(hi - len, align) >= lo) return DOWN(hi - len, align);
+        if (!v || v->start <= MMAP_BASE) return 0;
+        hi = MIN(hi, v->start);
+    }
+}
+
+/* ---- memory ---- */
+
+static uint64_t prot_flags(uint64_t prot) /* PROT_READ 1, WRITE 2, EXEC 4; none: memory the process cannot touch */
+{
+    return (prot & 7 ? PTE_U : 0) | (prot & 2 ? PTE_W : 0) | (prot & 4 ? 0 : PTE_NX);
+}
+/* A file can be mapped privately, or shared if it will only be read: either way the mapping is the file's contents
+   copied, now, into memory of the process's own. What is written to such memory never reaches the file. */
+static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64_t flags, uint64_t fd, uint64_t off)
+{
+    enum { SHARED = 1, FIXED = 0x10, ANON = 0x20, NOREPLACE = 0x100000 };
+    Space *s = p->space;
+    File *file = nullptr;
+    if (!len || len > USER_END || (addr & (PAGE - 1))) return -EINVAL;
+    len = UP(len, PAGE);
+    if (!(flags & ANON)) {
+        if (off & (PAGE - 1)) return -EINVAL;
+        if (!(file = fd_get(p, fd))) return -EBADF;
+        if (!file->ops->seek || !file->ops->write || ((flags & 3) == SHARED && (prot & 2))) {
+            file_put(file);
+            return -ENODEV;
+        }
+    }
+    long r = 0;
+    bool mem = file || (prot & 7);
+    if (mem && len > pmm_free_bytes())
+        r = -ENOMEM;
+    else if (flags & (FIXED | NOREPLACE)) {
+        if (addr < USER_MIN || !urange(addr, len))
+            r = -ENOMEM;
+        else if (flags & NOREPLACE)
+            r = vma_overlap(s, addr, addr + len) ? -EEXIST : 0;
+        else if (!vma_remove(s, addr, addr + len))
+            r = -ENOMEM;
+        else
+            uvm_free(s->root, addr, len);
+    } else if (addr < MMAP_BASE || addr >= MMAP_TOP || len > MMAP_TOP - addr || vma_overlap(s, addr, addr + len)) /* no hint we can follow */
+        r = (addr = vma_gap(s, len)) ? 0 : -ENOMEM;
+    if (!r && !vma_add(s, addr, addr + len)) r = -ENOMEM;
+    if (!r && mem) {
+        if (uvm_alloc(s->root, addr, len, prot_flags(file ? prot | 3 : prot)) || (file && file->ops->read(file, addr, len, off) < 0)) {
+            uvm_free(s->root, addr, len);
+            vma_remove(s, addr, addr + len); /* if even that fails, the range stays reserved and empty */
+            r = -ENOMEM;
+        } else if (file && (prot & 3) != 3)
+            uvm_protect(s->root, addr, len, prot_flags(prot));
+    }
+    if (file) file_put(file);
+    return r ? r : (long)addr;
+}
+static long sys_munmap(Space *s, uint64_t addr, uint64_t len)
+{
+    if ((addr & (PAGE - 1)) || !len || !urange(addr, len)) return -EINVAL;
+    len = UP(len, PAGE);
+    if (!vma_remove(s, addr, addr + len)) return -ENOMEM;
+    uvm_free(s->root, addr, len);
+    return 0;
+}
+static long sys_mprotect(Space *s, uint64_t addr, uint64_t len, uint64_t prot)
+{
+    if ((addr & (PAGE - 1)) || !urange(addr, len)) return -EINVAL;
+    len = UP(len, PAGE);
+    if (prot & 7) /* what mmap reserved without access gets its memory now that it can be touched */
+        for (Vma *v = s->vmas; v && v->end > addr; v = v->next) {
+            uint64_t a = MAX(v->start, addr), b = MIN(v->end, addr + len);
+            if (a < b && uvm_alloc(s->root, a, b - a, prot_flags(prot))) return -ENOMEM;
+        }
+    uvm_protect(s->root, addr, len, prot_flags(prot));
+    return 0;
+}
+static long sys_brk(Space *s, uint64_t addr)
+{
+    uint64_t old = UP(s->brk, PAGE), new = UP(addr, PAGE);
+    if (addr < s->brk0 || addr > MMAP_BASE) return (long)s->brk;
+    if (new > old && uvm_alloc(s->root, old, new - old, PTE_U | PTE_W | PTE_NX)) {
+        uvm_free(s->root, old, new - old);
+        return (long)s->brk;
+    }
+    if (new < old) uvm_free(s->root, new, old - new);
+    return (long)(s->brk = addr);
+}
+
+/* ---- the rest ---- */
+
+static long put_time(uint64_t ts, uint64_t ns, uint64_t unit) { return copy_out(ts, (uint64_t[2]){ns / 1000000000, ns % 1000000000 / unit}, 16); }
+static long sys_sleep(uint64_t req, bool absolute)
+{
+    uint64_t t[2];
+    if (copy_in(t, req, 16)) return -EFAULT;
+    if (t[1] >= 1000000000 || t[0] >> 33) return -EINVAL;
+    uint64_t ns = t[0] * 1000000000 + t[1], now = now_ns();
+    if (absolute) ns = ns > now ? ns - now : 0;
+    if (ns) thread_sleep(ns);
+    return 0;
+}
+static long sys_getrandom(uint64_t buf, uint64_t n)
+{
+    for (uint64_t done = 0; done < n; done += 8) {
+        uint64_t v = rand64();
+        if (copy_out(buf + done, &v, MIN(n - done, 8))) return -EFAULT;
+    }
+    return (long)n;
+}
+static long sys_uname(uint64_t buf)
+{
+    static const char names[6][65] = {"Linux" /* whose system calls these are */, "micros", "6.6.0-micros", "micros", "x86_64", ""};
+    return copy_out(buf, names, sizeof names);
+}
+static long sys_arch_prctl(uint64_t code, uint64_t arg)
+{
+    uint64_t v;
+    switch (code) {
+    case 0x1001: /* the process's gs base waits in the other register while we use ours */
+    case 0x1002:
+        if (arg >= USER_END) return -EPERM;
+        wrmsr(code == 0x1002 ? MSR_FS_BASE : MSR_KERNEL_GS_BASE, arg);
+        return 0;
+    case 0x1003:
+    case 0x1004:
+        v = rdmsr(code == 0x1003 ? MSR_FS_BASE : MSR_KERNEL_GS_BASE);
+        return copy_out(arg, &v, 8);
+    }
+    return -EINVAL;
+}
+static long sys_rlimit(uint64_t resource, uint64_t old)
+{
+    uint64_t lim[2] = {~0ull, ~0ull};
+    if (resource == 3) lim[0] = STACK_MAX;    /* stack */
+    if (resource == 7) lim[0] = lim[1] = 256; /* open files */
+    return old ? copy_out(old, lim, 16) : 0;
+}
+static long sys_kill(Proc *p, uint64_t pid, uint64_t sig)
+{
+    if (pid && pid != (uint64_t)p->pid) return -ESRCH; /* only itself, so far */
+    if (sig > 64) return -EINVAL;
+    if (sig && sig != 17 && sig != 18 && sig != 23 && sig != 28 && !(p->sigign >> (sig - 1) & 1)) proc_exit((int)sig); /* no handlers yet: what is not ignored kills */
+    return 0;
+}
+static long sys_sigaction(Proc *p, uint64_t sig, uint64_t new, uint64_t old)
+{
+    uint64_t act[4] = {0}, bit = 1ull << ((sig - 1) & 63);
+    if (!sig || sig > 64) return -EINVAL;
+    act[0] = p->sigign & bit ? 1 : 0; /* SIG_IGN is the one disposition that is kept and honoured */
+    if (old && copy_out(old, act, sizeof act)) return -EFAULT;
+    if (new && copy_in(act, new, sizeof act)) return -EFAULT;
+    if (new) p->sigign = act[0] == 1 ? p->sigign | bit : p->sigign & ~bit;
+    return 0;
+}
+static long sys_sysinfo(uint64_t buf)
+{
+    struct {
+        uint64_t uptime, loads[3], totalram, freeram, sharedram, bufferram, totalswap, freeswap;
+        uint16_t procs, pad;
+        uint64_t totalhigh, freehigh;
+        uint32_t unit;
+    } s = {.uptime = now_ns() / 1000000000, .totalram = pmm_total_bytes(), .freeram = pmm_free_bytes(), .procs = 1, .unit = 1};
+    return copy_out(buf, &s, sizeof s);
+}
+static long sys_affinity(uint64_t len, uint64_t umask)
+{
+    uint64_t mask[MAX_CPUS / 64] = {0}, n = MIN(len, sizeof mask) & ~7ull;
+    for (int i = 0; i < ncpu; i++)
+        if (atomic_load(&cpus[i]->online)) mask[i / 64] |= 1ull << i % 64;
+    return !n ? -EINVAL : copy_out(umask, mask, n) ? -EFAULT : (long)n;
+}
+
+void syscall(Frame *f)
+{
+    static atomic_ulong warned[8];
+    Proc *p = this_cpu()->cur->proc;
+    Space *s = p->space;
+    const uint64_t arg[6] = {f->rdi, f->rsi, f->rdx, f->r10, f->r8, f->r9}, a = arg[0], b = arg[1], c = arg[2], d = arg[3], zero[18] = {0};
+    uint64_t nr = f->rax;
+    long r;
+    irq_on();
+    switch (nr) {
+    case 9: r = sys_mmap(p, a, b, c, d, arg[4], arg[5]); break;
+    case 10: r = sys_mprotect(s, a, b, c); break;
+    case 11: r = sys_munmap(s, a, b); break;
+    case 12: r = sys_brk(s, a); break;
+    case 13: r = sys_sigaction(p, a, b, c); break;
+    case 14: r = c ? copy_out(c, zero, MIN(d, 8)) : 0; break;                  /* rt_sigprocmask: nothing is delivered, so nothing is blocked */
+    case 24: thread_yield(), r = 0; break;                                     /* sched_yield */
+    case 25: r = -ENOMEM; break;                                               /* mremap: the caller's other way is to map anew and copy */
+    case 28:                                                                   /* madvise: 4, "don't need", promises zeroes */
+        r = (a & (PAGE - 1)) || !urange(a, b) ? -EINVAL : 0;
+        if (!r && c == 4) uvm_zero(s->root, a, UP(b, PAGE));
+        break;
+    case 35: r = sys_sleep(a, false); break;                                   /* nanosleep */
+    case 39: case 186: r = p->pid; break;                                      /* getpid, gettid */
+    case 56: r = proc_fork(p, f, a, b, c, d, arg[4]); break;                   /* clone */
+    case 57: r = proc_fork(p, f, 0, 0, 0, 0, 0); break;                        /* fork */
+    case 58: r = proc_fork(p, f, 0x4100, 0, 0, 0, 0); break;                   /* vfork */
+    case 59: r = proc_exec(p, f, a, b, c); break;                              /* execve */
+    case 60: case 231: proc_exit((int)(a & 0xff) << 8);                        /* exit, exit_group */
+    case 61:                                                                   /* wait4 */
+        r = d && copy_out(d, zero, 144) ? -EFAULT : proc_wait4(p, (int)a, b, c);
+        break;
+    case 62: r = sys_kill(p, a, b); break;
+    case 63: r = sys_uname(a); break;
+    case 96: r = a ? put_time(a, now_ns(), 1000) : 0; break;                   /* gettimeofday */
+    case 97: r = sys_rlimit(a, b); break;                                      /* getrlimit */
+    case 98: r = copy_out(b, zero, 144); break;                                /* getrusage: nobody is counting */
+    case 99: r = sys_sysinfo(a); break;
+    case 100: r = a && copy_out(a, zero, 32) ? -EFAULT : (long)(now_ns() / 10000000); break; /* times */
+    case 102: case 104: case 107: case 108: r = 0; break;                      /* getuid, getgid, geteuid, getegid: one user */
+    case 105: case 106: case 113: case 114: case 116: case 117: case 119: r = 0; break; /* set*id, setgroups */
+    case 109: r = proc_pgid(p, (int)a, (int)b); break;                         /* setpgid */
+    case 110: r = p->parent ? p->parent->pid : 0; break;                       /* getppid */
+    case 111: r = p->pgid; break;                                              /* getpgrp */
+    case 112: r = p->sid = p->pgid = p->pid; break;                            /* setsid */
+    case 115: r = 0; break;                                                    /* getgroups: none */
+    case 121: r = proc_pgid(p, (int)a, -1); break;                             /* getpgid */
+    case 124: r = p->sid; break;                                               /* getsid */
+    case 131: r = b ? copy_out(b, (uint64_t[3]){0, 2 /* disabled */, 0}, 24) : 0; break; /* sigaltstack */
+    case 157:                                                                  /* prctl: the process's name */
+        r = a == 15 ? copy_str(p->name, b, sizeof p->name) : a == 16 ? copy_out(b, p->name, sizeof p->name) : -EINVAL;
+        if (a == 15) p->name[sizeof p->name - 1] = 0, r = 0;
+        break;
+    case 158: r = sys_arch_prctl(a, b); break;
+    case 160: r = 0; break;                                                    /* setrlimit */
+    case 201:                                                                  /* time */
+        r = (long)(now_ns() / 1000000000);
+        if (a && copy_out(a, &r, 8)) r = -EFAULT;
+        break;
+    case 202: r = (b & 0x7f) == 1 ? 0 : -ENOSYS; break;                        /* futex: with one thread, a wake wakes nobody */
+    case 203: r = 0; break;                                                    /* sched_setaffinity: a process stays where it started */
+    case 204: r = sys_affinity(b, c); break;                                   /* sched_getaffinity: how many processors there are */
+    case 218: p->tid_addr = a, r = p->pid; break;                              /* set_tid_address */
+    case 228: r = a > 11 ? -EINVAL : put_time(b, now_ns(), 1); break;          /* clock_gettime: every clock is time since boot */
+    case 229: r = a > 11 ? -EINVAL : b ? put_time(b, 1, 1) : 0; break;         /* clock_getres */
+    case 230: r = a > 11 ? -EINVAL : sys_sleep(c, b & 1); break;               /* clock_nanosleep */
+    case 234: r = sys_kill(p, b, c); break;                                    /* tgkill: the one thread */
+    case 273: r = 0; break;                                                    /* set_robust_list */
+    case 302: r = a && a != (uint64_t)p->pid ? -ESRCH : sys_rlimit(b, d); break; /* prlimit64 */
+    case 318: r = sys_getrandom(a, b); break;
+    default:
+        if (fs_syscall(p, nr, arg, &r)) break;
+        /* said once a call: what a program wanted that is not here. Not for the two every program tries and none needs. */
+        if (nr != 334 /* rseq */ && nr != 435 /* clone3: the C library falls back to clone */ &&
+            !(atomic_fetch_or(&warned[nr >> 6 & 7], 1ul << (nr & 63)) >> (nr & 63) & 1))
+            kprintf("proc %d (%s): system call %lu is not here\n", p->pid, p->name, nr);
+        r = -ENOSYS;
+    }
+    f->rax = (uint64_t)r;
+    /* A signal met on the way out, with nothing of the kernel's held. There are no handlers yet: one that is not ignored ends the process. */
+    uint64_t pending = p->sigpending & ~p->sigign;
+    p->sigpending = 0;
+    if (pending) proc_exit(__builtin_ctzl(pending) + 1);
+}

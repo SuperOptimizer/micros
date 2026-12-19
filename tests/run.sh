@@ -1,18 +1,39 @@
 #!/bin/sh
 # run.sh 'QEMU COMMAND' BUILD_DIR: boots the kernel twice. With `test` it runs its self tests (kernel/test.c), which
 # include the programs of tests/user and tests/glibc, and leaves QEMU through isa-debug-exit, status 1 for "all passed"
-# (the device gives 2 * code + 1). With `test=panic` it faults on purpose: status 3 and a report with a backtrace are
-# the pass.
+# (the device gives 2 * code + 1). One of those programs reads the terminal: each time it asks, this types at the
+# serial port. With `test=panic` the kernel faults on purpose: status 3 and a report with a backtrace are the pass.
 qemu=$1 b=$2
-boot() { # NAME CMDLINE: the log, firmware's screen controls out, into $b/NAME.log; the status in $status
-    timeout "${TEST_TIMEOUT:-300}" $qemu -display none -fw_cfg name=opt/micros/cmdline,string="$2 " > "$b/$1.raw" 2>&1
+boot() { # NAME CMDLINE [WHEN KEYS]...: the log, firmware's screen controls out, into $b/NAME.log; the status in $status.
+         # Each KEYS is typed at the serial port once the log says WHEN. The port is a pipe we hold open, so it never ends.
+    name=$1 cmdline=$2
+    shift 2
+    rm -f "$b/$name.in" "$b/$name.done"
+    mkfifo "$b/$name.in"
+    : > "$b/$name.raw"
+    (
+        exec 3> "$b/$name.in"
+        while [ ! -e "$b/$name.done" ]; do
+            if [ $# -ge 2 ] && grep -aq "$1" "$b/$name.raw"; then
+                printf "$2" >&3
+                shift 2
+            fi
+            sleep 0.2
+        done
+    ) &
+    timeout "${TEST_TIMEOUT:-300}" $qemu -display none -fw_cfg name=opt/micros/cmdline,string="$cmdline " < "$b/$name.in" > "$b/$name.raw" 2>&1
     status=$?
-    sed 's/\x1b\[[0-9;=?]*[A-Za-z]//g; s/\r//g' "$b/$1.raw" | grep -a '^\[\|^panic\|^backtrace\|^ r' > "$b/$1.log"
+    : > "$b/$name.done"
+    wait
+    rm -f "$b/$name.in" "$b/$name.done"
+    sed 's/\x1b\[[0-9;=?]*[A-Za-z]//g; s/\r//g' "$b/$name.raw" | grep -a '^\[\|^panic\|^backtrace\|^ r' > "$b/$name.log"
 }
-boot test "test $TEST_CMDLINE"
-grep -a -e '\] test' -e '\] glibc' -e 'panic' -e 'backtrace' -A6 "$b/test.log" | grep -av '\] proc \|\] sys: \|^--' | tail -n 30
-if [ "$status" -ne 1 ] || ! grep -aq '\] tests: all passed$' "$b/test.log" ||
-    ! grep -aq '\] glibc: hello from glibc, 2 arguments, PATH=/bin, sum 2088960, sqrt 21097.456, ' "$b/test.log"; then
+said() { grep -aq "\\] $1" "$b/test.log"; }
+boot test "test tty $TEST_CMDLINE" 'tty: type a line' 'hello micros\n' 'tty: type keys' 'abc'
+grep -a -e '\] test' -e '\] glibc' -e '\] files' -e '\] procs: [oF]' -e '\] tty: ok' -e 'panic' -e 'backtrace' -A6 "$b/test.log" |
+    grep -av '\] proc \|\] sys: \|^--' | tail -n 40
+if [ "$status" -ne 1 ] || ! said 'tests: all passed$' || ! said 'glibc: hello from glibc, 2 arguments, PATH=/bin, sum 2088960, sqrt 21097.456, ' ||
+    ! said 'files: ok$' || ! said 'procs: ok$' || ! said 'tty: ok, a line and then the keys abc$'; then
     echo "FAIL (qemu status $status; the log: $b/test.log)"
     exit 1
 fi

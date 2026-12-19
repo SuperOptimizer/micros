@@ -7,11 +7,12 @@ Express, NVMe, and (to come) the network, the file system and the GPUs that nwc 
     make            # build/esp/EFI/BOOT/BOOTX64.EFI: the loader with the kernel inside, the one file a machine boots
     make run        # boot it in QEMU; CMDLINE="memmap" etc. for the kernel's command line; SMP=8 MEM=6G CPU=...
     make run CMDLINE="init=glibc"         # ... and run a program from the initrd once it is up
+    make run CMDLINE="init=/init.sh" ROOT=dir   # ... with the files under dir added to the initrd
     microemu -smp 4 -initrd build/initrd.tar -append "init=glibc exit" build/kernel.elf   # the same in our own emulator
     make test       # the kernel's self tests inside QEMU, and a deliberate fault: PASS or FAIL
     make where A="ffffffff80003476 ..."   # a panic's backtrace as functions and lines
 
-Needs clang, lld, a C compiler with a static C library (`HOSTCC=`, for one of the test programs) and, to run it,
+Needs clang, lld, a C compiler with a static C library (`HOSTCC=`, for the test programs) and, to run it,
 qemu-system-x86_64 with OVMF (`OVMF=` if it is not in /usr/share/OVMF). On a real
 machine: copy `build/esp/EFI` onto a FAT-formatted USB stick or the EFI system partition and boot it from the firmware's
 menu. It has not booted on real hardware yet; see "Not yet verified".
@@ -33,16 +34,23 @@ menu. It has not booted on real hardware yet; see "Not yet verified".
 - **PCI Express:** every function, from ACPI's MCFG; BARs, capabilities, MSI-X.
 - **NVMe:** reads and writes by interrupt, any number of blocks.
 - **Processes:** user mode, an address space each, and Linux's x86-64 system calls by their numbers, so a static Linux
-  executable runs unchanged: the test suite runs one linked against glibc (start-up code, thread-local storage, stdio,
-  malloc from the heap and from mmap, floating point). So far that is memory (mmap, munmap, mprotect, brk, madvise),
-  time, random numbers, the console as standard output, and exit; a program that breaks the rules (16 ways are tested)
-  is killed with the signal Linux would send, and nothing else notices. Programs come from the initrd, a tar archive
-  inside the loader.
+  executable runs unchanged: the test programs are linked against glibc (start-up code, thread-local storage, stdio,
+  malloc from the heap and from mmap, floating point). fork, vfork and `posix_spawn`; execve with arguments, an
+  environment and `#!` scripts; exit, wait and orphans; process groups and sessions as numbers. A program that breaks
+  the rules (16 ways are tested) is killed with the signal Linux would send, and nothing else notices.
+- **Files:** a tree in memory, filled from the initrd (a tar archive inside the loader, read in place until a file is
+  written): directories, symbolic and hard links, rename, truncate, stat, the `*at` calls; descriptors with dup, fcntl
+  and close-on-exec; pipes; `/dev/null`, `zero`, `random`, `tty`. Mapping a file gives a private copy of it.
+- **Terminal:** the serial port, input by interrupt, with the line discipline programs expect through termios: a line
+  at a time with editing and echo, or key by key.
 
-`make test` checks all of that on 1 to 8 processors and 512 MiB to 6 GiB in QEMU.
+`make test` checks all of that on 1 to 8 processors and 512 MiB to 6 GiB in QEMU; the programs in `tests/glibc` give
+the same answers on Linux. Beyond the tests, a static busybox runs shell scripts here, with pipelines, substitutions
+and redirections (`ROOT=` puts it in the initrd).
 
-Not there yet, so most real programs do not run yet: files, more than one thread in a process, fork and exec, pipes,
-signal handlers, a terminal. System calls return through `iretq`; the `sysretq` fast path is not written.
+Not there yet: more than one thread in a process, futexes, signal handlers and signals between processes (^C does
+nothing), poll and select, sockets, `/proc`, a clock that knows the date. Nothing in the file tree is on a disk: it is
+gone at reboot. System calls return through `iretq`; the `sysretq` fast path is not written.
 
 ## Not yet verified
 QEMU here is 8.2 without KVM, whose emulated processor has neither x2APIC nor a TSC-deadline timer. The kernel prefers
@@ -56,9 +64,12 @@ hardware. The saved vector state has only been exercised up to AVX2 (no AVX-512 
     kernel/k.h           one header for the kernel; x86.h: all the inline assembly
     kernel/entry.S       kernel entry, interrupt stubs, context switch; tramp.S: where the other processors start
     kernel/*.c           main, cpu, trap, apic, time, smp, sched; pmm, vm, kmalloc; acpi, pci, nvme; uart, fbcon, printk
-    kernel/proc.c        processes and system calls; initrd.c: the files they are loaded from
+    kernel/proc.c        processes: address spaces, fork, exec, exit and wait; sys.c: system calls, and memory's
+    kernel/fs.c          the file tree, descriptors, pipes and the file system calls; initrd.c: the archive it starts as
+    kernel/tty.c         the terminal
     kernel/test.c        the self tests; tests/run.sh runs them; tools/mkdisk.py makes their disk
-    tests/user/          programs for the tests with no C library (u.h); tests/glibc/: one with the build machine's
+    tests/user/          programs for the tests with no C library (u.h); tests/glibc/: with the build machine's
+    tests/root/          files the initrd has besides the programs (which go in /bin)
 
 ## Design
 - **One kind of machine.** x86-64-v3 (the loader refuses anything older), UEFI only, x2APIC, invariant TSC, MSI-X, NVMe.
@@ -69,7 +80,8 @@ hardware. The saved vector state has only been exercised up to AVX2 (no AVX-512 
 - **Memory up front.** What a process maps is there when mmap or brk returns, zeroed, in 2 MiB pages wherever the
   request allows: a training loop takes no page faults and few TLB misses. Reserving addresses without access
   (`PROT_NONE`) costs nothing; the stack alone grows on demand. The price: a program that maps far more than it touches
-  and counts on never paying for it gets `ENOMEM` here.
+  and counts on never paying for it gets `ENOMEM` here, and fork copies all of the parent's memory there and then. A
+  big process starts others with vfork or `posix_spawn`, which copy nothing.
 - **Linux's system calls.** Our tools are static Linux executables already; the same files should run on both.
 - **Pinned threads, no tick.** A thread lives on one processor. A processor running one thread takes no timer interrupts.
 - **Devices by MSI-X, queues per processor** (NVMe has one queue pair so far).
@@ -77,9 +89,8 @@ hardware. The saved vector state has only been exercised up to AVX2 (no AVX-512 
   can take over from clang, and microbuild from the Makefile.
 
 ## Next
-1. Files and the rest of a process's life: a file-descriptor table, an in-memory file system filled from the initrd,
-   pipes, a terminal on the serial port; fork, exec and wait; threads and futexes; signal handlers. Then a shell, mcc
-   and microbuild can run here.
+1. The rest of a process's life: threads and futexes; signal handlers, kill and ^C; poll. Then mcc and microbuild can
+   run here.
 2. Network: a NIC driver (virtio-net first, then the cards in our machines) and TCP/IP, TLS, HTTP.
 3. Storage above blocks: partitions and a file system; per-processor NVMe queues and larger device pages.
 4. GPUs: PCI passthrough of BARs, DMA memory and interrupts to the process that runs nvrm.

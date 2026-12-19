@@ -59,9 +59,12 @@ static void init(void *)
     vm_drop_low();
     pci_init();
     nvme_init();
+    fs_init();
+    tty_init();
+    proc_init();
     if (testing) run_tests();
     kprintf("micros: up, %lu MiB free\n", pmm_free_bytes() / MiB);
-    const char *prog = cmdline_get("init"); /* init=PROGRAM: a file of the initrd to run; `exit`: leave the emulator when it ends */
+    const char *prog = cmdline_get("init"); /* init=PROGRAM: what to run, a path or a name in /bin; `exit`: leave the emulator when it ends */
     if (prog && *prog) {
         Proc *p = proc_spawn(prog, (const char *const[]){prog, nullptr}, -1);
         if (!p)

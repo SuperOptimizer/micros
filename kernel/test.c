@@ -279,9 +279,9 @@ static void parked(void *)
 {
     while (!atomic_load(&parked_go)) thread_sleep(1000000);
 }
-/* Processes: programs from the initrd (tests/user, tests/glibc), each ending the way it should, and none keeping a page.
-   Everything runs twice and free memory is compared between the two: what the kernel keeps for reuse (heap classes, and
-   the thread stacks that are first made here, all at once) is there after the first. */
+/* Processes: the programs of /bin (tests/user, tests/glibc), each ending the way it should, and none keeping a page.
+   Everything runs several times, and free memory must stop falling: what the kernel keeps for reuse (heap classes, thread
+   stacks) depends on how many things were alive at once, which settles after a round or two; a leak never settles. */
 static void test_user(void)
 {
     enum { N = 24 }; /* more processes than processors */
@@ -291,14 +291,16 @@ static void test_user(void)
     } faults[] = {{"null", 11}, {"kernel", 11}, {"readonly", 11}, {"none", 11}, {"noexec", 11}, {"unmapped", 11}, {"wild", 11},
                   {"hlt", 11},  {"cli", 11},    {"port", 11},     {"cr3", 11},  {"int", 11},    {"ud", 4},        {"div", 8},
                   {"abort", 6}, {"stack", 11}};
-    int cpu = ncpu > 1 ? 1 : 0, nprocs = 0;
+    int cpu = ncpu > 1 ? 1 : 0, nprocs = 0, rounds = 0;
     uint64_t before = 0;
+    bool settled = false;
     Thread *t[N + 2];
     for (int i = 0; i < N + 2; i++) t[i] = thread_spawn(parked, nullptr, "parked", -1);
     atomic_store(&parked_go, true);
     for (int i = 0; i < N + 2; i++) thread_join(t[i]);
     CHECK(!proc_spawn("no such file", (const char *const[]){"x", nullptr}, -1));
-    for (int round = 0; round < 2; round++) {
+    if (cmdline_get("tty")) CHECK(run("tty", "typed by tests/run.sh") == 0); /* waits for someone to type */
+    while (rounds < 5 && !settled) {
         CHECK(run("sys", "one") == 42 << 8);
         CHECK(run("glibc", "one") == 7 << 8);
         const char *const a[] = {"fpu", "a", nullptr}, *const b[] = {"fpu", "b", nullptr};
@@ -316,11 +318,17 @@ static void test_user(void)
         for (int i = 0; i < N; i++) CHECK((ps[i] = proc_spawn("sys", (const char *const[]){"sys", "one", nullptr}, -1)));
         for (int i = 0; i < N; i++)
             if (ps[i]) CHECK(proc_wait(ps[i]) == 42 << 8);
-        nprocs += 5 + (int)countof(faults) + N;
-        if (round == 0) before = pmm_free_bytes();
+        CHECK(run("files", "all") == 0); /* the file system, and everything it made removed again */
+        CHECK(run("procs", "all") == 0); /* fork, exec, wait, pipes: some 60 more processes */
+        thread_sleep(50000000);          /* the kernel buries the last orphan */
+        nprocs += 7 + (int)countof(faults) + N;
+        uint64_t now = pmm_free_bytes();
+        settled = rounds++ && now >= before;
+        before = now;
     }
-    CHECK(pmm_free_bytes() == before);
-    kprintf("test: user ok (%d processes; %u kinds of fault ended only their process; no memory kept)\n", nprocs, (unsigned)countof(faults));
+    CHECK(settled);
+    kprintf("test: user ok (%d processes and their children; %u kinds of fault ended only their process; no memory kept after %d rounds)\n", nprocs,
+            (unsigned)countof(faults), rounds);
 }
 
 void run_tests(void)

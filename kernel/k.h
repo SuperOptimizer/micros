@@ -86,6 +86,7 @@ extern atomic_int panicking;
 /* uart.c, fbcon.c, fwcfg.c */
 void uart_init(void);
 void uart_putc(char c);
+void uart_listen(void (*fn)(char c)); /* what is typed at the serial port goes to fn, in an interrupt */
 void fbcon_init(void);
 void fbcon_putc(char c);
 void console_write(const char *s, size_t n); /* a process's output: whole, not cut into by another's line */
@@ -148,6 +149,7 @@ uint64_t page_zalloc(unsigned order);
 void page_free(uint64_t pa, unsigned order);
 uint64_t pmm_free_bytes(void);
 uint64_t pmm_total_bytes(void);
+#define RESERVE (32 * MiB) /* free memory that processes and their files cannot take: the kernel's own needs */
 
 /* vm.c: address spaces: the kernel's, and each process's lower half */
 #define PTE_P    0x1ull
@@ -181,6 +183,7 @@ void uvm_protect(uint64_t root, uint64_t va, uint64_t len, uint64_t flags);
 void uvm_zero(uint64_t root, uint64_t va, uint64_t len);
 int uvm_write(uint64_t root, uint64_t va, const void *src, uint64_t n); /* into a space that need not be the current one */
 uint64_t uvm_resolve(uint64_t root, uint64_t va);
+int uvm_copy(uint64_t to, uint64_t from); /* everything in the caller's space `from`, again in the empty `to`; 0 or -1 */
 
 /* kmalloc.c */
 void *kmalloc(size_t n); /* 16-aligned (64 for 64 bytes and up); null when out of memory */
@@ -266,10 +269,19 @@ struct Thread {
     void *xsave;
     uint64_t fsbase, gsbase;
 };
+typedef struct {
+    Spin lock;
+    bool held;
+    WaitQ wait;
+} Mutex; /* a lock that can be held across a sleep or a long copy; not for interrupt handlers */
 void sched_init(void);
 void sched_init_cpu(Cpu *c); /* on c: what is running becomes its idle thread */
 Thread *thread_spawn(void (*fn)(void *), void *arg, const char *name, int cpu); /* cpu -1: the next one round */
-Thread *thread_spawn_user(void (*fn)(void *), void *arg, const char *name, int cpu, Proc *p); /* p's address space under it */
+Thread *thread_create(void (*fn)(void *), void *arg, const char *name, int cpu, Proc *p); /* not running until thread_start;
+                                                                                             p: the process it is the thread of */
+void thread_start(Thread *t);
+void mutex_lock(Mutex *m);
+void mutex_unlock(Mutex *m);
 void thread_leave_user(void); /* the running thread is done with its process: a kernel thread again, on the kernel's tables */
 void thread_join(Thread *t); /* waits for it and frees it: every thread is joined exactly once */
 [[noreturn]] void thread_exit(void);
@@ -323,16 +335,118 @@ extern Blk *blks;
 void nvme_init(void);
 
 /* initrd.c: the files the loader brought, a tar archive in memory */
-bool initrd_find(const char *path, const void **data, uint64_t *size);
+typedef struct {
+    char name[260];
+    const char *link; /* a symbolic link's target (not NUL-terminated past 100 bytes) */
+    char type;        /* '0' a file, '5' a directory, '2' a symbolic link */
+    uint32_t mode;
+    const void *data;
+    uint64_t size;
+} InitrdFile;
+bool initrd_next(uint64_t *pos, InitrdFile *f); /* the file at *pos (0 at first), and *pos moved past it; false at the end */
 
-/* proc.c: processes. One thread each for now, and Linux's system calls, so that a static Linux binary runs unchanged. */
-uint64_t proc_root(Proc *p);  /* its address space */
-Proc *proc_spawn(const char *path, const char *const argv[], int cpu); /* a file of the initrd; null if it cannot run */
+/* What Linux's system calls answer when they fail, negated. */
+enum { EPERM = 1, ENOENT = 2, ESRCH = 3, EINTR = 4, EIO = 5, E2BIG = 7, ENOEXEC = 8, EBADF = 9, ECHILD = 10, EAGAIN = 11, ENOMEM = 12,
+       EACCES = 13, EFAULT = 14, EBUSY = 16, EEXIST = 17, EXDEV = 18, ENODEV = 19, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ENFILE = 23,
+       EMFILE = 24, ENOTTY = 25, EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EPIPE = 32, ERANGE = 34, ENAMETOOLONG = 36, ENOSYS = 38,
+       ENOTEMPTY = 39, ELOOP = 40 };
+
+/* fs.c: files. One tree, in memory, that starts as the initrd's contents; pipes; what each process has open. */
+typedef struct Node Node; /* a file, directory, symbolic link or device in the tree */
+typedef struct File File;
+typedef struct Files Files; /* a process's open files, by number */
+typedef struct {
+    bool seek; /* it has a position (a file, not a stream): reads and writes go one at a time, each from where the last ended */
+    long (*read)(File *f, uint64_t buf, uint64_t n, uint64_t off); /* buf: the calling process's memory */
+    long (*write)(File *f, uint64_t buf, uint64_t n, uint64_t off);
+    long (*ioctl)(File *f, uint64_t cmd, uint64_t arg);
+    void (*close)(File *f); /* the last reference to f went */
+} FileOps;
+struct File {
+    const FileOps *ops;
+    atomic_int refs; /* numbers in processes' tables, system calls under way */
+    uint32_t flags;  /* open(2)'s */
+    Mutex lock;      /* off */
+    uint64_t off;
+    Node *node;      /* null: a pipe */
+    void *priv;
+};
+#define PATH_MAX 4096 /* a path's length, with its NUL */
+void fs_init(void);
+Node *fs_exec(Proc *p, const char *path, long *err); /* the program a path names, for p; or null and why not */
+long node_read(Node *n, void *buf, uint64_t len, uint64_t off); /* a regular file's contents into kernel memory */
+void node_put(Node *n);
+Node *node_ref(Node *n);
+Node *fs_root(void); /* a reference to "/" */
+Files *files_new(void);          /* with the console as 0, 1 and 2 */
+Files *files_copy(Files *fs);    /* fork: the same open files under the same numbers */
+Files *files_ref(Files *fs);
+void files_put(Files *fs);
+void files_exec(Files *fs);      /* exec: those marked close-on-exec go */
+File *fd_get(Proc *p, uint64_t fd); /* with a reference, for file_put; or null */
+void file_put(File *f);
+bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r); /* false: not a call about files */
+
+/* tty.c: the terminal, which is the console and what is typed at the serial port */
+extern const FileOps tty_ops;
+void tty_init(void);
+
+/* proc.c: processes, each one thread for now; sys.c: Linux's system calls, so that a static Linux binary runs unchanged */
+typedef struct Vma {
+    uint64_t start, end;
+    struct Vma *next;
+} Vma;
+typedef struct { /* an address space and what is where in it; a vfork child borrows its parent's */
+    atomic_int refs;
+    uint64_t root;      /* the top-level page table (vm.c) */
+    uint64_t brk0, brk; /* the heap after the image: where it began, where it ends */
+    uint64_t stack_lo;  /* the lowest address of the stack that has memory */
+    Vma *vmas;          /* the ranges mmap gave out, highest first, neighbours merged */
+} Space;
+struct Proc {
+    int pid, pgid, sid;
+    char name[16];
+    Space *space;
+    Files *files;
+    Node *cwd;
+    uint32_t umask;
+    uint64_t tid_addr;
+    uint64_t sigign; /* the signals it asked to ignore, bit n - 1 for signal n */
+    uint64_t sigpending; /* signals it has been sent and not yet met: on its way out of a system call it does (sys.c) */
+    Thread *thread;
+    Frame start;     /* the registers it enters user mode with */
+    /* its place among the others and its end: all under proc.c's lock */
+    Proc *parent, *children, *sibling, *next; /* next: in the list of all processes */
+    WaitQ child_wait;        /* itself, in wait4 */
+    WaitQ event;             /* others, for it: a vfork parent until it has let go of the parent's memory, the kernel until it ends */
+    bool exec_done, exited, detached; /* detached: nobody will wait for it, the kernel buries it */
+    int status;
+};
+#define USER_MIN   (64 * KiB)            /* nothing is mapped below: a null pointer faults */
+#define PIE_BASE   0x0000555555400000ull /* where a position-independent executable goes */
+#define MMAP_BASE  0x0000600000000000ull /* mmap hands out addresses from MMAP_TOP down to here */
+#define MMAP_TOP   0x00007f0000000000ull
+#define STACK_TOP  0x00007fffffe00000ull
+#define STACK_MAX  (8 * MiB)
+#define STACK_INIT (128 * KiB)
+#define STACK_STEP (64 * KiB)
+void proc_init(void);
+Proc *proc_spawn(const char *path, const char *const argv[], int cpu); /* a program of the tree, with the console; or null */
 int proc_wait(Proc *p);       /* its end, as wait(2) tells it: exit code << 8, or the signal that killed it; frees p */
+[[noreturn]] void proc_exit(int status);
 bool proc_trap(Frame *f);     /* an exception in a process or in a copy on its behalf: true if the instruction can go on */
-void syscall(Frame *f);       /* from entry.S */
+long proc_fork(Proc *p, Frame *f, uint64_t flags, uint64_t stack, uint64_t ptid, uint64_t ctid, uint64_t tls); /* clone(2) */
+long proc_exec(Proc *p, Frame *f, uint64_t path, uint64_t argv, uint64_t envp);
+long proc_wait4(Proc *p, long pid, uint64_t status, uint64_t options);
+long proc_pgid(Proc *p, int pid, int set); /* getpgid, or with set >= 0 setpgid, of p itself (pid 0) or one of its children */
+void space_put(Space *s);
+void syscall(Frame *f);       /* sys.c; from entry.S */
 void user_enter(Frame *f);    /* entry.S: into user mode with these registers; interrupts off */
 long ucopy(void *dst, const void *src, size_t n); /* entry.S: a copy that may fault; 0, or -1 if it did */
+static inline bool urange(uint64_t a, uint64_t n) { return a < USER_END && n <= USER_END - a; }
+static inline long copy_in(void *dst, uint64_t src, uint64_t n) { return urange(src, n) && !ucopy(dst, (void *)src, n) ? 0 : -EFAULT; }
+static inline long copy_out(uint64_t dst, const void *src, uint64_t n) { return urange(dst, n) && !ucopy((void *)dst, src, n) ? 0 : -EFAULT; }
+long copy_str(char *dst, uint64_t src, uint64_t max); /* a string of the process's, NUL included, into max bytes: its length or an error */
 uint64_t rand64(void);
 
 /* test.c */

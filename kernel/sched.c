@@ -86,7 +86,7 @@ static void user_switch(Cpu *c, Thread *prev, Thread *next)
     if (next->proc) {
         if (c->fpu != next) xrstor(next->xsave), c->fpu = next;
         wrmsr(MSR_FS_BASE, next->fsbase), wrmsr(MSR_KERNEL_GS_BASE, next->gsbase);
-        uint64_t root = proc_root(next->proc);
+        uint64_t root = next->proc->space->root;
         if ((rdcr3() & PTE_ADDR) != root) wrcr3(root);
     }
     if (next->stack) c->kstack = c->tss.rsp[0] = (uint64_t)next->stack + STACK_SIZE; /* where it enters the kernel from user mode */
@@ -144,7 +144,7 @@ void thread_main(Thread *t) /* a new thread's first steps, from entry.S */
     t->fn(t->arg);
     thread_exit();
 }
-Thread *thread_spawn_user(void (*fn)(void *), void *arg, const char *name, int cpu, Proc *p)
+Thread *thread_create(void (*fn)(void *), void *arg, const char *name, int cpu, Proc *p)
 {
     static atomic_uint rr;
     Thread *t = kzalloc(sizeof *t);
@@ -169,12 +169,20 @@ Thread *thread_spawn_user(void (*fn)(void *), void *arg, const char *name, int c
     memset(sp, 0, 9 * 8);
     sp[3] = (uint64_t)t, sp[6] = (uint64_t)thread_entry;
     t->sp = (uint64_t)sp;
+    return t;
+}
+void thread_start(Thread *t)
+{
     uint64_t f = spin_lock(&t->cpu->lock);
     enqueue(t->cpu, t);
     spin_unlock(&t->cpu->lock, f);
+}
+Thread *thread_spawn(void (*fn)(void *), void *arg, const char *name, int cpu)
+{
+    Thread *t = thread_create(fn, arg, name, cpu, nullptr);
+    if (t) thread_start(t);
     return t;
 }
-Thread *thread_spawn(void (*fn)(void *), void *arg, const char *name, int cpu) { return thread_spawn_user(fn, arg, name, cpu, nullptr); }
 void thread_exit(void)
 {
     irq_off();
@@ -245,6 +253,21 @@ void wq_wake(WaitQ *q, int n)
             enqueue(c, t);
         spin_unlock(&c->lock, f);
     }
+}
+
+void mutex_lock(Mutex *m)
+{
+    uint64_t f = spin_lock(&m->lock);
+    while (m->held) wq_sleep(&m->wait, &m->lock);
+    m->held = true;
+    spin_unlock(&m->lock, f);
+}
+void mutex_unlock(Mutex *m)
+{
+    uint64_t f = spin_lock(&m->lock);
+    m->held = false;
+    wq_wake(&m->wait, 1);
+    spin_unlock(&m->lock, f);
 }
 
 static void timer_irq(Frame *, void *)
