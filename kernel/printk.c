@@ -1,0 +1,154 @@
+/* The console: formatted output to the serial port and the framebuffer, and what a panic prints. */
+#include "k.h"
+
+static Spin print_lock;
+atomic_int panicking;
+
+typedef struct {
+    char *buf; /* null: the console */
+    size_t n, cap;
+} Out;
+
+static void console_putc(char c)
+{
+    static bool mid; /* inside a line: each one starts with the time since boot */
+    if (!mid && c != '\n') {
+        char t[24];
+        uint64_t us = now_ns() / 1000;
+        int n = ksnprintf(t, sizeof t, "[%4lu.%06lu] ", us / 1000000, us % 1000000);
+        for (int i = 0; i < n; i++) uart_putc(t[i]), fbcon_putc(t[i]);
+    }
+    mid = c != '\n';
+    uart_putc(c);
+    fbcon_putc(c);
+}
+static void put(Out *o, char c)
+{
+    if (!o->buf)
+        console_putc(c);
+    else if (o->n + 1 < o->cap)
+        o->buf[o->n] = c;
+    o->n++;
+}
+static void put_num(Out *o, uint64_t v, unsigned base, bool neg, int width, bool zero, bool left, bool upper)
+{
+    char t[24];
+    int n = 0;
+    do t[n++] = (upper ? "0123456789ABCDEF" : "0123456789abcdef")[v % base];
+    while (v /= base);
+    int pad = width - n - neg;
+    if (!left && !zero)
+        for (; pad > 0; pad--) put(o, ' ');
+    if (neg) put(o, '-');
+    if (!left)
+        for (; pad > 0; pad--) put(o, '0');
+    while (n) put(o, t[--n]);
+    for (; pad > 0; pad--) put(o, ' ');
+}
+/* %[-][0][width][l|ll|z] d i u x X p s c % */
+static void vfmt(Out *o, const char *f, va_list ap)
+{
+    for (; *f; f++) {
+        if (*f != '%') {
+            put(o, *f);
+            continue;
+        }
+        bool left = false, zero = false;
+        int width = 0, lng = 0;
+        for (f++; *f == '-' || *f == '0'; f++) *f == '-' ? (left = true) : (zero = true);
+        for (; *f >= '0' && *f <= '9'; f++) width = width * 10 + *f - '0';
+        for (; *f == 'l' || *f == 'z'; f++) lng++;
+        switch (*f) {
+        case 'd': case 'i': {
+            int64_t v = lng ? va_arg(ap, int64_t) : va_arg(ap, int);
+            put_num(o, v < 0 ? -(uint64_t)v : (uint64_t)v, 10, v < 0, width, zero, left, false);
+            break;
+        }
+        case 'u': put_num(o, lng ? va_arg(ap, uint64_t) : va_arg(ap, unsigned), 10, false, width, zero, left, false); break;
+        case 'x': case 'X':
+            put_num(o, lng ? va_arg(ap, uint64_t) : va_arg(ap, unsigned), 16, false, width, zero, left, *f == 'X');
+            break;
+        case 'p': put_num(o, (uint64_t)va_arg(ap, void *), 16, false, 16, true, false, false); break;
+        case 's': {
+            const char *s = va_arg(ap, const char *);
+            if (!s) s = "(null)";
+            int pad = width - (int)strlen(s);
+            if (!left)
+                for (; pad > 0; pad--) put(o, ' ');
+            while (*s) put(o, *s++);
+            for (; pad > 0; pad--) put(o, ' ');
+            break;
+        }
+        case 'c': put(o, (char)va_arg(ap, int)); break;
+        case '%': put(o, '%'); break;
+        case 0: return;
+        default: put(o, '%'), put(o, *f);
+        }
+    }
+}
+
+void kvprintf(const char *fmt, va_list ap)
+{
+    Out o = {0};
+    uint64_t f = spin_lock(&print_lock);
+    vfmt(&o, fmt, ap);
+    spin_unlock(&print_lock, f);
+}
+void kprintf(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    kvprintf(fmt, ap);
+    va_end(ap);
+}
+int ksnprintf(char *buf, size_t n, const char *fmt, ...)
+{
+    Out o = {buf, 0, n};
+    va_list ap;
+    va_start(ap, fmt);
+    vfmt(&o, fmt, ap);
+    va_end(ap);
+    if (n) buf[o.n < n ? o.n : n - 1] = 0;
+    return (int)o.n;
+}
+
+/* The return addresses up the frame-pointer chain; `make where A="addr ..."` turns them into functions and lines. */
+void backtrace(uint64_t rbp)
+{
+    kprintf("backtrace:");
+    for (int i = 0; i < 24 && rbp >= DMAP_BASE && !(rbp & 7); i++) {
+        uint64_t *fp = (uint64_t *)rbp;
+        if (fp[1] < KERNEL_BASE) break;
+        kprintf(" %lx", fp[1]);
+        rbp = fp[0];
+    }
+    kprintf("\n");
+}
+
+/* The first processor to get here stops the others and owns the console; any other one, or a fault inside the panic
+   itself, just stops. */
+void panic_enter(void)
+{
+    irq_off();
+    if (atomic_fetch_add(&panicking, 1))
+        for (;;) cpu_halt();
+    atomic_store(&print_lock.v, 0); /* whoever held it is not coming back */
+    if (ncpu > 1) lapic_ipi_others(VEC_HALT);
+}
+void panic_exit(void)
+{
+    if (testing) emu_exit(1);
+    for (;;) cpu_halt();
+}
+void panic(const char *fmt, ...)
+{
+    panic_enter();
+    va_list ap;
+    va_start(ap, fmt);
+    kprintf("\npanic: ");
+    kvprintf(fmt, ap);
+    kprintf("\n");
+    va_end(ap);
+    backtrace((uint64_t)__builtin_frame_address(0));
+    panic_exit();
+}

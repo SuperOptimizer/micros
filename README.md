@@ -1,0 +1,61 @@
+# micros
+
+A micro operating system for our Vesuvius work: a kernel, drivers and loader written from scratch for the machines we
+train on, and for nothing else. No legacy hardware, no general-purpose compromises: x86-64-v3 processors, UEFI, ACPI, PCI
+Express, NVMe, and (to come) the network, the file system and the GPUs that nwc and mega need.
+
+    make            # build/esp/EFI/BOOT/BOOTX64.EFI: the loader with the kernel inside, the one file a machine boots
+    make run        # boot it in QEMU; CMDLINE="memmap" etc. for the kernel's command line; SMP=8 MEM=6G CPU=...
+    make test       # the kernel's self tests inside QEMU, and a deliberate fault: PASS or FAIL
+    make where A="ffffffff80003476 ..."   # a panic's backtrace as functions and lines
+
+Needs clang, lld and, to run it, qemu-system-x86_64 with OVMF (`OVMF=` if it is not in /usr/share/OVMF). On a real
+machine: copy `build/esp/EFI` onto a FAT-formatted USB stick or the EFI system partition and boot it from the firmware's
+menu. It has not booted on real hardware yet; see "Not yet verified".
+
+## What works
+- **Boot:** our own UEFI loader (`boot/`). It loads the kernel's ELF (linked into the loader), builds the page tables,
+  turns the firmware's memory map into ours, leaves boot services and enters the kernel. The contract between the two is
+  `include/bootinfo.h`; an emulator can build that structure itself and enter the kernel with no firmware at all.
+- **Console:** serial, and text on the firmware's framebuffer (a machine with no serial port shows its boot log).
+- **Processors:** all of them (INIT/start-up IPIs, our own real-mode trampoline), each with its own GDT, TSS and
+  interrupt stacks; exceptions report registers and a backtrace, then stop every processor.
+- **Memory:** a buddy allocator up to 1 GiB blocks (huge pages are ordinary allocations); the kernel's address space with
+  4 KiB / 2 MiB / 1 GiB mappings, device memory, guarded stacks and TLB shootdown; a small-object heap.
+- **Interrupts and time:** local APIC (x2APIC or xAPIC), I/O APIC, MSI-X; the TSC as the clock; a one-shot timer.
+- **Threads:** kernel threads on per-processor run queues, preemptive, with sleep, join and wait queues; no timer tick
+  while a processor has at most one runnable thread.
+- **PCI Express:** every function, from ACPI's MCFG; BARs, capabilities, MSI-X.
+- **NVMe:** reads and writes by interrupt, any number of blocks.
+
+`make test` checks all of that on 1 to 8 processors and 512 MiB to 6 GiB in QEMU.
+
+## Not yet verified
+QEMU here is 8.2 without KVM, whose emulated processor has neither x2APIC nor a TSC-deadline timer. The kernel prefers
+both on a real processor, and those two paths (`apic.c`) have never run. Nothing has run on real hardware.
+
+## Layout
+    include/bootinfo.h   the boot protocol, shared with loaders and emulators
+    boot/                the UEFI loader: efi.h (the part of UEFI it uses), loader.c, blob.S (the kernel inside it)
+    kernel/k.h           one header for the kernel; x86.h: all the inline assembly
+    kernel/entry.S       kernel entry, interrupt stubs, context switch; tramp.S: where the other processors start
+    kernel/*.c           main, cpu, trap, apic, time, smp, sched; pmm, vm, kmalloc; acpi, pci, nvme; uart, fbcon, printk
+    kernel/test.c        the self tests; tests/run.sh runs them; tools/mkdisk.py makes their disk
+
+## Design
+- **One kind of machine.** x86-64-v3 (the loader refuses anything older), UEFI only, x2APIC, invariant TSC, MSI-X, NVMe.
+  No BIOS boot, no PIC or PIT beyond silencing them, no ISA devices, no AML interpreter.
+- **Huge pages first.** All of physical memory is mapped once with 1 GiB pages; the page allocator hands out 2 MiB and
+  1 GiB blocks as readily as 4 KiB ones. A volume or a tensor is contiguous memory with a known physical address, which
+  is also exactly what a device wants for DMA.
+- **Pinned threads, no tick.** A thread lives on one processor. A processor running one thread takes no timer interrupts.
+- **Devices by MSI-X, queues per processor** (NVMe has one queue pair so far).
+- **Plain C23.** Everything a compiler has to be special for is in `x86.h`, two `.S` files and the loader, so that mcc
+  can take over from clang, and microbuild from the Makefile.
+
+## Next
+1. User mode: processes, system calls, ELF loading, so that our static binaries run.
+2. Network: a NIC driver (virtio-net first, then the cards in our machines) and TCP/IP, TLS, HTTP.
+3. Storage above blocks: partitions and a file system; per-processor NVMe queues and larger device pages.
+4. GPUs: PCI passthrough of BARs, DMA memory and interrupts to the process that runs nvrm.
+5. xHCI and a keyboard; ACPI power-off and reset through UEFI runtime services.

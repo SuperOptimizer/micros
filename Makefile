@@ -1,0 +1,69 @@
+# micros. clang and lld for now: the kernel is freestanding C23 with a little assembly; mcc and microbuild take over
+# once mcc can target it.
+#   make            build/esp/EFI/BOOT/BOOTX64.EFI: the loader with the kernel inside, the one file a machine boots
+#   make run        boot it in QEMU (serial on stdio; CMDLINE="..." for the kernel's command line)
+#   make test       boot it with `test`: the kernel's self tests, then QEMU exits with their result
+#   make where A="ffffffff80001234 ..."   a panic's addresses as functions and lines
+CC  := clang
+LD  := ld.lld
+B   := build
+SMP ?= 4
+MEM ?= 2G
+CPU ?= max
+OVMF ?= /usr/share/OVMF
+CMDLINE ?=
+
+KCFLAGS := --target=x86_64-unknown-none-elf -march=x86-64-v3 -mgeneral-regs-only -mno-red-zone -mcmodel=kernel \
+           -std=c23 -ffreestanding -fno-pic -fno-stack-protector -fno-omit-frame-pointer -fno-strict-aliasing \
+           -O2 -g -Wall -Wextra -Werror -MMD -Iinclude -Ikernel
+BCFLAGS := --target=x86_64-unknown-windows -std=c23 -ffreestanding -fshort-wchar -fno-stack-protector -mno-red-zone \
+           -mgeneral-regs-only -mno-stack-arg-probe -O2 -Wall -Wextra -Werror -MMD -Iinclude
+
+KSRC := $(sort $(wildcard kernel/*.c kernel/*.S))
+KOBJ := $(patsubst kernel/%,$(B)/kernel/%.o,$(KSRC))
+EFI  := $(B)/esp/EFI/BOOT/BOOTX64.EFI
+
+all: $(EFI)
+
+$(B)/kernel/%.c.o: kernel/%.c
+	@mkdir -p $(@D)
+	$(CC) $(KCFLAGS) -c $< -o $@
+$(B)/kernel/%.S.o: kernel/%.S
+	@mkdir -p $(@D)
+	$(CC) $(KCFLAGS) -c $< -o $@
+$(B)/kernel.elf: $(KOBJ) kernel/kernel.ld
+	$(LD) -T kernel/kernel.ld -z max-page-size=4096 --gc-sections -o $@ $(KOBJ)
+
+$(B)/boot/loader.o: boot/loader.c
+	@mkdir -p $(@D)
+	$(CC) $(BCFLAGS) -c $< -o $@
+$(B)/boot/blob.o: boot/blob.S $(B)/kernel.elf
+	@mkdir -p $(@D)
+	$(CC) $(BCFLAGS) -DKERNEL_ELF='"$(B)/kernel.elf"' -c $< -o $@
+$(EFI): $(B)/boot/loader.o $(B)/boot/blob.o
+	@mkdir -p $(@D)
+	lld-link -subsystem:efi_application -entry:efi_main -nodefaultlib -out:$@ $^
+
+# QEMU: a q35 machine with UEFI firmware, the ESP as a directory, an NVMe disk.
+$(B)/vars.fd:
+	@mkdir -p $(@D)
+	cp $(OVMF)/OVMF_VARS_4M.fd $@
+$(B)/disk.img: tools/mkdisk.py
+	@mkdir -p $(@D)
+	python3 tools/mkdisk.py $@
+QEMU = qemu-system-x86_64 -machine q35 -cpu $(CPU) -smp $(SMP) -m $(MEM) -net none -no-reboot \
+       -drive if=pflash,format=raw,readonly=on,file=$(OVMF)/OVMF_CODE_4M.fd -drive if=pflash,format=raw,file=$(B)/vars.fd \
+       -drive format=raw,file=fat:rw:$(B)/esp \
+       -drive file=$(B)/disk.img,format=raw,if=none,id=nvm0 -device nvme,serial=micros0,drive=nvm0 \
+       -device isa-debug-exit,iobase=0xf4,iosize=4 -serial stdio
+run: $(EFI) $(B)/vars.fd $(B)/disk.img
+	$(QEMU) -display none -fw_cfg name=opt/micros/cmdline,string="$(CMDLINE) "
+test: $(EFI) $(B)/vars.fd $(B)/disk.img
+	sh tests/run.sh '$(QEMU)' $(B)
+
+where: $(B)/kernel.elf
+	llvm-addr2line -f -p -e $< $(A)
+clean:
+	rm -rf $(B)
+.PHONY: all run test where clean
+-include $(KOBJ:.o=.d) $(B)/boot/loader.d
