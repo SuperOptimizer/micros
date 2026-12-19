@@ -61,7 +61,7 @@ static void init(void *)
     nvme_init();
     if (testing) run_tests();
     kprintf("micros: up, %lu MiB free\n", pmm_free_bytes() / MiB);
-    const char *prog = cmdline_get("init"); /* init=PROGRAM: a file of the initrd to run */
+    const char *prog = cmdline_get("init"); /* init=PROGRAM: a file of the initrd to run; `exit`: leave the emulator when it ends */
     if (prog && *prog) {
         Proc *p = proc_spawn(prog, (const char *const[]){prog, nullptr}, -1);
         if (!p)
@@ -69,6 +69,7 @@ static void init(void *)
         else {
             int status = proc_wait(p);
             kprintf("init: %s ended, %s %d\n", prog, status & 0x7f ? "signal" : "exit status", status & 0x7f ? status & 0x7f : status >> 8);
+            if (cmdline_get("exit")) emu_exit(status & 0x7f ? 128 + (status & 0x7f) : status >> 8); /* as a shell would report it */
         }
     }
 }

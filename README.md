@@ -7,6 +7,7 @@ Express, NVMe, and (to come) the network, the file system and the GPUs that nwc 
     make            # build/esp/EFI/BOOT/BOOTX64.EFI: the loader with the kernel inside, the one file a machine boots
     make run        # boot it in QEMU; CMDLINE="memmap" etc. for the kernel's command line; SMP=8 MEM=6G CPU=...
     make run CMDLINE="init=glibc"         # ... and run a program from the initrd once it is up
+    microemu -smp 4 -initrd build/initrd.tar -append "init=glibc exit" build/kernel.elf   # the same in our own emulator
     make test       # the kernel's self tests inside QEMU, and a deliberate fault: PASS or FAIL
     make where A="ffffffff80003476 ..."   # a panic's backtrace as functions and lines
 
@@ -18,7 +19,9 @@ menu. It has not booted on real hardware yet; see "Not yet verified".
 ## What works
 - **Boot:** our own UEFI loader (`boot/`). It loads the kernel's ELF (linked into the loader), builds the page tables,
   turns the firmware's memory map into ours, leaves boot services and enters the kernel. The contract between the two is
-  `include/bootinfo.h`; an emulator can build that structure itself and enter the kernel with no firmware at all.
+  `include/bootinfo.h`; an emulator can build that structure itself and enter the kernel with no firmware at all, and
+  microemu does (with `exit` on the command line the kernel leaves the emulator when its init program ends, with that
+  program's status).
 - **Console:** serial, and text on the firmware's framebuffer (a machine with no serial port shows its boot log).
 - **Processors:** all of them (INIT/start-up IPIs, our own real-mode trampoline), each with its own GDT, TSS and
   interrupt stacks; exceptions report registers and a backtrace, then stop every processor.
@@ -43,8 +46,9 @@ signal handlers, a terminal. System calls return through `iretq`; the `sysretq` 
 
 ## Not yet verified
 QEMU here is 8.2 without KVM, whose emulated processor has neither x2APIC nor a TSC-deadline timer. The kernel prefers
-both on a real processor, and those two paths (`apic.c`) have never run. Nothing has run on real hardware. The
-saved vector state has only been exercised up to AVX2 (no AVX-512 in this QEMU).
+both on a real processor; those two paths (`apic.c`) run, and the whole test suite passes, in microemu on Linux's KVM,
+but so far only with KVM itself inside an emulated machine (microemu's `make nested`). Nothing has run on real
+hardware. The saved vector state has only been exercised up to AVX2 (no AVX-512 in this QEMU).
 
 ## Layout
     include/bootinfo.h   the boot protocol, shared with loaders and emulators

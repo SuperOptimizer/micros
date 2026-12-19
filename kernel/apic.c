@@ -55,13 +55,13 @@ void apic_init_cpu(void)
     uint64_t base = rdmsr(MSR_APIC_BASE);
     wrmsr(MSR_APIC_BASE, base | 1 << 11 | (x2 ? 1 << 10 : 0));
     wr(TPR, 0);
+    wr(SVR, 1 << 8 | VEC_SPURIOUS); /* on, and first: until it is, the entries below stay masked whatever is written to them */
     wr(LVT_LINT0, MASKED), wr(LVT_ERR, MASKED), wr(LVT_THERM, MASKED), wr(LVT_PERF, MASKED);
     wr(LVT_LINT1, 4 << 8); /* NMI */
     if (cpu_features & CPU_TSC_DEADLINE)
         wr(LVT_TIMER, VEC_TIMER | 2 << 17);
     else
         wr(TDCR, 0xb), wr(LVT_TIMER, VEC_TIMER); /* one-shot, counting bus clocks undivided */
-    wr(SVR, 1 << 8 | VEC_SPURIOUS);
     this_cpu()->apic_id = lapic_id();
 }
 

@@ -52,8 +52,8 @@ static void test_pmm(void)
 
 static void test_heap(void)
 {
-    enum { N = 500 };
     static const uint32_t sizes[] = {1, 16, 17, 40, 64, 100, 200, 512, 1000, 1024, 1025, 5000, 70000};
+    enum { N = 39 * countof(sizes) }; /* as many of each size every round, or a round could need a page the one before did not */
     void **p = kmalloc(N * sizeof *p);
     uint64_t before = pmm_free_bytes();
     for (int round = 0; round < 3; round++) {
