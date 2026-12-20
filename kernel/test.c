@@ -314,6 +314,23 @@ static void parked(void *)
 {
     while (!atomic_load(&parked_go)) thread_sleep(1000000);
 }
+/* Sockets, by a program that is both ends of everything (tests/glibc/net.c) over the loopback address, which needs no
+   card. Several times, as the programs below and for the same reason: free memory must stop falling, once the
+   connections that linger a while after they close are gone. */
+static void test_net(void)
+{
+    uint64_t before = 0;
+    int rounds = 0;
+    for (bool settled = false; rounds < 5 && !settled;) {
+        CHECK(run("net", "all") == 0);
+        thread_sleep(2500000000);
+        uint64_t now = pmm_free_bytes();
+        settled = rounds++ && now >= before;
+        before = now;
+        if (rounds == 5) CHECK(settled);
+    }
+    kprintf("test: sockets ok (UDP and TCP over loopback; no memory kept after %d rounds)\n", rounds);
+}
 /* Processes: the programs of /bin (tests/user, tests/glibc), each ending the way it should, and none keeping a page.
    Everything runs several times, and free memory must stop falling: what the kernel keeps for reuse (heap classes, thread
    stacks) depends on how many things were alive at once, which settles after a round or two; a leak never settles. */
@@ -386,6 +403,7 @@ void run_tests(void)
     test_smp();
     test_nvme();
     test_user();
+    test_net();
     kprintf("test: %lu KiB kept by the heap's classes and the stack cache\n", (before - pmm_free_bytes()) / KiB);
     kprintf(failed ? "tests: %d FAILED\n" : "tests: all passed\n", failed);
     if (!cmdline_get("poweroff")) emu_exit(failed ? 1 : 0); /* with it the machine is to go on and turn itself off, as a real one would */

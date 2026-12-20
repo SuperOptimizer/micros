@@ -418,7 +418,7 @@ static void pipe_close(File *f)
 }
 static const FileOps pipe_ops = {.read = pipe_read, .write = pipe_write, .close = pipe_close, .poll = pipe_poll};
 
-static File *file_new(const FileOps *ops, uint32_t flags, Node *n /* its reference becomes the file's */)
+File *file_new(const FileOps *ops, uint32_t flags, Node *n /* its reference becomes the file's */)
 {
     File *f = kzalloc(sizeof *f);
     if (f) f->ops = ops, f->refs = 1, f->flags = flags, f->node = n;
@@ -458,6 +458,7 @@ static long fd_put(Files *fs, File *f, uint64_t min, long at, bool cloexec)
     if (old) file_put(old);
     return i < NFD ? (long)i : at >= 0 ? -EBADF : -EMFILE;
 }
+long fd_install(Proc *p, File *f, bool cloexec) { return fd_put(p->files, f, 0, -1, cloexec); }
 static long fd_close(Files *fs, uint64_t fd)
 {
     uint64_t fl = spin_lock(&fs->lock);

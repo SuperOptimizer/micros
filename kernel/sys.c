@@ -311,7 +311,7 @@ void syscall(Frame *f)
         break;
     case 318: r = sys_getrandom(a, b); break;
     default:
-        if (fs_syscall(p, nr, arg, &r)) break;
+        if (fs_syscall(p, nr, arg, &r) || sock_syscall(p, nr, arg, &r)) break;
         /* said once a call: what a program wanted that is not here. Not for the two every program tries and none needs. */
         if (nr != 334 /* rseq */ && nr != 435 /* clone3: the C library falls back to clone */ &&
             !(atomic_fetch_or(&warned[nr >> 6 & 7], 1ul << (nr & 63)) >> (nr & 63) & 1))

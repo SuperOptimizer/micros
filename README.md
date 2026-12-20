@@ -69,13 +69,19 @@ real machine" is how to try, and what it will and will not do to the machine.
   of it.
 - **Terminal:** the serial port, input by interrupt, with the line discipline programs expect through termios: a line
   at a time with editing and echo, or key by key; ^C and ^\ signal the foreground process group.
-- **Network:** a driver for the Realtek RTL8126 (5 Gb/s), and over it Ethernet, ARP, IPv4, ICMP echo both ways and
-  UDP, in the kernel only: nothing a process can open yet. An address from the command line (`ip=192.0.2.5/24
+- **Network:** a driver for the Realtek RTL8126 (5 Gb/s), and over it Ethernet, ARP, IPv4, ICMP echo both ways, UDP
+  and TCP; the loopback address, which needs no card. An address from the command line (`ip=192.0.2.5/24
   gw=192.0.2.1`) or, with none given, by DHCP, renewed at half its time. **The console over the network**
   (`netcon=ADDRESS`): everything the console says goes to that machine by UDP, from the first line of the boot, and
   what it sends back is typed at the terminal; a panic's report is pushed out before the machine stops, and the last
   lines before the power goes. `ping=ADDRESS` sends four echo requests and logs what came of them. A card whose
   interrupt goes missing is noticed within a tenth of a second and looked at by the clock from then on.
+- **Sockets:** Linux's calls for IPv4 datagrams and streams: socket, bind, listen, accept, connect (waiting or not),
+  send and receive in their several forms, shutdown, the names of both ends, poll, and read, write, dup and close as
+  for any file. TCP sends again what is lost (by the clock, which follows the round trip, and at once on three equal
+  acknowledgements), keeps to the other side's window and a congestion window, scales windows, and closes in both
+  orders. Without: selective acknowledgement, timestamps, segments kept when they come ahead of their turn, delayed
+  acknowledgements, urgent data, keep-alive; socket options are accepted and ignored.
 
 `make test` checks all of that on 1 to 32 processors and 512 MiB to 6 GiB in QEMU; the programs in `tests/glibc` give
 the same answers on Linux. The disk tests read every disk and write only to one that holds `tools/mkdisk.py`'s
@@ -86,7 +92,7 @@ starts it).
 
 Not there yet: stopping and continuing a process (^Z does nothing), moving a thread to another processor
 (`sched_setaffinity` is accepted and ignored), futexes between processes that do not share an address space, epoll,
-sockets (so no network for programs), TCP, IPv6, `mremap`, `/proc`, a clock that knows the date, a keyboard. Nothing in
+IPv6, sockets within the machine (`AF_UNIX`), name lookup (there is no resolver configuration), `mremap`, `/proc`, a clock that knows the date, a keyboard. Nothing in
 the file tree is on a disk: it is gone at reboot.
 System calls return through `iretq`; the `sysretq` fast path is not written.
 
@@ -120,7 +126,7 @@ The first shows the console from the first line of the boot and types what is ty
 (`init=/bin/sh` and a busybox in the initrd make that a shell); `ping MACHINE` from anywhere is answered. This is the
 part that has only ever run against an emulated card: see below for what to expect of it.
 
-What it cannot do there yet: there is no keyboard driver, no network for programs and no file system on a disk.
+What it cannot do there yet: there is no keyboard driver and no file system on a disk.
 Those are "Next".
 
 ## Not yet verified
@@ -143,10 +149,14 @@ the card is given at start and checks none of them. Left out on purpose: the PHY
 Linux loads (the card links without them, perhaps not at its best speed on every cable), power saving on the link,
 checksum and segmentation offload, more than one queue. If the driver does not know the card's revision it says so
 and leaves it alone. Not run at all: a card with no MSI-X (it would be polled), a link going down and up, a lease
-refused at renewal, a second card. `make net` in microemu is what has run: an address from the command line and by
+refused at renewal, a second card. TCP has met two other ends: itself, over loopback (`make test`: three megabytes
+checked byte by byte, a thousand small exchanges, the refusals), and the test script's few lines of TCP across the
+emulated card, with segments thrown away in both directions. It has not met Linux's or anyone else's, a network
+that reorders or delays, a window that stays shut, or many connections at once; its speed has not been measured.
+`make net` in microemu is what has run: an address from the command line and by
 DHCP with two renewals, ARP and echo both ways, a machine beyond the gateway, the terminal typed at over the
-console, a panic's report arriving, frames that must be ignored being ignored, and the same with the card's
-interrupts taken away.
+console, a panic's report arriving, frames that must be ignored being ignored, a program's stream and datagram to
+the other machine, and (but for that last) the same with the card's interrupts taken away.
 
 QEMU here is 8.2 without KVM, whose emulated processor has neither x2APIC nor a TSC-deadline timer. Those two paths
 (`apic.c`) run, and the whole test suite passes, on microemu's small machine, under its own processor emulator and
@@ -165,6 +175,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/*.c           main, cpu, trap, apic, time, smp, sched; pmm, vm, kmalloc; acpi, pci, nvme; uart, fbcon, printk;
                          power (off, restart, the button), iommu, report (what the machine is; the pager)
     kernel/net.c         Ethernet, ARP, IPv4, ICMP, UDP, DHCP and the console over UDP; rtl8126.c: the card
+    kernel/tcp.c         TCP; sock.c: sockets, as Linux's calls see it and UDP
     kernel/proc.c        processes and their threads: clone, exec, exit and wait; sys.c: system calls, and memory's
     kernel/sig.c         signals and alarms; futex.c: what the C library's locks sleep on
     kernel/fs.c          the file tree, descriptors, pipes and the file system calls; initrd.c: the archive it starts as
@@ -197,8 +208,9 @@ requeue is written and not tested: the C library the tests are linked against do
 The first machine is an AMD Zen 5 desktop: 32 threads, three NVMe drives, a Realtek RTL8126 for the network, NVIDIA
 GPUs, xHCI controllers with no keyboard on them, a serial header. So, in order:
 1. A first start there from the USB stick, and whatever its report and its failures say.
-2. Network, the rest of it: the card on the real machine; then sockets for programs, TCP, and what our tools ask for
-   above them (TLS, HTTP); receive buffers handed up without a copy, a queue per processor.
+2. Network, the rest of it: the card on the real machine; TCP against other systems' and at speed (segments out of
+   turn kept, selective acknowledgement, buffers handed up and down without a copy, a queue per processor); what
+   our tools ask for above it (name lookup, TLS, HTTP).
 3. Storage above blocks: partitions and a file system; per-processor NVMe queues, a host memory buffer for drives
    without memory of their own.
 4. Our own tools running here, mcc and microbuild first, and what they turn out to ask for (epoll, `/proc`, `mremap`).

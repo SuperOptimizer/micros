@@ -404,11 +404,35 @@ void net_shutdown(void);                                /* before the power goes
 void net_attach(Nic *n);                                /* a driver has a card ready */
 void net_rx(Nic *n, const uint8_t *frame, size_t len);  /* ... and a frame from it, in its interrupt */
 void net_link(Nic *n);                                  /* ... and its link went up or down */
-int udp_listen(uint16_t port, UdpFn fn, void *arg);     /* datagrams to that port go to fn; 0, or -1 */
+int udp_listen(uint16_t port, UdpFn fn, void *arg);     /* datagrams to that port (0: one we choose) go to fn; the port, or -1 */
+void udp_unlisten(uint16_t port);
+uint32_t net_src(uint32_t dst);                         /* the address we would speak to dst from; 0: we have none */
+bool net_reach(uint32_t dst);                           /* a thread: true once it is known where datagrams to dst go */
+int ip_send(uint32_t src, uint32_t dst, uint8_t proto, const uint8_t *hdr, size_t hlen, const void *data, size_t len); /* from anywhere, without waiting */
+uint32_t net_sum(const uint8_t *p, size_t n, uint32_t s); /* the Internet checksum: summed, */
+uint16_t net_fold(uint32_t s);                          /* ... and folded and inverted */
 int udp_send(uint32_t dst, uint16_t sport, uint16_t dport, const void *data, size_t len, bool wait); /* wait: a thread, which may sleep
                                                            until it is known whose the address is; 0, or -1 */
 void netcon_flush(void);                                /* the rest of the log to the network console, now */
 void rtl8126_init(void);
+
+/* tcp.c: connections; sock.c: sockets, as Linux's calls see both them and UDP */
+typedef struct Tcp Tcp;
+void tcp_init(void);
+void tcp_in(uint32_t src, uint32_t dst, const uint8_t *seg, size_t len); /* a segment for us, in an interrupt */
+Tcp *tcp_new(void);
+long tcp_bind(Tcp *c, uint32_t ip, uint16_t port);
+long tcp_listen(Tcp *c, int backlog);
+long tcp_connect(Tcp *c, uint32_t ip, uint16_t port, bool nonblock);
+Tcp *tcp_accept(Tcp *c, bool nonblock, long *err);
+long tcp_read(Tcp *c, uint64_t ubuf, uint64_t n, bool nonblock);  /* into the calling process's memory */
+long tcp_write(Tcp *c, uint64_t ubuf, uint64_t n, bool nonblock);
+void tcp_shutdown(Tcp *c);                                        /* nothing more will be written */
+void tcp_close(Tcp *c);                                           /* the process is done with it; it ends by itself */
+uint32_t tcp_poll(Tcp *c);
+int tcp_error(Tcp *c);                                            /* what went wrong, once */
+void tcp_names(Tcp *c, uint32_t *lip, uint16_t *lport, uint32_t *rip, uint16_t *rport);
+bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r); /* false: not a call about sockets */
 
 /* initrd.c: the files the loader brought, a tar archive in memory */
 typedef struct {
@@ -426,7 +450,10 @@ bool initrd_next(uint64_t *pos, InitrdFile *f); /* the file at *pos (0 at first)
 enum { EPERM = 1, ENOENT = 2, ESRCH = 3, EINTR = 4, EIO = 5, E2BIG = 7, ENOEXEC = 8, EBADF = 9, ECHILD = 10, EAGAIN = 11, ENOMEM = 12,
        EACCES = 13, EFAULT = 14, EBUSY = 16, EEXIST = 17, EXDEV = 18, ENODEV = 19, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ENFILE = 23,
        EMFILE = 24, ENOTTY = 25, EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EPIPE = 32, ERANGE = 34, ENAMETOOLONG = 36, ENOSYS = 38,
-       ENOTEMPTY = 39, ELOOP = 40, ETIMEDOUT = 110, ERESTART = 512 };
+       ENOTEMPTY = 39, ELOOP = 40, ENOTSOCK = 88, EDESTADDRREQ = 89, EMSGSIZE = 90, EPROTONOSUPPORT = 93, EOPNOTSUPP = 95,
+       EAFNOSUPPORT = 97, EADDRINUSE = 98, EADDRNOTAVAIL = 99, ENETUNREACH = 101, ECONNABORTED = 103, ECONNRESET = 104, ENOBUFS = 105,
+       EISCONN = 106, ENOTCONN = 107, ETIMEDOUT = 110, ECONNREFUSED = 111, EHOSTUNREACH = 113, EALREADY = 114, EINPROGRESS = 115,
+       ERESTART = 512 };
 
 /* fs.c: files. One tree, in memory, that starts as the initrd's contents; pipes; what each process has open. */
 typedef struct Node Node; /* a file, directory, symbolic link or device in the tree */
@@ -463,6 +490,8 @@ void files_put(Files *fs);
 void files_exec(Files *fs);      /* exec: those marked close-on-exec go */
 File *fd_get(Proc *p, uint64_t fd); /* with a reference, for file_put; or null */
 void file_put(File *f);
+File *file_new(const FileOps *ops, uint32_t flags, Node *n); /* an open file that is not of the tree, with one reference */
+long fd_install(Proc *p, File *f, bool cloexec);             /* ... under the lowest free number, or an error */
 bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r); /* false: not a call about files */
 void poll_notify(void); /* something poll(2) could be waiting for has changed */
 enum { POLLIN = 1, POLLPRI = 2, POLLOUT = 4, POLLERR = 8, POLLHUP = 0x10, POLLNVAL = 0x20 };
