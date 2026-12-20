@@ -7,6 +7,7 @@ atomic_int panicking;
    there. When it is full the oldest half goes. */
 static char klog[512 * KiB];
 static size_t klog_n;
+static uint64_t klog_gone; /* how much has left it from the front */
 size_t klog_read(size_t off, char *buf, size_t n)
 {
     uint64_t f = spin_lock(&print_lock);
@@ -15,9 +16,23 @@ size_t klog_read(size_t off, char *buf, size_t n)
     spin_unlock(&print_lock, f);
     return n;
 }
+/* The same for a reader that follows the log: from *pos, counted from boot, which moves past what was copied (and
+   past what was lost, if the reader fell that far behind). */
+size_t klog_since(uint64_t *pos, char *buf, size_t n)
+{
+    uint64_t f = spin_lock(&print_lock);
+    if (*pos < klog_gone) *pos = klog_gone;
+    size_t at = (size_t)(*pos - klog_gone);
+    n = at < klog_n ? MIN(n, klog_n - at) : 0;
+    memcpy(buf, klog + at, n);
+    *pos += n;
+    spin_unlock(&print_lock, f);
+    return n;
+}
+uint64_t klog_end(void) { return klog_gone + klog_n; } /* (read without the lock: a reader that is a line late looks again) */
 static void klog_putc(char c)
 {
-    if (klog_n == sizeof klog) memmove(klog, klog + sizeof klog / 2, klog_n -= sizeof klog / 2);
+    if (klog_n == sizeof klog) memmove(klog, klog + sizeof klog / 2, klog_n -= sizeof klog / 2), klog_gone += sizeof klog / 2;
     klog[klog_n++] = c;
 }
 
@@ -167,6 +182,7 @@ void panic_enter(void)
 }
 void panic_exit(void)
 {
+    netcon_flush(); /* whoever reads the console over the network reads this too */
     if (testing) emu_exit(1);
     for (;;) cpu_halt();
 }

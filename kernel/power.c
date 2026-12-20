@@ -43,6 +43,7 @@ static bool s5(Sdt *t)
 static void stop_the_rest(void)
 {
     nvme_shutdown();
+    net_shutdown();
     irq_off();
     if (ncpu > 1) lapic_ipi_others(VEC_HALT);
 }

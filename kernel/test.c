@@ -373,7 +373,10 @@ static void test_user(void)
 
 void run_tests(void)
 {
-    if (!strcmp(cmdline_get("test"), "panic")) *(volatile int *)8 = 1; /* the fault path itself: tests/run.sh expects the report */
+    if (!strcmp(cmdline_get("test"), "panic")) {
+        if (cmdline_get("netcon")) thread_sleep(1000000000); /* time for the network console to find its other end, which is to read the report */
+        *(volatile int *)8 = 1; /* the fault path itself: tests/run.sh expects the report */
+    }
     uint64_t before = pmm_free_bytes();
     test_pmm();
     test_heap();

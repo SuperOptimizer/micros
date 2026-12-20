@@ -1,4 +1,5 @@
-/* The terminal: one, which is the console for output and whatever is typed at the serial port for input. It does what
+/* The terminal: one, which is the console for output and whatever is typed at the serial port, or sent to the network
+   console, for input. It does what
    programs expect of a Unix terminal: by default a line at a time, echoed, with erase and end-of-file keys; or key by
    key when a program (an editor, a shell with line editing) turns that off through termios. */
 #include "k.h"
@@ -34,7 +35,7 @@ static void ready(const char *s, uint32_t n) /* lock held */
     wq_wake(&tty.wait, ALL);
     poll_notify();
 }
-static void input(char c) /* from the serial port's interrupt */
+void tty_input(char c) /* a key: from the serial port's interrupt, or the network console's */
 {
     uint64_t f = spin_lock(&tty.lock);
     if (c == '\r' && (tty.t.iflag & ICRNL)) c = '\n';
@@ -148,7 +149,7 @@ static uint32_t tty_poll(File *)
     return m;
 }
 const FileOps tty_ops = {.read = tty_read, .write = tty_write, .ioctl = tty_ioctl, .poll = tty_poll};
-void tty_init(void) { uart_listen(input); }
+void tty_init(void) { uart_listen(tty_input); }
 void tty_foreground(int pgid)
 {
     uint64_t f = spin_lock(&tty.lock);

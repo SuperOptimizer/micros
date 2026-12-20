@@ -60,6 +60,7 @@ static void init(void *)
     pci_init();
     iommu_init();
     nvme_init();
+    net_init();
     power_init();
     fs_init();
     tty_init();

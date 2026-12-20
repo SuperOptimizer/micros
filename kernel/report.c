@@ -119,7 +119,8 @@ void report(void)
     devices();
     int ndisk = 0;
     for (Blk *b = blks; b; b = b->next) ndisk++;
-    kprintf("driven so far: %d NVMe disk%s; not yet: network, USB, displays beyond firmware's picture, SATA\n", ndisk, ndisk == 1 ? "" : "s");
+    kprintf("driven so far: %d NVMe disk%s, %d network card%s; not yet: wireless, USB, displays beyond firmware's picture, SATA\n", ndisk,
+            ndisk == 1 ? "" : "s", net_ncards, net_ncards == 1 ? "" : "s");
 }
 
 /* ---- the pager ---- */

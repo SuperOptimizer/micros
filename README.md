@@ -2,7 +2,8 @@
 
 A micro operating system for our Vesuvius work: a kernel, drivers and loader written from scratch for the machines we
 train on, and for nothing else. No legacy hardware, no general-purpose compromises: x86-64-v3 processors, UEFI, ACPI, PCI
-Express, NVMe, and (to come) the network, the file system and the GPUs that nwc and mega need.
+Express, NVMe, the network card of the first machine, and (to come) TCP, the file system and the GPUs that nwc and
+mega need.
 
     make            # build/esp/EFI/BOOT/BOOTX64.EFI: the loader with the kernel inside, the one file a machine boots
     make run        # boot it in QEMU; CMDLINE="memmap" etc. for the kernel's command line; SMP=8 MEM=6G CPU=...
@@ -13,6 +14,7 @@ Express, NVMe, and (to come) the network, the file system and the GPUs that nwc 
     make usb        # build/micros.img: what goes on a USB stick to start a real machine (see "On a real machine")
     make usbtest    # QEMU started from such an image, as a machine would be
     make where A="ffffffff80003476 ..."   # a panic's backtrace as functions and lines
+    make net MICROS=$PWD                  # in microemu's directory: this kernel on the network (QEMU has no such card)
 
 Needs clang, lld, a C compiler with a static C library (`HOSTCC=`, for the test programs) and, to run it,
 qemu-system-x86_64 with OVMF (`OVMF=` if it is not in /usr/share/OVMF). It has not booted on real hardware yet; "On a
@@ -67,6 +69,13 @@ real machine" is how to try, and what it will and will not do to the machine.
   of it.
 - **Terminal:** the serial port, input by interrupt, with the line discipline programs expect through termios: a line
   at a time with editing and echo, or key by key; ^C and ^\ signal the foreground process group.
+- **Network:** a driver for the Realtek RTL8126 (5 Gb/s), and over it Ethernet, ARP, IPv4, ICMP echo both ways and
+  UDP, in the kernel only: nothing a process can open yet. An address from the command line (`ip=192.0.2.5/24
+  gw=192.0.2.1`) or, with none given, by DHCP, renewed at half its time. **The console over the network**
+  (`netcon=ADDRESS`): everything the console says goes to that machine by UDP, from the first line of the boot, and
+  what it sends back is typed at the terminal; a panic's report is pushed out before the machine stops, and the last
+  lines before the power goes. `ping=ADDRESS` sends four echo requests and logs what came of them. A card whose
+  interrupt goes missing is noticed within a tenth of a second and looked at by the clock from then on.
 
 `make test` checks all of that on 1 to 32 processors and 512 MiB to 6 GiB in QEMU; the programs in `tests/glibc` give
 the same answers on Linux. The disk tests read every disk and write only to one that holds `tools/mkdisk.py`'s
@@ -77,8 +86,8 @@ starts it).
 
 Not there yet: stopping and continuing a process (^Z does nothing), moving a thread to another processor
 (`sched_setaffinity` is accepted and ignored), futexes between processes that do not share an address space, epoll,
-sockets, `mremap`, `/proc`, a clock that knows the date, a keyboard. Nothing in the file tree is on a disk: it is gone
-at reboot.
+sockets (so no network for programs), TCP, IPv6, `mremap`, `/proc`, a clock that knows the date, a keyboard. Nothing in
+the file tree is on a disk: it is gone at reboot.
 System calls return through `iretq`; the `sysretq` fast path is not written.
 
 ## On a real machine
@@ -101,8 +110,18 @@ What it does to the machine: nothing that lasts. It writes to no disk (the tests
 own image), sets no firmware variable and leaves the firmware's settings alone; it does reset each NVMe controller,
 as any system does when it starts. With the stick out, the machine starts what it started before.
 
-What it cannot do there yet: there is no keyboard driver, no network and no file system on a disk, so on a machine
-without a serial port it can show, and that is all. Those are "Next".
+With a cable in the machine's 5 Gb/s port it can also be talked to. Add `netcon=ADDRESS` to `cmdline.txt`, the address
+of another machine on the same network (and `ip=`/`gw=` if that network has no DHCP), and on that machine:
+
+    nc -u -p 6666 MACHINE 6665      # MACHINE: the address micros got; it is on the screen, in the line that starts net0:
+    nc -u -l -p 6666                # or, to read only, before knowing it (some nc: nc -u -l 6666)
+
+The first shows the console from the first line of the boot and types what is typed there into micros's terminal
+(`init=/bin/sh` and a busybox in the initrd make that a shell); `ping MACHINE` from anywhere is answered. This is the
+part that has only ever run against an emulated card: see below for what to expect of it.
+
+What it cannot do there yet: there is no keyboard driver, no network for programs and no file system on a disk.
+Those are "Next".
 
 ## Not yet verified
 Nothing has run on real hardware: no real firmware has started the loader, and every device the kernel has driven
@@ -115,6 +134,19 @@ it the kernel stays in xAPIC mode, measures its clock against the HPET, asks fir
 tests on all 32 processors, leaves the two drives that are not its test disk as they were, and turns the machine off
 by the value it read out of the DSDT; the power button and the restart work. That is the shape of the machine, not
 the machine: the same tables with real firmware and real silicon behind them are still to come.
+
+The network card is the least certain part. Realtek publishes no description of the RTL8126; the driver does what
+the drivers written for the card (Linux's r8169, read for what the registers are and in what order the card wants
+them, not copied) show it to need, and it has only run against microemu's model of the card, which was written from
+the same knowledge: the two agree with each other, and neither has met the card. The model keeps the many settings
+the card is given at start and checks none of them. Left out on purpose: the PHY's firmware patches and tuning that
+Linux loads (the card links without them, perhaps not at its best speed on every cable), power saving on the link,
+checksum and segmentation offload, more than one queue. If the driver does not know the card's revision it says so
+and leaves it alone. Not run at all: a card with no MSI-X (it would be polled), a link going down and up, a lease
+refused at renewal, a second card. `make net` in microemu is what has run: an address from the command line and by
+DHCP with two renewals, ARP and echo both ways, a machine beyond the gateway, the terminal typed at over the
+console, a panic's report arriving, frames that must be ignored being ignored, and the same with the card's
+interrupts taken away.
 
 QEMU here is 8.2 without KVM, whose emulated processor has neither x2APIC nor a TSC-deadline timer. Those two paths
 (`apic.c`) run, and the whole test suite passes, on microemu's small machine, under its own processor emulator and
@@ -132,6 +164,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/entry.S       kernel entry, interrupt stubs, context switch; tramp.S: where the other processors start
     kernel/*.c           main, cpu, trap, apic, time, smp, sched; pmm, vm, kmalloc; acpi, pci, nvme; uart, fbcon, printk;
                          power (off, restart, the button), iommu, report (what the machine is; the pager)
+    kernel/net.c         Ethernet, ARP, IPv4, ICMP, UDP, DHCP and the console over UDP; rtl8126.c: the card
     kernel/proc.c        processes and their threads: clone, exec, exit and wait; sys.c: system calls, and memory's
     kernel/sig.c         signals and alarms; futex.c: what the C library's locks sleep on
     kernel/fs.c          the file tree, descriptors, pipes and the file system calls; initrd.c: the archive it starts as
@@ -164,8 +197,8 @@ requeue is written and not tested: the C library the tests are linked against do
 The first machine is an AMD Zen 5 desktop: 32 threads, three NVMe drives, a Realtek RTL8126 for the network, NVIDIA
 GPUs, xHCI controllers with no keyboard on them, a serial header. So, in order:
 1. A first start there from the USB stick, and whatever its report and its failures say.
-2. Network: an RTL8126 driver (with a model of the card in microemu to write it against: QEMU has none), then
-   ARP, IP, UDP and a console over them, since that machine has no keyboard; then TCP, TLS, HTTP.
+2. Network, the rest of it: the card on the real machine; then sockets for programs, TCP, and what our tools ask for
+   above them (TLS, HTTP); receive buffers handed up without a copy, a queue per processor.
 3. Storage above blocks: partitions and a file system; per-processor NVMe queues, a host memory buffer for drives
    without memory of their own.
 4. Our own tools running here, mcc and microbuild first, and what they turn out to ask for (epoll, `/proc`, `mremap`).

@@ -9,6 +9,11 @@
 #   poweroff        turn the machine off when all of the above is done (the pager never is)
 #   restart         or start it again, which with this stick still in is a loop
 #   memmap tables   print the firmware's memory map; list the ACPI tables
+#   netcon=A.B.C.D[:PORT]   send everything the console says to that machine by UDP (port 6666), and type what it
+#                   sends back to our port 6665 at the terminal. On that machine: nc -u -p 6666 OUR-ADDRESS 6665
+#   ip=A.B.C.D/N gw=A.B.C.D   our address, the length of the network's part, and the gateway; without ip=, DHCP
+#   ip=off          no address
+#   ping=A.B.C.D    four echo requests to that machine once there is an address; the log says what came of them
 #   clock=hpet|pmtmr|pit|cpuid    measure the processor's clock one way only
 #   x2apic=on|off   the interrupt controller's mode, where the machine would choose otherwise
 test

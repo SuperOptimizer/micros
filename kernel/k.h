@@ -96,6 +96,8 @@ uint32_t fbcon_rows(void);
 void fbcon_hold(bool on);  /* on: the console's output no longer goes to the screen (it still goes to the log) */
 void fbcon_page(const char *s, size_t n, const char *foot, size_t fn);
 size_t klog_read(size_t off, char *buf, size_t n); /* the console's output since boot, from off: how much was copied */
+size_t klog_since(uint64_t *pos, char *buf, size_t n); /* ... for a reader that follows it: *pos moves on */
+uint64_t klog_end(void);                               /* where such a reader has read everything */
 void console_write(const char *s, size_t n); /* a process's output: whole, not cut into by another's line */
 int fwcfg_read(const char *name, void *buf, int cap); /* a QEMU fw_cfg file: its length, or -1 */
 
@@ -385,6 +387,29 @@ extern Blk *blks;
 void nvme_init(void);
 void nvme_shutdown(void); /* the controllers told that the power is about to go */
 
+/* net.c: the network, and rtl8126.c, the one card driven so far */
+typedef struct Nic {
+    char name[8];
+    uint8_t mac[6];
+    bool up;       /* the link */
+    uint32_t mbps;
+    int (*send)(struct Nic *n, const void *frame, size_t len); /* a whole frame without its check sequence, from anywhere: 0, or -1 if it could not go */
+    void (*stop)(struct Nic *n);                               /* nothing more in or out */
+    void *dev;
+} Nic;
+typedef void (*UdpFn)(void *arg, uint32_t src, uint16_t sport, const uint8_t *data, size_t len); /* in an interrupt */
+extern int net_ncards;
+void net_init(void);
+void net_shutdown(void);                                /* before the power goes, or the machine starts again */
+void net_attach(Nic *n);                                /* a driver has a card ready */
+void net_rx(Nic *n, const uint8_t *frame, size_t len);  /* ... and a frame from it, in its interrupt */
+void net_link(Nic *n);                                  /* ... and its link went up or down */
+int udp_listen(uint16_t port, UdpFn fn, void *arg);     /* datagrams to that port go to fn; 0, or -1 */
+int udp_send(uint32_t dst, uint16_t sport, uint16_t dport, const void *data, size_t len, bool wait); /* wait: a thread, which may sleep
+                                                           until it is known whose the address is; 0, or -1 */
+void netcon_flush(void);                                /* the rest of the log to the network console, now */
+void rtl8126_init(void);
+
 /* initrd.c: the files the loader brought, a tar archive in memory */
 typedef struct {
     char name[260];
@@ -445,6 +470,7 @@ enum { POLLIN = 1, POLLPRI = 2, POLLOUT = 4, POLLERR = 8, POLLHUP = 0x10, POLLNV
 /* tty.c: the terminal, which is the console and what is typed at the serial port */
 extern const FileOps tty_ops;
 void tty_init(void);
+void tty_input(char c);        /* a key was pressed, wherever keys come from; from an interrupt */
 void tty_foreground(int pgid); /* the process group that the terminal's keys signal (^C) */
 
 /* proc.c: processes and their threads; sys.c: Linux's system calls, so that a static Linux binary runs unchanged */
