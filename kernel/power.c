@@ -17,18 +17,18 @@ static uint64_t reset_addr;
 static bool s5(Sdt *t)
 {
     const uint8_t *p = (const uint8_t *)t, *end = p + t->len;
-    for (const uint8_t *q = p + sizeof *t + 2; q + 16 < end; q++) {
+    for (const uint8_t *q = p + sizeof *t + 1; q + 6 <= end; q++) { /* (a table may end with it, and hold little else) */
         if (memcmp(q, "_S5_", 4) || q[4] != 0x12) continue;                /* the name, then a package */
         if (q[-1] != 0x08 && !(q[-1] == '\\' && q[-2] == 0x08)) continue;  /* in a Name(), not a mention of it */
         const uint8_t *e = q + 5;
         e += (*e >> 6) + 1; /* the package's length, itself one to four bytes */
-        if (*e++ < 2) continue;
+        if (e >= end || *e++ < 2) continue;
         uint16_t v[2];
         bool ok = true;
         for (int i = 0; i < 2 && ok; i++) {
-            if (*e == 0x0a)
+            if (e + 1 < end && *e == 0x0a)
                 v[i] = e[1], e += 2; /* a byte */
-            else if (*e <= 1)
+            else if (e < end && *e <= 1)
                 v[i] = *e++; /* Zero, One */
             else
                 ok = false;

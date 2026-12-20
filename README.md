@@ -106,13 +106,18 @@ without a serial port it can show, and that is all. Those are "Next".
 
 ## Not yet verified
 Nothing has run on real hardware: no real firmware has started the loader, and every device the kernel has driven
-was an emulator's. What stands in for a machine so far: QEMU started from the USB image by its UEFI firmware; a QEMU
-machine in the shape of the first one we mean to use (32 processors, an AMD vendor string, three NVMe drives behind
-root ports and a switch, more controllers than drivers), on which the tests pass and the disks stay as they were;
-and that machine's own ACPI tables, which the code here was read against by hand, not run against.
+was an emulator's. What stands in for a machine so far: QEMU started from the USB image by its UEFI firmware, and
+microemu's desk machine (`microemu -machine desk`, `make desk` there), which is the first machine we mean to use as
+far as its own tables and device lists describe it: the processor's name for itself with no x2APIC, no TSC-deadline
+timer and no hypervisor to ask, 32 processors under that machine's APIC ids, two I/O APICs, its HPET and ACPI
+registers at their addresses, its PCI tree of 69 functions behind two levels of switches, its three NVMe drives. On
+it the kernel stays in xAPIC mode, measures its clock against the HPET, asks firmware for ACPI mode, passes its
+tests on all 32 processors, leaves the two drives that are not its test disk as they were, and turns the machine off
+by the value it read out of the DSDT; the power button and the restart work. That is the shape of the machine, not
+the machine: the same tables with real firmware and real silicon behind them are still to come.
 
 QEMU here is 8.2 without KVM, whose emulated processor has neither x2APIC nor a TSC-deadline timer. Those two paths
-(`apic.c`) run, and the whole test suite passes, in microemu, but so far only under its own processor emulator and
+(`apic.c`) run, and the whole test suite passes, on microemu's small machine, under its own processor emulator and
 with KVM inside an emulated machine (microemu's `make nested`). The saved vector state has only been exercised up to
 AVX2 (no emulator here has AVX-512, and the first machine does). Not run at all, for want of anything that behaves
 that way: a controller that loses an interrupt or never answers, an I/O MMU that firmware left on, a firmware that
