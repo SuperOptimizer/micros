@@ -4,11 +4,13 @@
 #include "k.h"
 
 #define ID     0x20
+#define VER    0x30
 #define TPR    0x80
 #define EOI    0xb0
 #define SVR    0xf0
 #define ICR    0x300
 #define ICR2   0x310
+#define LVT_CMCI  0x2f0
 #define LVT_TIMER 0x320
 #define LVT_THERM 0x330
 #define LVT_PERF  0x340
@@ -57,6 +59,7 @@ void apic_init_cpu(void)
     wr(TPR, 0);
     wr(SVR, 1 << 8 | VEC_SPURIOUS); /* on, and first: until it is, the entries below stay masked whatever is written to them */
     wr(LVT_LINT0, MASKED), wr(LVT_ERR, MASKED), wr(LVT_THERM, MASKED), wr(LVT_PERF, MASKED);
+    if ((rd(VER) >> 16 & 0xff) >= 6) wr(LVT_CMCI, MASKED); /* corrected machine checks: nobody here would take the interrupt */
     wr(LVT_LINT1, 4 << 8); /* NMI */
     if (cpu_features & CPU_TSC_DEADLINE)
         wr(LVT_TIMER, VEC_TIMER | 2 << 17);
@@ -78,6 +81,7 @@ static void io_wr(int i, uint32_t reg, uint32_t v)
 void ioapic_route(uint8_t isa_irq, int vec, uint32_t apic_id)
 {
     uint32_t gsi = isa_irq, lo = (uint32_t)vec;
+    if (apic_id >= 255) apic_id = cpus[0]->apic_id; /* an entry holds 8 bits of id */
     for (int i = 0; i < acpi_niso; i++) {
         if (acpi_iso[i].irq != isa_irq) continue;
         gsi = acpi_iso[i].gsi;
@@ -95,7 +99,13 @@ void ioapic_route(uint8_t isa_irq, int vec, uint32_t apic_id)
 
 void apic_init(void)
 {
-    x2 = (cpu_features & CPU_X2APIC) || (rdmsr(MSR_APIC_BASE) >> 10 & 1);
+    /* x2APIC where firmware left it on (it does when APIC ids pass 255) and under a hypervisor, where it saves exits.
+       On a real machine that came up in xAPIC mode it stays so: firmware's own code (system management mode) may use
+       the memory-mapped registers, which x2APIC mode takes away. x2apic=on or =off on the command line overrides. */
+    const char *want = cmdline_get("x2apic");
+    bool was = rdmsr(MSR_APIC_BASE) >> 10 & 1;
+    x2 = was || ((cpu_features & CPU_X2APIC) && ((cpu_features & CPU_HYPERVISOR) || (want && !strcmp(want, "on"))));
+    if (x2 && !was && want && !strcmp(want, "off")) x2 = false;
     if (!x2) lapic = vm_map_mmio(rdmsr(MSR_APIC_BASE) & PTE_ADDR, PAGE, PTE_UC);
     /* The 8259 pair: moved to vectors of its own (firmware may have left it on the exception vectors) and fully masked. */
     outb(0x20, 0x11), outb(0xa0, 0x11);

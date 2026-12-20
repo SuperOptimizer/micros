@@ -20,6 +20,7 @@ void uart_init(void)
     present = true;
 }
 
+bool uart_present(void) { return present; }
 void uart_putc(char c)
 {
     if (!present) return;

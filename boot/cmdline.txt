@@ -1,0 +1,14 @@
+# micros' command line, read by the loader from the volume it was started from. Words, separated by spaces or lines;
+# from a # to the end of its line is a comment. What is here is what `make usb` puts on the stick: edit it there, with
+# any system that reads FAT.
+#
+#   test            run the kernel's self tests after boot. They read every NVMe disk and write to none.
+#   pager=SECONDS   afterwards, show the whole boot log on the screen a page at a time, each for that long, for ever
+#   scale=N         letters N times the font's 8 dots high (1 to 9), where the size chosen for the screen reads badly
+#   init=PROGRAM    run that program of /bin when the kernel is up
+#   poweroff        turn the machine off when all of the above is done (the pager never is)
+#   restart         or start it again, which with this stick still in is a loop
+#   memmap tables   print the firmware's memory map; list the ACPI tables
+#   clock=hpet|pmtmr|pit|cpuid    measure the processor's clock one way only
+#   x2apic=on|off   the interrupt controller's mode, where the machine would choose otherwise
+test

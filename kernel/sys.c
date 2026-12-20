@@ -250,6 +250,11 @@ void syscall(Frame *f)
         if (atomic_load(&t->attention)) sig_deliver(f, -1);
         return;
     case 24: thread_yield(), r = 0; break;                                     /* sched_yield */
+    case 169:                                                                  /* reboot: off, or again */
+        r = -EINVAL;
+        if ((uint32_t)a == 0xfee1dead && (uint32_t)c == 0x4321fedc) poweroff();
+        if ((uint32_t)a == 0xfee1dead && (uint32_t)c == 0x01234567) reboot();
+        break;
     case 25: r = -ENOMEM; break;                                               /* mremap: the caller's other way is to map anew and copy */
     case 28:                                                                   /* madvise: 4, "don't need", promises zeroes */
         r = (a & (PAGE - 1)) || !urange(a, b) ? -EINVAL : 0;

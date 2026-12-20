@@ -208,65 +208,100 @@ static bool sectors_ok(const uint64_t *p, uint64_t lba, uint32_t n)
         if (p[i] != mix(lba * 64 + i)) return false;
     return true;
 }
+static uint64_t words_sum(const uint64_t *p, uint64_t n)
+{
+    uint64_t h = 0;
+    for (uint64_t i = 0; i < n; i++) h = mix(h ^ p[i]);
+    return h;
+}
 typedef struct {
     Blk *b;
-    uint64_t lba;
+    uint64_t lba, sum; /* the blocks to read, and what they hold */
     bool ok;
 } Reader;
+enum { READS = 20, RBLOCKS = 16 }; /* a reader's work: 16 blocks a read, 64 KiB of 4 KiB blocks */
 static void reader(void *arg)
 {
     Reader *r = arg;
     uint64_t *buf = P2V(page_alloc(4)); /* 64 KiB */
+    uint64_t sum = 0;
     r->ok = true;
-    for (int i = 0; i < 20; i++) {
-        uint64_t lba = r->lba + (uint64_t)i * 128;
-        r->ok &= !r->b->rw(r->b, lba, 128, buf, false) && sectors_ok(buf, lba, 128);
+    for (int i = 0; i < READS; i++) {
+        r->ok &= !r->b->rw(r->b, r->lba + (uint64_t)i * RBLOCKS, RBLOCKS, buf, false);
+        sum = mix(sum ^ words_sum(buf, (uint64_t)RBLOCKS * r->b->block_size / 8));
     }
+    r->ok &= sum == r->sum;
     page_free(V2P(buf), 4);
 }
+/* The disk tools/mkdisk.py makes, by its size and what is on it. The blocks the write test uses are looked at one by
+   one: it writes nowhere that does not hold the pattern it puts back, so no other disk can lose anything to it. */
+enum { WLBA = 30000, WBLOCKS = 1024 };
+static bool test_disk(Blk *b, uint64_t *buf)
+{
+    if (b->block_size != 512 || b->nblocks != 16 * MiB / 512) return false;
+    if (b->rw(b, 0, 1, buf, false) || !sectors_ok(buf, 0, 1)) return false;
+    if (b->rw(b, b->nblocks - 1, 1, buf, false) || !sectors_ok(buf, b->nblocks - 1, 1)) return false;
+    return !b->rw(b, WLBA, WBLOCKS, buf, false) && sectors_ok(buf, WLBA, WBLOCKS);
+}
+/* Every disk is read: one command and several, buffers that start inside a page, the same blocks twice, and from every
+   processor at once. Only the test disk is written to. */
 static void test_nvme(void)
 {
-    Blk *b = blks;
-    CHECK(pci_find_class(1, 8, 2, nullptr) && b);
-    if (!b) return;
-    CHECK(b->block_size == 512 && b->nblocks == 16 * MiB / 512);
+    CHECK(!pci_find_class(1, 8, 2, nullptr) == !blks);
     uint64_t pa = page_alloc(ORDER_2M + 1), *buf = P2V(pa); /* 4 MiB */
     CHECK(pa);
     if (!pa) return;
-    CHECK(!b->rw(b, 0, 1, buf, false) && sectors_ok(buf, 0, 1));           /* one PRP */
-    CHECK(!b->rw(b, 100, 16, buf, false) && sectors_ok(buf, 100, 16));     /* two */
-    CHECK(!b->rw(b, 2048, 2048, buf, false) && sectors_ok(buf, 2048, 2048)); /* a list */
-    uint64_t *odd = (uint64_t *)((char *)buf + 512);                       /* a buffer that starts inside a page */
-    CHECK(!b->rw(b, 7777, 300, odd, false) && sectors_ok(odd, 7777, 300));
-    CHECK(!b->rw(b, 0, 8192, buf, false) && sectors_ok(buf, 0, 8192));     /* all 4 MiB: more than one command */
-    CHECK(b->rw(b, b->nblocks, 1, buf, false) == -1);                      /* past the end */
+    for (Blk *b = blks; b; b = b->next) {
+        uint32_t bs = b->block_size, wpb = bs / 8;
+        uint64_t all = MIN(b->nblocks, 4 * MiB / bs), half = all / 2, span = (uint64_t)READS * RBLOCKS;
+        if (b->nblocks < 2 * span) {
+            kprintf("test: %s is too small to test\n", b->name);
+            continue;
+        }
+        bool ours = test_disk(b, buf);
+        CHECK(!b->rw(b, 0, 1, buf, false));                       /* one PRP */
+        CHECK(!b->rw(b, MIN(100, all - 16), 16, buf, false));     /* two */
+        CHECK(!b->rw(b, all - half, (uint32_t)half, buf, false)); /* a list */
+        uint64_t sum = words_sum(buf, half * wpb);
+        uint64_t *odd = (uint64_t *)((char *)buf + 512);          /* a buffer that starts inside a page */
+        CHECK(!b->rw(b, all - half, (uint32_t)half, odd, false) && words_sum(odd, half * wpb) == sum);
+        CHECK(!b->rw(b, 0, (uint32_t)all, buf, false));           /* all 4 MiB: more than one command */
+        CHECK(words_sum(buf + (all - half) * wpb, half * wpb) == sum);
+        CHECK(b->rw(b, b->nblocks, 1, buf, false) == -1);         /* past the end */
+        if (ours) {
+            CHECK(sectors_ok(buf, 0, (uint32_t)all));
+            for (uint64_t i = 0; i < WBLOCKS * 64; i++) buf[i] = ~mix(i); /* write, read back, and put the disk as it was */
+            CHECK(!b->rw(b, WLBA, WBLOCKS, buf, true));
+            memset(buf, 0, WBLOCKS * 512);
+            CHECK(!b->rw(b, WLBA, WBLOCKS, buf, false));
+            bool same = true;
+            for (uint64_t i = 0; i < WBLOCKS * 64; i++) same &= buf[i] == ~mix(i);
+            CHECK(same);
+            for (uint64_t i = 0; i < WBLOCKS * 64; i++) buf[i] = mix(WLBA * 64 + i);
+            CHECK(!b->rw(b, WLBA, WBLOCKS, buf, true));
+            CHECK(!b->rw(b, WLBA, WBLOCKS, buf, false) && sectors_ok(buf, WLBA, WBLOCKS));
+        }
 
-    for (uint64_t i = 0; i < 1024 * 64; i++) buf[i] = ~mix(i); /* write, read back, and put the disk as it was */
-    CHECK(!b->rw(b, 30000, 1024, buf, true));
-    memset(buf, 0, 1024 * 512);
-    CHECK(!b->rw(b, 30000, 1024, buf, false));
-    bool same = true;
-    for (uint64_t i = 0; i < 1024 * 64; i++) same &= buf[i] == ~mix(i);
-    CHECK(same);
-    for (uint64_t i = 0; i < 1024 * 64; i++) buf[i] = mix(30000 * 64 + i);
-    CHECK(!b->rw(b, 30000, 1024, buf, true));
-    CHECK(!b->rw(b, 30000, 1024, buf, false) && sectors_ok(buf, 30000, 1024));
+        enum { N = 12 }; /* readers on every processor at once: completions by interrupt, slots shared */
+        Reader r[N];
+        Thread *t[N];
+        uint64_t room = all - span;
+        for (int i = 0; i < N; i++) { /* what each will read, read here first */
+            r[i] = (Reader){b, room * (uint64_t)i / N, 0, false};
+            CHECK(!b->rw(b, r[i].lba, (uint32_t)span, buf, false));
+            for (int j = 0; j < READS; j++) r[i].sum = mix(r[i].sum ^ words_sum(buf + (uint64_t)j * RBLOCKS * wpb, (uint64_t)RBLOCKS * wpb));
+        }
+        uint64_t t0 = now_ns();
+        for (int i = 0; i < N; i++) t[i] = thread_spawn(reader, &r[i], "reader", -1);
+        for (int i = 0; i < N; i++) {
+            thread_join(t[i]);
+            CHECK(r[i].ok);
+        }
+        uint64_t us = (now_ns() - t0) / 1000;
+        kprintf("test: %s ok (%s; %d readers, %lu KiB in %lu ms)\n", b->name,
+                ours ? "the test disk: written and read back" : "not the test disk: read only", N, N * span * bs / KiB, us / 1000);
+    }
     page_free(pa, ORDER_2M + 1);
-
-    enum { N = 12 }; /* readers on every processor at once: completions by interrupt, slots shared */
-    Reader r[N];
-    Thread *t[N];
-    uint64_t t0 = now_ns();
-    for (int i = 0; i < N; i++) {
-        r[i] = (Reader){b, (uint64_t)i * 2560, false};
-        t[i] = thread_spawn(reader, &r[i], "reader", -1);
-    }
-    for (int i = 0; i < N; i++) {
-        thread_join(t[i]);
-        CHECK(r[i].ok);
-    }
-    uint64_t us = (now_ns() - t0) / 1000;
-    kprintf("test: nvme ok (%d readers, %lu KiB in %lu ms)\n", N, (uint64_t)N * 20 * 64, us / 1000);
 }
 
 static int run(const char *path, const char *arg)
@@ -350,5 +385,5 @@ void run_tests(void)
     test_user();
     kprintf("test: %lu KiB kept by the heap's classes and the stack cache\n", (before - pmm_free_bytes()) / KiB);
     kprintf(failed ? "tests: %d FAILED\n" : "tests: all passed\n", failed);
-    emu_exit(failed ? 1 : 0);
+    if (!cmdline_get("poweroff")) emu_exit(failed ? 1 : 0); /* with it the machine is to go on and turn itself off, as a real one would */
 }

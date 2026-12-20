@@ -3,6 +3,23 @@
 
 static Spin print_lock;
 atomic_int panicking;
+/* Everything the console has shown, from the first line: the screen keeps a page of it and a serial port may not be
+   there. When it is full the oldest half goes. */
+static char klog[512 * KiB];
+static size_t klog_n;
+size_t klog_read(size_t off, char *buf, size_t n)
+{
+    uint64_t f = spin_lock(&print_lock);
+    n = off < klog_n ? MIN(n, klog_n - off) : 0;
+    memcpy(buf, klog + off, n);
+    spin_unlock(&print_lock, f);
+    return n;
+}
+static void klog_putc(char c)
+{
+    if (klog_n == sizeof klog) memmove(klog, klog + sizeof klog / 2, klog_n -= sizeof klog / 2);
+    klog[klog_n++] = c;
+}
 
 typedef struct {
     char *buf; /* null: the console */
@@ -16,11 +33,12 @@ static void console_putc(char c, bool ours)
         char t[24];
         uint64_t us = now_ns() / 1000;
         int n = ksnprintf(t, sizeof t, "[%4lu.%06lu] ", us / 1000000, us % 1000000);
-        for (int i = 0; i < n; i++) uart_putc(t[i]), fbcon_putc(t[i]);
+        for (int i = 0; i < n; i++) uart_putc(t[i]), fbcon_putc(t[i]), klog_putc(t[i]);
     }
     mid = c != '\n';
     uart_putc(c);
     fbcon_putc(c);
+    klog_putc(c);
 }
 static void put(Out *o, char c)
 {
@@ -45,7 +63,7 @@ static void put_num(Out *o, uint64_t v, unsigned base, bool neg, int width, bool
     while (n) put(o, t[--n]);
     for (; pad > 0; pad--) put(o, ' ');
 }
-/* %[-][0][width][l|ll|z] d i u x X p s c % */
+/* %[-][0][width][.precision, for s][l|ll|z] d i u x X p s c % */
 static void vfmt(Out *o, const char *f, va_list ap)
 {
     for (; *f; f++) {
@@ -57,6 +75,9 @@ static void vfmt(Out *o, const char *f, va_list ap)
         int width = 0, lng = 0;
         for (f++; *f == '-' || *f == '0'; f++) *f == '-' ? (left = true) : (zero = true);
         for (; *f >= '0' && *f <= '9'; f++) width = width * 10 + *f - '0';
+        int prec = -1; /* %.4s: at most that much of the string, which then need not end */
+        if (*f == '.')
+            for (prec = 0, f++; *f >= '0' && *f <= '9'; f++) prec = prec * 10 + *f - '0';
         for (; *f == 'l' || *f == 'z'; f++) lng++;
         switch (*f) {
         case 'd': case 'i': {
@@ -72,10 +93,12 @@ static void vfmt(Out *o, const char *f, va_list ap)
         case 's': {
             const char *s = va_arg(ap, const char *);
             if (!s) s = "(null)";
-            int pad = width - (int)strlen(s);
+            int n = 0;
+            while ((prec < 0 || n < prec) && s[n]) n++;
+            int pad = width - n;
             if (!left)
                 for (; pad > 0; pad--) put(o, ' ');
-            while (*s) put(o, *s++);
+            while (n--) put(o, *s++);
             for (; pad > 0; pad--) put(o, ' ');
             break;
         }
@@ -139,6 +162,7 @@ void panic_enter(void)
     if (atomic_fetch_add(&panicking, 1))
         for (;;) cpu_halt();
     atomic_store(&print_lock.v, 0); /* whoever held it is not coming back */
+    fbcon_hold(false);
     if (ncpu > 1) lapic_ipi_others(VEC_HALT);
 }
 void panic_exit(void)

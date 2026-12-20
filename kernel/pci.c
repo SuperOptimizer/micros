@@ -113,7 +113,8 @@ int pci_msix_enable(PciDev *d)
 }
 void pci_msix_set(PciDev *d, int i, int vec, uint32_t apic_id)
 {
-    assert(i < d->msix_n && apic_id < 255); /* higher ids need interrupt remapping */
+    if (apic_id >= 255) apic_id = cpus[0]->apic_id; /* the pair holds 8 bits of id; higher ones need interrupt remapping */
+    assert(i < d->msix_n && apic_id < 255);
     volatile uint32_t *e = d->msix + 4 * i;
     e[3] = 1;
     e[0] = 0xfee00000 | apic_id << 12, e[1] = 0, e[2] = (uint32_t)vec;

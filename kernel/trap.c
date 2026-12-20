@@ -67,6 +67,16 @@ static void exception(Frame *f)
     kprintf("\npanic: %s (vector %lu, error %lx) at %lx on cpu%u", names[f->vec] ? names[f->vec] : "", f->vec, f->err, f->rip,
             rdmsr(MSR_GS_BASE) ? this_cpu()->id : 0);
     if (f->vec == 14) kprintf(", address %lx", rdcr2());
+    if (f->vec == 18) { /* what the hardware says went wrong: each bank that holds something */
+        kprintf("\n machine check status %lx", rdmsr(MSR_MCG_STATUS));
+        for (uint32_t i = 0, n = rdmsr(MSR_MCG_CAP) & 0xff; i < n && i < 32; i++) {
+            uint64_t st = rdmsr(MSR_MC0_STATUS + 4 * i);
+            if (!(st >> 63)) continue;
+            kprintf("\n bank %u: status %lx", i, st);
+            if (st >> 58 & 1) kprintf(" address %lx", rdmsr(MSR_MC0_STATUS + 4 * i + 1)); /* only where the status says they hold something: */
+            if (st >> 59 & 1) kprintf(" misc %lx", rdmsr(MSR_MC0_STATUS + 4 * i + 2));    /* a register that is not there faults */
+        }
+    }
     kprintf("\n rax %016lx rbx %016lx rcx %016lx rdx %016lx\n rsi %016lx rdi %016lx rbp %016lx rsp %016lx\n", f->rax, f->rbx, f->rcx,
             f->rdx, f->rsi, f->rdi, f->rbp, f->rsp);
     kprintf(" r8  %016lx r9  %016lx r10 %016lx r11 %016lx\n r12 %016lx r13 %016lx r14 %016lx r15 %016lx\n", f->r8, f->r9, f->r10,

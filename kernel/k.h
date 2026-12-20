@@ -85,10 +85,17 @@ extern atomic_int panicking;
 
 /* uart.c, fbcon.c, fwcfg.c */
 void uart_init(void);
+bool uart_present(void);
 void uart_putc(char c);
 void uart_listen(void (*fn)(char c)); /* what is typed at the serial port goes to fn, in an interrupt */
 void fbcon_init(void);
+void fbcon_scale(uint32_t s); /* letters of s screen dots to a font dot (0: by the screen's size); clears the screen */
 void fbcon_putc(char c);
+uint32_t fbcon_cols(void); /* 0: no screen */
+uint32_t fbcon_rows(void);
+void fbcon_hold(bool on);  /* on: the console's output no longer goes to the screen (it still goes to the log) */
+void fbcon_page(const char *s, size_t n, const char *foot, size_t fn);
+size_t klog_read(size_t off, char *buf, size_t n); /* the console's output since boot, from off: how much was copied */
 void console_write(const char *s, size_t n); /* a process's output: whole, not cut into by another's line */
 int fwcfg_read(const char *name, void *buf, int cap); /* a QEMU fw_cfg file: its length, or -1 */
 
@@ -225,6 +232,16 @@ extern uint32_t acpi_pmtmr;   /* the PM timer's I/O port, or 0 */
 extern bool acpi_pmtmr32;
 void acpi_init(void);
 Sdt *acpi_find(const char *sig);
+Sdt *acpi_nth(int i);          /* every table in turn; null after the last */
+Sdt *acpi_table(uint64_t pa);  /* one that another points to */
+
+/* iommu.c, power.c, report.c */
+void iommu_init(void);    /* the I/O MMUs firmware left on are turned off */
+void power_init(void);
+[[noreturn]] void poweroff(void);
+[[noreturn]] void reboot(void);
+void report(void);        /* what the machine is, in a screenful */
+void pager_start(void);   /* cmdline pager=SECONDS: the boot log on the screen, page after page */
 
 /* apic.c */
 void apic_init(void);     /* the boot processor: the 8259 off, the I/O APICs masked, then apic_init_cpu */
@@ -366,6 +383,7 @@ typedef struct Blk {
 } Blk;
 extern Blk *blks;
 void nvme_init(void);
+void nvme_shutdown(void); /* the controllers told that the power is about to go */
 
 /* initrd.c: the files the loader brought, a tar archive in memory */
 typedef struct {
@@ -525,6 +543,6 @@ uint64_t rand64(void);
 
 /* test.c */
 void run_tests(void); /* does not return under an emulator: it exits with the result */
-[[noreturn]] void emu_exit(int code);
+void emu_exit(int code); /* does not return under an emulator; on a real machine it does nothing */
 
 #endif

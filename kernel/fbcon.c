@@ -43,6 +43,7 @@ static const uint8_t font[95][8] = {
 #define MAX_ROWS 144
 static uint8_t *fb;
 static uint32_t pitch, scale, cols, rows, cx, cy;
+static bool held; /* the pager has the screen: what the console says meanwhile is in the log, which the pager shows */
 static char cells[MAX_ROWS][MAX_COLS]; /* what is on the screen: scrolling repaints only the cells that change */
 
 static void draw(uint32_t col, uint32_t row, char ch)
@@ -61,22 +62,46 @@ static void set(uint32_t col, uint32_t row, char ch)
     draw(col, row, ch);
 }
 
-void fbcon_init(void)
+/* The size of the letters: s screen dots to a dot of the font, or 0 for what suits the screen. Clears the screen. */
+void fbcon_scale(uint32_t s)
 {
     if (boot->fb_format == FB_NONE || !boot->fb_width) return;
-    scale = boot->fb_height >= 2000 ? 3 : boot->fb_height >= 900 ? 2 : 1;
+    scale = s ? MIN(s, 16) : boot->fb_height >= 2000 ? 3 : boot->fb_height >= 900 ? 2 : 1;
     cols = MIN(boot->fb_width / (8 * scale), MAX_COLS);
     rows = MIN(boot->fb_height / (8 * scale), MAX_ROWS);
     pitch = boot->fb_pitch;
     uint8_t *p = (uint8_t *)(FB_BASE + boot->fb_phys % FB_ALIGN);
+    fb = nullptr;
+    if (!cols || !rows) return;
     for (uint32_t y = 0; y < boot->fb_height; y++) memset(p + (uint64_t)y * pitch, 0, boot->fb_width * 4);
     memset(cells, ' ', sizeof cells);
+    cx = cy = 0;
     fb = p;
 }
+void fbcon_init(void) { fbcon_scale(0); }
 
+uint32_t fbcon_cols(void) { return fb ? cols : 0; }
+uint32_t fbcon_rows(void) { return fb ? rows : 0; }
+void fbcon_hold(bool on) { held = on; }
+static void emit(char c);
 void fbcon_putc(char c)
 {
+    if (fb && !held) emit(c);
+}
+/* A page of the pager's: the screen cleared, then this text from its top and that line under it. The screen is the
+   pager's from then on (fbcon_hold). */
+void fbcon_page(const char *s, size_t n, const char *foot, size_t fn)
+{
     if (!fb) return;
+    held = true;
+    for (uint32_t r = 0; r < rows; r++)
+        for (uint32_t col = 0; col < cols; col++) set(col, r, ' ');
+    cx = cy = 0;
+    for (size_t i = 0; i < n; i++) emit(s[i]);
+    for (size_t i = 0; i < fn; i++) emit(foot[i]);
+}
+static void emit(char c)
+{
     if (c == '\n') {
         cx = 0, cy++;
     } else if (c == '\r') {

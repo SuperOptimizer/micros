@@ -1,5 +1,5 @@
 /* Time is the TSC: read in a few cycles, the same on every core of a modern processor. Its rate comes from CPUID where
-   the processor or hypervisor says it, and otherwise is measured once against the HPET or the ACPI PM timer. */
+   the processor or hypervisor says it, and otherwise is measured once against the HPET, the ACPI PM timer or the PIT. */
 #include "k.h"
 
 uint64_t tsc_hz, tsc_boot;
@@ -15,6 +15,10 @@ static uint64_t ratio32(uint64_t a, uint64_t b) /* a / b in 32.32 fixed point, b
     return q;
 }
 
+/* A measurement gives up after this many ticks: a counter firmware describes but that does not count must not hang
+   the boot. Even at 8 GHz it is two seconds; each measurement wants 20 ms. */
+#define GIVE_UP (1ull << 34)
+
 static uint64_t measure_hpet(void)
 {
     volatile uint64_t *h = vm_map_mmio(acpi_hpet, PAGE, PTE_UC);
@@ -24,7 +28,8 @@ static uint64_t measure_hpet(void)
     uint32_t want = (uint32_t)(20000000000000ull / fs), c0 = (uint32_t)h[30], c1; /* 20 ms; 32 bits of counter always exist */
     uint64_t t0 = rdtsc(), t1;
     do c1 = (uint32_t)h[30], t1 = rdtsc();
-    while (c1 - c0 < want);
+    while (c1 - c0 < want && t1 - t0 < GIVE_UP);
+    if (c1 - c0 < want) return 0;
     return (t1 - t0) * 1000000000 / ((uint64_t)(c1 - c0) * fs / 1000000);
 }
 static uint64_t measure_pmtmr(void)
@@ -32,30 +37,61 @@ static uint64_t measure_pmtmr(void)
     uint32_t mask = acpi_pmtmr32 ? 0xffffffff : 0xffffff, c0 = inl((uint16_t)acpi_pmtmr), c1;
     uint64_t t0 = rdtsc(), t1;
     do c1 = inl((uint16_t)acpi_pmtmr), t1 = rdtsc();
-    while (((c1 - c0) & mask) < 3579545 / 50);
+    while (((c1 - c0) & mask) < 3579545 / 50 && t1 - t0 < GIVE_UP);
+    if (((c1 - c0) & mask) < 3579545 / 50) return 0;
     return (t1 - t0) * 3579545 / ((c1 - c0) & mask);
 }
+/* The PC's oldest timer, 1193182 Hz: its third counter, which drives nothing but the speaker we keep off. It counts
+   down from 0xffff once (55 ms), and is read as the others are, beside the TSC. */
+static uint16_t pit_read(void)
+{
+    outb(0x43, 0x80); /* latch counter 2 */
+    uint8_t lo = inb(0x42);
+    return (uint16_t)(lo | inb(0x42) << 8);
+}
+static uint64_t measure_pit(void)
+{
+    enum { WANT = 23864 }; /* 20 ms */
+    outb(0x61, (uint8_t)((inb(0x61) & ~3u) | 1)); /* gate on, speaker off */
+    outb(0x43, 0xb0);                          /* counter 2, both bytes, mode 0: down once from what is written next */
+    outb(0x42, 0xff), outb(0x42, 0xff);
+    uint16_t c0 = pit_read(), c1 = c0;
+    uint64_t t0 = rdtsc(), t1 = t0;
+    for (uint64_t start = t0; c0 > 0xff00 && t0 - start < GIVE_UP;) c0 = c1 = pit_read(), t0 = t1 = rdtsc(); /* until what we wrote is what counts */
+    while (c1 <= c0 && c0 - c1 < WANT && t1 - t0 < GIVE_UP) c1 = pit_read(), t1 = rdtsc();
+    outb(0x61, (uint8_t)(inb(0x61) & ~3u));
+    return c1 < c0 && c0 - c1 >= WANT ? (t1 - t0) * 1193182 / (c0 - c1) : 0;
+}
 
+/* The rate by the first way that gives one; clock=cpuid|hpet|pmtmr|pit on the command line asks for one way only. The
+   processor's own word is exact where it gives it whole (leaf 0x15). Its nominal frequency (leaf 0x16) is a label, good
+   to a percent or so, and comes last. */
 void time_init(void)
 {
     uint32_t r[4];
-    const char *how = "CPUID";
+    const char *how = "CPUID", *only = cmdline_get("clock");
+#define TRY(name) (!tsc_hz && (!only || !strcmp(only, name)))
     cpuid(0, 0, r);
     uint32_t max = r[0];
-    if (max >= 0x15) {
+    if (TRY("cpuid") && max >= 0x15) {
         cpuid(0x15, 0, r);
         if (r[0] && r[1] && r[2]) tsc_hz = (uint64_t)r[2] * r[1] / r[0];
     }
-    if (!tsc_hz && (cpu_features & CPU_HYPERVISOR)) { /* the leaf KVM and VMware give the rate in, in kHz */
+    if (TRY("cpuid") && (cpu_features & CPU_HYPERVISOR)) { /* the leaf KVM and VMware give the rate in, in kHz */
         cpuid(0x40000000, 0, r);
         if (r[0] >= 0x40000010) {
             cpuid(0x40000010, 0, r);
             tsc_hz = (uint64_t)r[0] * 1000;
         }
     }
-    if (!tsc_hz && acpi_hpet) tsc_hz = measure_hpet(), how = "HPET";
-    if (!tsc_hz && acpi_pmtmr) tsc_hz = measure_pmtmr(), how = "PM timer";
-    if (!tsc_hz) panic("no way to learn the TSC's rate");
+    if (TRY("hpet") && acpi_hpet && (tsc_hz = measure_hpet())) how = "HPET";
+    if (TRY("pmtmr") && acpi_pmtmr && (tsc_hz = measure_pmtmr())) how = "PM timer";
+    if (TRY("pit") && (tsc_hz = measure_pit())) how = "PIT";
+    if (TRY("cpuid") && max >= 0x16) {
+        cpuid(0x16, 0, r);
+        tsc_hz = (uint64_t)(r[0] & 0xffff) * 1000000, how = "the processor's nominal frequency";
+    }
+    if (!tsc_hz) panic("no way to learn the TSC's rate%s", only ? " (clock= names a way this machine does not have)" : "");
     ns_per_tick = ratio32(1000000000, tsc_hz), ticks_per_ns = ratio32(tsc_hz, 1000000000);
     kprintf("time: TSC %lu.%03lu MHz (%s)%s\n", tsc_hz / 1000000, tsc_hz / 1000 % 1000, how,
             cpu_features & CPU_INVTSC ? "" : ", not marked invariant");

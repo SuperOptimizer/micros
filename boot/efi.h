@@ -21,6 +21,7 @@ typedef struct {
 #define GUID_LOADED_IMAGE {0x5b1b31a1, 0x9562, 0x11d2, {0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}}
 #define GUID_ACPI20       {0x8868e871, 0xe4f1, 0x11d3, {0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81}}
 #define GUID_SMBIOS3      {0xf2fd1544, 0x9794, 0x4a2c, {0x99, 0x2e, 0xe5, 0xbb, 0xcf, 0x20, 0xe3, 0x94}}
+#define GUID_SIMPLE_FS    {0x964e5b22, 0x6459, 0x11d2, {0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}}
 
 typedef struct {
     uint64_t sig;
@@ -106,6 +107,20 @@ typedef struct {
     int code_type, data_type;
     void *unload;
 } EFI_LOADED_IMAGE;
+
+/* files on the volume the image was loaded from */
+typedef struct EFI_FILE {
+    uint64_t revision;
+    EFI_STATUS (*open)(struct EFI_FILE *, struct EFI_FILE **out, const CHAR16 *name, uint64_t mode, uint64_t attrs);
+    EFI_STATUS (*close)(struct EFI_FILE *);
+    void *delete;
+    EFI_STATUS (*read)(struct EFI_FILE *, uint64_t *size, void *buf);
+} EFI_FILE; /* its first members: all that is used */
+typedef struct EFI_SIMPLE_FS {
+    uint64_t revision;
+    EFI_STATUS (*open_volume)(struct EFI_SIMPLE_FS *, EFI_FILE **root);
+} EFI_SIMPLE_FS;
+#define EFI_FILE_MODE_READ 1
 
 enum { PixelRGBX, PixelBGRX, PixelBitMask, PixelBltOnly };
 typedef struct {

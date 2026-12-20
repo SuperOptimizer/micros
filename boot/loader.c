@@ -207,6 +207,45 @@ static void convert_map(BootInfo *bi)
     bi->nmem = n;
 }
 
+/* The kernel's command line: the file \cmdline.txt of the volume we were loaded from (lines from a # on are comments),
+   then whatever the firmware passed us, if that is text: a boot entry may carry anything, and the shell's begins with
+   our own name, which is a word nobody asks for. All of it fits a page. */
+static uint64_t read_cmdline(EFI_LOADED_IMAGE *li)
+{
+    static const EFI_GUID g_fs = GUID_SIMPLE_FS;
+    char *c = (char *)alloc_pages(1, 0);
+    uint64_t n = 0, max = PAGE - 2;
+    EFI_SIMPLE_FS *fs;
+    EFI_FILE *root, *f;
+    if (li->device && !BS->handle_protocol(li->device, &g_fs, (void **)&fs) && !fs->open_volume(fs, &root)) {
+        if (!root->open(root, &f, L"\\cmdline.txt", EFI_FILE_MODE_READ, 0)) {
+            uint64_t got = max;
+            if (!f->read(f, &got, c) && got <= max) n = got;
+            f->close(f);
+            int comment = 0;
+            for (uint64_t i = 0; i < n; i++) {
+                if (c[i] == '\n' || c[i] == '\r') comment = 0;
+                if (c[i] == '#') comment = 1;
+                if (comment || c[i] < 32 || c[i] > 126) c[i] = ' ';
+            }
+        }
+        root->close(root);
+    }
+    const CHAR16 *o = li->load_options;
+    uint64_t on = o ? li->load_options_size / 2 : 0, text = on > 0;
+    for (uint64_t i = 0; i < on && o[i]; i++)
+        if (o[i] < 32 || o[i] > 126) text = 0;
+    if (text) {
+        c[n++] = ' ';
+        for (uint64_t i = 0; i < on && o[i] && n < max; i++) c[n++] = (char)o[i];
+    }
+    uint64_t w = 0; /* one space between words: comments left long runs */
+    for (uint64_t i = 0; i < n; i++)
+        if (c[i] != ' ' || (w && c[w - 1] != ' ')) c[w++] = c[i];
+    c[w] = 0;
+    return (uint64_t)c;
+}
+
 static int guid_eq(const EFI_GUID *a, const EFI_GUID *b)
 {
     const uint64_t *x = (const uint64_t *)a, *y = (const uint64_t *)b;
@@ -271,13 +310,7 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
         if (guid_eq(&st->tables[i].guid, &g_acpi)) bi->rsdp = (uint64_t)st->tables[i].table;
         if (guid_eq(&st->tables[i].guid, &g_smbios)) bi->smbios = (uint64_t)st->tables[i].table;
     }
-    if (li->load_options && li->load_options_size >= 2) { /* UCS-2: ours is ASCII */
-        char *c = (char *)alloc_pages(1, 0);
-        const CHAR16 *o = li->load_options;
-        uint32_t n = li->load_options_size / 2;
-        for (uint32_t i = 0; i < n && i < PAGE - 1 && o[i]; i++) c[i] = o[i] >= 32 && o[i] < 127 ? (char)o[i] : ' ';
-        bi->cmdline = (uint64_t)c;
-    }
+    bi->cmdline = read_cmdline(li);
     if ((bi->initrd_size = (uint64_t)(initrd_end - initrd))) { /* out of this image, whose memory the kernel takes as free */
         bi->initrd = alloc_pages(UP(bi->initrd_size, PAGE) / PAGE, 0);
         memcpy((void *)bi->initrd, initrd, bi->initrd_size);

@@ -71,7 +71,16 @@ void cpu_init(Cpu *c)
     }
     wrcr0((rdcr0() & ~(1ull << 2 | 1ull << 3 | 1ull << 29 | 1ull << 30)) | 1 << 1 | 1 << 5 | 1 << 16); /* FPU on, caches on, WP */
     uint64_t cr4 = rdcr4() | 1 << 7 /* PGE */ | 1 << 9 | 1 << 10 /* SSE */ | 1 << 18 /* XSAVE */;
+    cpuid(1, 0, r);
+    if (r[3] >> 7 & 1) cr4 |= 1 << 6; /* machine checks as exceptions: a report (trap.c), where without it the machine just resets */
     cpuid(7, 0, r);
+    /* The TSC as the hardware counts it, on every processor: firmware that set one processor's counter left it apart
+       from the others, and this register holds by how much. */
+    if ((r[1] >> 1 & 1) && rdmsr(MSR_TSC_ADJUST)) {
+        kprintf("cpu%u: firmware had moved its TSC by %ld; put back\n", c->id, (int64_t)rdmsr(MSR_TSC_ADJUST));
+        wrmsr(MSR_TSC_ADJUST, 0);
+        if (c->id == 0) tsc_boot = rdtsc();
+    }
     if (r[1] & 1) cr4 |= 1 << 16;      /* FSGSBASE */
     if (r[1] >> 7 & 1) cr4 |= 1 << 20; /* SMEP */
     if (r[2] >> 2 & 1) cr4 |= 1 << 11; /* UMIP */

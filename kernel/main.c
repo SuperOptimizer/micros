@@ -2,7 +2,7 @@
 
 BootInfo *boot;
 bool testing;
-static char cmdline[1024]; /* its words, each NUL-terminated, then an empty one */
+static char cmdline[4096]; /* its words, each NUL-terminated, then an empty one */
 
 const char *cmdline_get(const char *key)
 {
@@ -58,12 +58,15 @@ static void init(void *)
     smp_init();
     vm_drop_low();
     pci_init();
+    iommu_init();
     nvme_init();
+    power_init();
     fs_init();
     tty_init();
     proc_init();
     if (testing) run_tests();
     kprintf("micros: up, %lu MiB free\n", pmm_free_bytes() / MiB);
+    report();
     const char *prog = cmdline_get("init"); /* init=PROGRAM: what to run, a path or a name in /bin; `exit`: leave the emulator when it ends */
     if (prog && *prog) {
         Proc *p = proc_spawn(prog, (const char *const[]){prog, nullptr}, -1);
@@ -75,6 +78,9 @@ static void init(void *)
             if (cmdline_get("exit")) emu_exit(status & 0x7f ? 128 + (status & 0x7f) : status >> 8); /* as a shell would report it */
         }
     }
+    if (cmdline_get("poweroff")) poweroff();
+    if (cmdline_get("restart")) reboot();
+    pager_start();
 }
 
 void kmain(BootInfo *bi)
@@ -89,6 +95,7 @@ void kmain(BootInfo *bi)
     cpu_init(cpu_alloc(0));
     cmdline_init();
     testing = cmdline_get("test");
+    if (cmdline_get("scale")) fbcon_scale((uint32_t)(cmdline_get("scale")[0] - '0')), kprintf("micros (the lines before this one are in the log)\n");
     pmm_init();
     vm_init();
     mem_report();
@@ -102,10 +109,11 @@ void kmain(BootInfo *bi)
 }
 
 /* Out of the emulator, with a status: QEMU's isa-debug-exit device (the Makefile's) exits with 2 * code + 1. On a real
-   machine there is nothing at that port, and we stop. */
+   machine there is nothing at that port to write to, and this returns: the machine stays up to be read. */
 void emu_exit(int code)
 {
-    if (cpu_features & CPU_HYPERVISOR) outl(0xf4, (uint32_t)code);
+    if (!(cpu_features & CPU_HYPERVISOR)) return;
+    outl(0xf4, (uint32_t)code);
     for (;;) {
         irq_off();
         cpu_halt();

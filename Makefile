@@ -85,9 +85,29 @@ run: $(EFI) $(B)/vars.fd $(B)/disk.img
 test: $(EFI) $(B)/vars.fd $(B)/disk.img
 	sh tests/run.sh '$(QEMU)' $(B)
 
+# A machine. `make usb` makes build/micros.img: write it to a USB stick whole (dd of=/dev/sdX bs=1M, or any image
+# writer) and start the machine from the stick, with Secure Boot off. Its command line is the file boot/cmdline.txt,
+# or USBCMD="words". `make usbtest` starts QEMU from such an image (build/usbtest.img, whose command line is
+# `test poweroff`) as a machine would be: a stick on a USB controller, nothing said from outside, and a disk that is
+# not the test disk, which the tests must leave as it was.
+USBCMD ?=
+$(B)/usbcmd.txt: boot/cmdline.txt FORCE
+	@mkdir -p $(@D)
+	$(if $(USBCMD),echo "$(USBCMD)" > $@,cp boot/cmdline.txt $@)
+$(B)/micros.img: $(EFI) $(B)/usbcmd.txt tools/mkusb.py
+	python3 tools/mkusb.py $@ EFI/BOOT/BOOTX64.EFI=$(EFI) CMDLINE.TXT=$(B)/usbcmd.txt
+usb: $(B)/micros.img
+	@echo "$<: $$(($$(stat -c %s $<) >> 20)) MiB, to be written to a USB stick whole"
+$(B)/usbtest.img: $(EFI) tools/mkusb.py
+	echo "test poweroff" > $(B)/usbtest.txt
+	python3 tools/mkusb.py $@ EFI/BOOT/BOOTX64.EFI=$(EFI) CMDLINE.TXT=$(B)/usbtest.txt
+usbtest: $(B)/usbtest.img
+	sh tests/usb.sh $(B) $(OVMF)
+FORCE:
+
 where: $(B)/kernel.elf
 	llvm-addr2line -f -p -e $< $(A)
 clean:
 	rm -rf $(B)
-.PHONY: all run test where clean
+.PHONY: all run test usb usbtest where clean FORCE
 -include $(KOBJ:.o=.d) $(B)/boot/loader.d
