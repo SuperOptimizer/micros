@@ -406,6 +406,7 @@ void net_rx(Nic *n, const uint8_t *frame, size_t len);  /* ... and a frame from 
 void net_link(Nic *n);                                  /* ... and its link went up or down */
 int udp_listen(uint16_t port, UdpFn fn, void *arg);     /* datagrams to that port (0: one we choose) go to fn; the port, or -1 */
 void udp_unlisten(uint16_t port);
+extern uint32_t net_loop_bad;                           /* n: of TCP's segments to ourselves one in n is lost, and one in n overtakes those waiting */
 uint32_t net_src(uint32_t dst);                         /* the address we would speak to dst from; 0: we have none */
 bool net_reach(uint32_t dst);                           /* a thread: true once it is known where datagrams to dst go */
 int ip_send(uint32_t src, uint32_t dst, uint8_t proto, const uint8_t *hdr, size_t hlen, const void *data, size_t len); /* from anywhere, without waiting */
@@ -418,6 +419,10 @@ void rtl8126_init(void);
 
 /* tcp.c: connections; sock.c: sockets, as Linux's calls see both them and UDP */
 typedef struct Tcp Tcp;
+typedef struct {
+    uint64_t sent, again, silences, ahead; /* segments with data: sent, sent again; times the clock had to ask for that; kept until their turn */
+} TcpCounts;
+TcpCounts tcp_counts(void);
 void tcp_init(void);
 void tcp_in(uint32_t src, uint32_t dst, const uint8_t *seg, size_t len); /* a segment for us, in an interrupt */
 Tcp *tcp_new(void);

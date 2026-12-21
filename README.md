@@ -14,6 +14,7 @@ mega need.
     make usb        # build/micros.img: what goes on a USB stick to start a real machine (see "On a real machine")
     make usbtest    # QEMU started from such an image, as a machine would be
     make where A="ffffffff80003476 ..."   # a panic's backtrace as functions and lines
+    make linuxtest MICROEMU=...   # as root: micros in microemu, its TCP against this machine's Linux, on a good line and a bad one
     make net MICROS=$PWD                  # in microemu's directory: this kernel on the network (QEMU has no such card)
 
 Needs clang, lld, a C compiler with a static C library (`HOSTCC=`, for the test programs) and, to run it,
@@ -78,10 +79,12 @@ real machine" is how to try, and what it will and will not do to the machine.
   interrupt goes missing is noticed within a tenth of a second and looked at by the clock from then on.
 - **Sockets:** Linux's calls for IPv4 datagrams and streams: socket, bind, listen, accept, connect (waiting or not),
   send and receive in their several forms, shutdown, the names of both ends, poll, and read, write, dup and close as
-  for any file. TCP sends again what is lost (by the clock, which follows the round trip, and at once on three equal
-  acknowledgements), keeps to the other side's window and a congestion window, scales windows, and closes in both
-  orders. Without: selective acknowledgement, timestamps, segments kept when they come ahead of their turn, delayed
-  acknowledgements, urgent data, keep-alive; socket options are accepted and ignored.
+  for any file. TCP keeps what comes ahead of its turn and says so (selective acknowledgement), sends again just what
+  is lost, several holes in one round trip where the other side does the same, and after a silence by the clock, which
+  follows the round trip; it keeps to the other side's window and a congestion window, scales windows, asks at a
+  window that stays shut for as long as somebody answers, and closes in both orders. Without: timestamps, delayed
+  acknowledgements, urgent data, keep-alive of our own (another side's is answered); socket options are accepted and
+  ignored.
 
 `make test` checks all of that on 1 to 32 processors and 512 MiB to 6 GiB in QEMU; the programs in `tests/glibc` give
 the same answers on Linux. The disk tests read every disk and write only to one that holds `tools/mkdisk.py`'s
@@ -149,10 +152,13 @@ the card is given at start and checks none of them. Left out on purpose: the PHY
 Linux loads (the card links without them, perhaps not at its best speed on every cable), power saving on the link,
 checksum and segmentation offload, more than one queue. If the driver does not know the card's revision it says so
 and leaves it alone. Not run at all: a card with no MSI-X (it would be polled), a link going down and up, a lease
-refused at renewal, a second card. TCP has met two other ends: itself, over loopback (`make test`: three megabytes
-checked byte by byte, a thousand small exchanges, the refusals), and the test script's few lines of TCP across the
-emulated card, with segments thrown away in both directions. It has not met Linux's or anyone else's, a network
-that reorders or delays, a window that stays shut, or many connections at once; its speed has not been measured.
+refused at renewal, a second card. TCP has met three other ends: itself, over loopback (`make test`: three megabytes
+checked byte by byte, a thousand small exchanges, a reader that waits, the refusals; then again with one segment in
+forty lost and one in forty overtaking the rest); the test script's few lines of TCP across the emulated card, which
+do no selective acknowledgement; and Linux's, across the same card (`make linuxtest`: megabytes both ways at once,
+windows shut from either side, twenty connections at once, on a good line and with one frame in fifty lost and one
+delayed each way). It has not met a real network, with its distances and its queues, nor any other system's. What it
+can do for speed has not been measured where it would mean something.
 `make net` in microemu is what has run: an address from the command line and by
 DHCP with two renewals, ARP and echo both ways, a machine beyond the gateway, the terminal typed at over the
 console, a panic's report arriving, frames that must be ignored being ignored, a program's stream and datagram to
@@ -181,6 +187,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/fs.c          the file tree, descriptors, pipes and the file system calls; initrd.c: the archive it starts as
     kernel/tty.c         the terminal
     kernel/test.c        the self tests; tests/run.sh runs them; tools/mkdisk.py makes their disk
+    tests/linux.sh       TCP against Linux's: linux.py the Linux end, tests/glibc/peer.c the program here
     tools/mkusb.py       the USB stick's image: a GPT, a FAT32 partition, the two files; tests/usb.sh starts QEMU from it
     tests/user/          programs for the tests with no C library (u.h); tests/glibc/: with the build machine's
     tests/root/          files the initrd has besides the programs (which go in /bin)
@@ -208,9 +215,9 @@ requeue is written and not tested: the C library the tests are linked against do
 The first machine is an AMD Zen 5 desktop: 32 threads, three NVMe drives, a Realtek RTL8126 for the network, NVIDIA
 GPUs, xHCI controllers with no keyboard on them, a serial header. So, in order:
 1. A first start there from the USB stick, and whatever its report and its failures say.
-2. Network, the rest of it: the card on the real machine; TCP against other systems' and at speed (segments out of
-   turn kept, selective acknowledgement, buffers handed up and down without a copy, a queue per processor); what
-   our tools ask for above it (name lookup, TLS, HTTP).
+2. Network, the rest of it: the card on the real machine; TCP at speed (delayed acknowledgements, buffers handed up
+   and down without a copy, a lock per connection, a queue per processor); what our tools ask for above it (name
+   lookup, TLS, HTTP).
 3. Storage above blocks: partitions and a file system; per-processor NVMe queues, a host memory buffer for drives
    without memory of their own.
 4. Our own tools running here, mcc and microbuild first, and what they turn out to ask for (epoll, `/proc`, `mremap`).

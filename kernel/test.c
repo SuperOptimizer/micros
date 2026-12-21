@@ -316,20 +316,27 @@ static void parked(void *)
 }
 /* Sockets, by a program that is both ends of everything (tests/glibc/net.c) over the loopback address, which needs no
    card. Several times, as the programs below and for the same reason: free memory must stop falling, once the
-   connections that linger a while after they close are gone. */
+   connections that linger a while after they close are gone. The second round and later ones are on a bad line: segments are lost and overtake
+   each other, and TCP has to make that good, mostly without waiting for its clock. */
 static void test_net(void)
 {
     uint64_t before = 0;
     int rounds = 0;
-    for (bool settled = false; rounds < 5 && !settled;) {
-        CHECK(run("net", "all") == 0);
+    TcpCounts t0 = tcp_counts();
+    for (bool settled = false; rounds < 6 && !settled;) {
+        net_loop_bad = rounds ? 40 : 0;
+        CHECK(run("net", rounds ? "bad" : "all") == 0);
         thread_sleep(2500000000);
         uint64_t now = pmm_free_bytes();
-        settled = rounds++ && now >= before;
+        settled = rounds++ > 1 && now >= before;
         before = now;
-        if (rounds == 5) CHECK(settled);
+        if (rounds == 6) CHECK(settled);
     }
-    kprintf("test: sockets ok (UDP and TCP over loopback; no memory kept after %d rounds)\n", rounds);
+    net_loop_bad = 0;
+    TcpCounts t = tcp_counts();
+    CHECK(t.again > t0.again && t.ahead > t0.ahead);
+    kprintf("test: sockets ok (UDP and TCP over loopback; of %lu segments %lu sent again, %lu times after a silence, and %lu kept until their turn; no memory kept after %d rounds)\n",
+            t.sent - t0.sent, t.again - t0.again, t.silences - t0.silences, t.ahead - t0.ahead, rounds);
 }
 /* Processes: the programs of /bin (tests/user, tests/glibc), each ending the way it should, and none keeping a page.
    Everything runs several times, and free memory must stop falling: what the kernel keeps for reuse (heap classes, thread

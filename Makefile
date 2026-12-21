@@ -105,9 +105,14 @@ usbtest: $(B)/usbtest.img
 	sh tests/usb.sh $(B) $(OVMF)
 FORCE:
 
+# TCP against Linux's: micros in microemu, its cable a TAP device of this machine (root; MICROEMU= where that is).
+MICROEMU ?= microemu
+linuxtest: $(B)/kernel.elf $(B)/initrd.tar
+	sh tests/linux.sh $(MICROEMU) $(B)
+
 where: $(B)/kernel.elf
 	llvm-addr2line -f -p -e $< $(A)
 clean:
 	rm -rf $(B)
-.PHONY: all run test usb usbtest where clean FORCE
+.PHONY: all run test usb usbtest linuxtest where clean FORCE
 -include $(KOBJ:.o=.d) $(B)/boot/loader.d

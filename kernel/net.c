@@ -151,6 +151,7 @@ static struct {
     WaitQ wait;
     Looped *head, **tail;
 } loop = {.tail = &loop.head};
+uint32_t net_loop_bad;
 static void ip_in(const uint8_t *ip, size_t len, const uint8_t *from);
 static void looper(void *)
 {
@@ -179,12 +180,17 @@ static int ip_out(uint32_t src, uint32_t dst, const uint8_t *mac, uint8_t proto,
     put16(ip + 10, fold(sum(ip, 20, 0)));
     memcpy(ip + 20, hdr, hlen), memcpy(ip + 20 + hlen, data, len);
     if (self) {
+        uint64_t luck = proto == 6 && net_loop_bad ? rand64() % net_loop_bad : 2;
+        if (luck == 0) return 0;
         Looped *l = kmalloc(sizeof *l + 20 + hlen + len);
         if (!l) return -1;
         l->next = nullptr, l->len = 20 + hlen + len;
         memcpy(l->ip, ip, l->len);
         uint64_t fl = spin_lock(&loop.lock);
-        *loop.tail = l, loop.tail = &l->next;
+        if (luck == 1 && loop.head)
+            l->next = loop.head, loop.head = l;
+        else
+            *loop.tail = l, loop.tail = &l->next;
         wq_wake(&loop.wait, 1);
         spin_unlock(&loop.lock, fl);
         return 0;

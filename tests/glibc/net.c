@@ -1,6 +1,7 @@
 /* Sockets, as a C program uses them. With an argument: over the loopback address, both ends here, which needs no
    network card: datagrams there and back, a stream of three megabytes checked byte by byte, many small exchanges, a
-   connection made without waiting, and the refusals (nobody listening, a port taken, a datagram too long). With none
+   connection made without waiting, a reader that takes its time, and the refusals (nobody listening, a port taken, a
+   datagram too long); "bad" says that the line loses things, and asks for fewer of the exchanges that wait for it. With none
    (as init, under microemu's tests/net.sh): the same kinds of thing with the machine at the other end of the cable. */
 #include <arpa/inet.h>
 #include <errno.h>
@@ -84,7 +85,7 @@ static void datagrams(void)
     CHECK(sendto(s2, buf, sizeof buf, 0, (struct sockaddr *)&a, sizeof a) < 0 && errno == EMSGSIZE);
     CHECK(!close(s1) && !close(s2));
 }
-static void stream(void)
+static void stream(unsigned exchanges)
 {
     struct sockaddr_in a = at("127.0.0.1", 0), peer;
     socklen_t l = sizeof peer;
@@ -122,7 +123,7 @@ static void stream(void)
     CHECK(!close(c));
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
 
-    /* a connection made without waiting, then a thousand questions and answers of a few bytes */
+    /* a connection made without waiting, then many questions and answers of a few bytes */
     int n = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0), err = -1;
     socklen_t el = sizeof err;
     CHECK(n >= 0 && connect(n, (struct sockaddr *)&a, sizeof a) < 0 && errno == EINPROGRESS);
@@ -131,11 +132,27 @@ static void stream(void)
     CHECK(poll(&(struct pollfd){ls, POLLIN, 0}, 1, 5000) == 1 && (c = accept(ls, NULL, NULL)) >= 0);
     CHECK(read(n, buf, 1) < 0 && errno == EAGAIN);
     CHECK(!fcntl(n, F_SETFL, fcntl(n, F_GETFL) & ~O_NONBLOCK));
-    for (unsigned i = 0, v; i < 1000; i++) {
+    for (unsigned i = 0, v; i < exchanges; i++) {
         CHECK(send(n, &i, sizeof i, 0) == sizeof i && recv(c, &v, sizeof v, MSG_WAITALL) == sizeof v && v == i);
         v = ~i;
         CHECK(send(c, &v, sizeof v, MSG_NOSIGNAL) == sizeof v && recv(n, &v, sizeof v, MSG_WAITALL) == sizeof v && v == ~i);
     }
+    /* a reader that takes its time: all there is room for is written, the window closes, and after a while it all comes */
+    size_t put = 0;
+    CHECK(!fcntl(n, F_SETFL, O_RDWR | O_NONBLOCK));
+    for (int quiet = 0; quiet < 3;) {
+        size_t k = sizeof buf - put % 1009;
+        for (size_t i = 0; i < k; i++) buf[i] = pattern(put + i);
+        ssize_t w = write(n, buf, k);
+        CHECK(w > 0 || errno == EAGAIN);
+        if (w > 0) put += (size_t)w, quiet = 0;
+        else quiet++, usleep(300000);
+    }
+    CHECK(put > 100000 && !fcntl(n, F_SETFL, O_RDWR) && !shutdown(n, SHUT_WR));
+    total = 0;
+    for (size_t k; (k = read_all(c, buf, sizeof buf)) != 0; total += k)
+        for (size_t i = 0; i < k; i++) CHECK(buf[i] == pattern(total + i));
+    CHECK(total == put);
     CHECK(!close(c));
     CHECK(read(n, buf, sizeof buf) == 0); /* the other end is gone: the end, and no error */
     CHECK(!close(n) && !close(ls));
@@ -169,14 +186,13 @@ static void wire(void)
 
 int main(int argc, char **argv)
 {
-    (void)argv;
     signal(SIGPIPE, SIG_IGN);
     if (argc < 2) {
         wire();
         return 0;
     }
     datagrams();
-    stream();
+    stream(strcmp(argv[1], "bad") ? 1000 : 100);
     printf("net: ok\n");
     return 0;
 }
