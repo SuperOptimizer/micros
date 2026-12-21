@@ -1,6 +1,6 @@
 /* Processes as a C program makes them, through the build machine's C library: fork with memory of its own, exit
    statuses and fatal signals, pipes between processes, exec with arguments and environment, a script, vfork,
-   posix_spawn, waiting for many children at once, a child that outlives its parent. Says "procs: ok" and exits with 0,
+   posix_spawn, waiting for many children at once, a child that outlives its parent, programs whose file changes. Says "procs: ok" and exits with 0,
    or says what failed. Run as `procs child ...` it is the program the tests exec. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/times.h>
@@ -43,6 +44,98 @@ static double cpu(clockid_t c)
 }
 static double used(const struct rusage *r) { return (double)(r->ru_utime.tv_sec + r->ru_stime.tv_sec) + (double)(r->ru_utime.tv_usec + r->ru_stime.tv_usec) / 1e6; }
 
+/* A program's read-only pages are the same memory in every process that runs it. That must not show. `mark` is such a constant,
+   which the tests change in a copy of this program's file and, after mprotect, in memory. */
+static const volatile char mark[] = "the mark of procs: 1";
+#define MARK (mark[sizeof mark - 2] - '0')
+static long copy_self(const char *to) /* where in the file the mark's digit is */
+{
+    static char whole[4 << 20];
+    int in = open("/proc/self/exe", O_RDONLY), out = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    long n = read(in, whole, sizeof whole), at = -1;
+    for (long i = 0; i + (long)sizeof mark <= n && at < 0; i++) {
+        size_t j = 0;
+        while (j < sizeof mark && whole[i + (long)j] == mark[j]) j++;
+        if (j == sizeof mark) at = i + (long)sizeof mark - 2;
+    }
+    return write(out, whole, (size_t)n) == n && !close(in) && !close(out) && n > 0 && n < (long)sizeof whole ? at : -1;
+}
+static int marked(const char *path) /* the mark that a new process finds */
+{
+    int st;
+    pid_t pid = fork();
+    if (!pid) execl(path, "procs", "child", "mark", (char *)NULL), _exit(99);
+    return waitpid(pid, &st, 0) == pid && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+static volatile char *writable(int prot)
+{
+    char *page = (char *)((uintptr_t)mark & ~4095ul);
+    return mprotect(page, 8192, prot) ? NULL : (volatile char *)(uintptr_t)mark + sizeof mark - 2;
+}
+static void test_images(void)
+{
+    int fd, up[2], down[2];
+    char c;
+    pid_t pid;
+    long at = copy_self("/tmp/p");
+    CHECK(at > 0 && marked("/tmp/p") == 1 && marked("/tmp/p") == 1);
+    CHECK((fd = open("/tmp/p", O_RDWR)) >= 0 && pwrite(fd, "2", 1, at) == 1 && !close(fd));
+    CHECK(marked("/tmp/p") == 2 && marked("/bin/procs") == 1);
+
+    /* one that runs keeps what it was started from, whatever becomes of the file */
+    CHECK(!pipe(up) && !pipe(down));
+    if (!(pid = fork())) dup2(down[0], 0), dup2(up[1], 1), close(down[1]), execl("/tmp/p", "procs", "child", "wait", (char *)NULL), _exit(99);
+    CHECK(read(up[0], &c, 1) == 1 && c == 2);
+    fd = open("/tmp/p", O_RDWR); /* Linux refuses this; here it is done, and shows in the next program only */
+    CHECK(fd >= 0 ? pwrite(fd, "3", 1, at) == 1 && !close(fd) && marked("/tmp/p") == 3 : errno == ETXTBSY);
+    CHECK(!unlink("/tmp/p") && copy_self("/tmp/p") == at && marked("/tmp/p") == 1);
+    CHECK(write(down[1], "x", 1) == 1 && exited(pid, 2));
+    CHECK(!truncate("/tmp/p", 100) && marked("/tmp/p") == 99 && !unlink("/tmp/p"));
+    close(up[0]), close(up[1]), close(down[0]), close(down[1]);
+
+    /* written to after all: by this process alone, and by its children for themselves */
+    volatile char *m = writable(PROT_READ | PROT_WRITE);
+    CHECK(m && MARK == 1);
+    if (m) *m = '5';
+    if (!(pid = fork())) c = (char)MARK, *m = '6', _exit(c * 10 + MARK);
+    CHECK(exited(pid, 56) && MARK == 5 && marked("/bin/procs") == 1 && writable(PROT_READ) && MARK == 5);
+    if (!(pid = fork())) *m = '7', _exit(0);
+    CHECK(killed(pid, SIGSEGV) && MARK == 5);
+    CHECK((m = writable(PROT_READ | PROT_WRITE)));
+    if (m) *m = '1';
+    CHECK(writable(PROT_READ) && marked("/bin/procs") == 1);
+
+    /* the same in a program with 6 MiB of them, large pages: a small part made writable, then all */
+    extern const char tiny[], tiny_end[];
+    struct {
+        unsigned char ident[16];
+        uint16_t type, machine;
+        uint32_t version;
+        uint64_t entry, phoff, shoff;
+        uint32_t flags;
+        uint16_t ehsize, phentsize, phnum, rest[3];
+        uint32_t ptype, pflags;
+        uint64_t offset, vaddr, paddr, filesz, memsz, align;
+        char code[4096 - 120];
+    } e = {"\177ELF\2\1\1", 2, 62, 1, 0x400078, 64, 0, 0, 64, 56, 1, {0}, 1, 5, 0, 0x400000, 0x400000, 6 << 20, 6 << 20, 4096, ""};
+    memcpy(e.code, tiny, (size_t)(tiny_end - tiny));
+    CHECK((fd = open("/tmp/tiny", O_WRONLY | O_CREAT | O_TRUNC, 0755)) >= 0 && write(fd, &e, sizeof e) == sizeof e && !ftruncate(fd, 6 << 20) && !close(fd));
+    for (int i = 0; i < 3; i++) {
+        if (!(pid = fork())) execl("/tmp/tiny", "tiny", (char *)NULL), _exit(99);
+        CHECK(exited(pid, 78)); /* 77 and 1 added to zeroes: whatever the last one wrote is not there */
+    }
+    CHECK(!unlink("/tmp/tiny"));
+}
+__asm__(".pushsection .rodata\n"
+        "tiny:   mov $10, %eax\n mov $0x601000, %edi\n mov $0x1000, %esi\n mov $3, %edx\n syscall\n" /* mprotect(a page, READ | WRITE) */
+        "        test %eax, %eax\n jnz 1f\n addl $77, (%rdi)\n"
+        "        mov $10, %eax\n mov $0x400000, %edi\n mov $0x600000, %esi\n mov $7, %edx\n syscall\n" /* and all of it, with EXEC */
+        "        test %eax, %eax\n jnz 1f\n addl $1, 0x800000\n"
+        "        mov 0x601000, %edi\n add 0x800000, %edi\n add 0x602000, %edi\n add 0x600ffc, %edi\n"
+        "        mov $231, %eax\n syscall\n" /* exit_group(the sum) */
+        "1:      ud2\n"
+        "tiny_end: .popsection");
+
 /* What the tests exec: checks what it was given and says so with its exit status. */
 static int child(int argc, char **argv)
 {
@@ -53,6 +146,11 @@ static int child(int argc, char **argv)
                    ? 44
                    : 1;
     if (!strcmp(argv[2], "exit")) return atoi(argv[3]);
+    if (!strcmp(argv[2], "mark")) return MARK;
+    if (!strcmp(argv[2], "wait")) { /* the mark now, and again when told */
+        char c = (char)MARK;
+        return write(1, &c, 1) == 1 && read(0, &c, 1) == 1 ? MARK : 98;
+    }
     return 2;
 }
 
@@ -216,6 +314,8 @@ int main(int argc, char **argv)
     CHECK(wait4(pid, &st, 0, &ru) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 13 && used(&ru) >= 0.1 && used(&ru) < 10 && ru.ru_utime.tv_sec * 1000000 + ru.ru_utime.tv_usec >= 40000);
     CHECK(!getrusage(RUSAGE_CHILDREN, &after) && used(&after) - used(&before) > used(&ru) - 0.001 && cpu(CLOCK_PROCESS_CPUTIME_ID) - mine < 0.08);
     CHECK(times(&t1) - t0.tms_cutime > 0 && t1.tms_cutime + t1.tms_cstime - t0.tms_cutime - t0.tms_cstime >= 9);
+
+    test_images();
 
     if (!failed) printf("procs: ok\n");
     return failed ? 1 : 0;

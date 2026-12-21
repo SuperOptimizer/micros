@@ -170,6 +170,7 @@ uint64_t pmm_total_bytes(void);
 #define PTE_PCD  0x10ull
 #define PTE_PS   0x80ull
 #define PTE_G    0x100ull
+#define PTE_SHARED 0x200ull        /* a process's page that is not its own: an image's (image.c), never written, never freed with the process */
 #define PTE_NX   (1ull << 63)
 #define PTE_ADDR 0x000ffffffffff000ull
 #define PTE_WC   PTE_PWT           /* PAT entry 1, write-combining (cpu.c) */
@@ -190,10 +191,11 @@ uint64_t space_new(void);                                               /* or 0 
 void space_free(uint64_t root);                                         /* and all its memory; not while a processor uses it */
 int uvm_alloc(uint64_t root, uint64_t va, uint64_t len, uint64_t flags); /* zeroed memory where there is none yet; 0 or -1 */
 void uvm_free(uint64_t root, uint64_t va, uint64_t len);
-void uvm_protect(uint64_t root, uint64_t va, uint64_t len, uint64_t flags);
+int uvm_protect(uint64_t root, uint64_t va, uint64_t len, uint64_t flags); /* shared pages that are to be written become the process's own: 0, or -1 without memory for that */
 void uvm_zero(uint64_t root, uint64_t va, uint64_t len);
 int uvm_write(uint64_t root, uint64_t va, const void *src, uint64_t n); /* into a space that need not be the current one */
 uint64_t uvm_resolve(uint64_t root, uint64_t va);
+int uvm_share(uint64_t to, uint64_t from); /* an image's pages, mapped in `to` as well, shared; 0 or -1 */
 int uvm_copy(uint64_t to, uint64_t from); /* everything in the caller's space `from`, again in the empty `to`; 0 or -1 */
 extern uint64_t xsave_features;           /* the register sets a thread's saved state holds (XCR0) */
 extern uint32_t mxcsr_mask;               /* the bits of MXCSR this processor has */
@@ -480,6 +482,7 @@ enum { EPERM = 1, ENOENT = 2, ESRCH = 3, EINTR = 4, EIO = 5, E2BIG = 7, ENOEXEC 
 
 /* fs.c: files. One tree, in memory, that starts as the initrd's contents; pipes; what each process has open. */
 typedef struct Node Node; /* a file, directory, symbolic link or device in the tree */
+typedef struct Image Image; /* image.c */
 typedef struct File File;
 typedef struct Files Files; /* a process's open files, by number */
 typedef struct {
@@ -538,6 +541,7 @@ typedef struct { /* an address space and what is where in it: shared by a proces
     Mutex lock;         /* the three below; held by whoever maps, unmaps or copies */
     uint64_t brk0, brk; /* the heap after the image: where it began, where it ends */
     Vma *vmas;          /* the ranges mmap gave out, highest first, neighbours merged */
+    Image *image;       /* the pages it shares with others that run the same program, or null */
     _Atomic uint64_t stack_lo; /* the lowest address of the stack that has memory */
 } Space;
 typedef struct { /* what a process does about a signal: sigaction(2)'s structure, as the kernel gets it */
@@ -599,6 +603,12 @@ int proc_ppid(Proc *p);
 long proc_kill(Proc *from /* or null: the kernel */, long pid, int tid, int sig); /* kill(2)'s pid; tid: that thread alone (tgkill) */
 Node *proc_cwd(Proc *p);      /* a reference to its working directory */
 void space_put(Space *s);
+
+/* image.c: executables */
+#define PHDR_SIZE 56 /* a program header's, as a program is told */
+bool image_load(Space *s, Node *n, uint64_t *entry, uint64_t *phdr, uint64_t *phnum);
+Image *image_ref(Image *m);
+void image_put(Image *m);
 
 /* sig.c: signals */
 long sig_send(Proc *p, int tid /* 0: the process */, int sig, const SigInfo *info); /* 0, or -ESRCH: no such thread */

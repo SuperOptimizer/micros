@@ -1,6 +1,6 @@
 /* Processes: an address space, open files, a working directory, and threads that share them; made by fork, turned into
    another program by exec, ended by exit, a signal or a fault, and waited for by their parent. What a process asks for
-   it gets at once: memory is there when mmap or brk returns, and fork copies all of a process's memory there and then,
+   it gets at once: memory is there when mmap or brk returns, and fork copies all that a process can write there and then,
    which is why a program that only wants to start another should use vfork or posix_spawn (which borrow the parent's
    memory until the exec). The exception is the stack, which starts small and grows when touched.
    A thread is the scheduler's Thread with a user half; each stays on the processor it was started on. */
@@ -54,6 +54,7 @@ void space_put(Space *s) /* not the one this processor is on, if it is the last 
 {
     if (atomic_fetch_sub(&s->refs, 1) != 1) return;
     space_free(s->root);
+    if (s->image) image_put(s->image);
     for (Vma *v = s->vmas, *n; v; v = n) n = v->next, kfree(v);
     kfree(s);
 }
@@ -62,6 +63,7 @@ static Space *space_clone(Space *from) /* the caller's own, copied: fork */
     Space *s = space_create();
     Vma **pp = s ? &s->vmas : nullptr, *c = nullptr;
     if (!s) return nullptr;
+    if (from->image) s->image = image_ref(from->image);
     s->brk0 = from->brk0, s->brk = from->brk, s->stack_lo = from->stack_lo;
     for (Vma *v = from->vmas; v && (c = kmalloc(sizeof *c)); v = v->next, pp = &c->next) *c = (Vma){v->start, v->end, nullptr}, *pp = c;
     if ((from->vmas && !c) || uvm_copy(s->root, from->root)) space_put(s), s = nullptr;
@@ -328,50 +330,10 @@ bool proc_trap(Frame *f)
 /* ---- a program into an address space ---- */
 
 typedef struct {
-    uint8_t ident[16];
-    uint16_t type, machine;
-    uint32_t version;
-    uint64_t entry, phoff, shoff;
-    uint32_t flags;
-    uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx;
-} Ehdr;
-typedef struct {
-    uint32_t type, flags;
-    uint64_t offset, vaddr, paddr, filesz, memsz, align;
-} Phdr;
-typedef struct {
     char *buf; /* argv's strings one after another, then envp's */
     uint64_t len, cap;
     int argc, envc;
 } Args;
-
-/* The file's segments into s. Static executables only: one with an interpreter (a dynamic linker) is refused. */
-static bool load(Space *s, Node *n, uint64_t *entry, uint64_t *phdr, uint64_t *phnum)
-{
-    Ehdr eh;
-    Phdr ph[32];
-    if (node_read(n, &eh, sizeof eh, 0) != sizeof eh || memcmp(eh.ident, "\177ELF\2\1", 6) || eh.machine != 62 || (eh.type != 2 && eh.type != 3) ||
-        eh.phentsize != sizeof(Phdr) || eh.phnum > countof(ph) || node_read(n, ph, eh.phnum * sizeof *ph, eh.phoff) != (long)(eh.phnum * sizeof *ph))
-        return false;
-    uint64_t bias = eh.type == 3 ? PIE_BASE : 0, top = 0;
-    *phdr = 0, *phnum = eh.phnum;
-    for (int i = 0; i < eh.phnum; i++) {
-        if (ph[i].type == 3) return false;
-        if (ph[i].type != 1) continue;
-        if (ph[i].vaddr >= MMAP_BASE - bias || ph[i].memsz >= MMAP_BASE - bias - ph[i].vaddr || ph[i].filesz > ph[i].memsz) return false;
-        uint64_t va = ph[i].vaddr + bias, lo = DOWN(va, PAGE), hi = UP(va + ph[i].memsz, PAGE);
-        uint64_t flags = PTE_U | (ph[i].flags & 2 ? PTE_W : 0) | (ph[i].flags & 1 ? 0 : PTE_NX);
-        if (lo < USER_MIN || uvm_alloc(s->root, lo, hi - lo, flags)) return false;
-        for (uint64_t done = 0, c; done < ph[i].filesz; done += c) { /* straight from the file into the pages it will run from */
-            c = MIN(ph[i].filesz - done, PAGE - ((va + done) & (PAGE - 1)));
-            if (node_read(n, P2V(uvm_resolve(s->root, va + done)), c, ph[i].offset + done) != (long)c) return false;
-        }
-        if (ph[i].offset <= eh.phoff && eh.phoff - ph[i].offset < ph[i].filesz) *phdr = va + eh.phoff - ph[i].offset;
-        top = MAX(top, hi);
-    }
-    *entry = eh.entry + bias, s->brk0 = s->brk = top;
-    return top && *entry < top;
-}
 
 /* What a program finds on its stack: argc, argv, envp, the auxiliary vector, and above them the strings they point to.
    Returns the stack pointer, or 0. */
@@ -381,7 +343,7 @@ static uint64_t stack_build(Space *s, const char *path, const Args *a, uint64_t 
     cpuid(1, 0, id);
     cpuid(7, 0, id7);
     uint64_t plen = strlen(path) + 1, strings = UP(a->len + plen + 7 + 16, 16), rnd[2] = {rand64(), rand64()};
-    uint64_t aux[][2] = {{3, phdr}, {4, sizeof(Phdr)}, {5, phnum}, {6, PAGE}, {7, 0},    {8, 0},  {9, entry}, {11, 0}, {12, 0}, {13, 0},
+    uint64_t aux[][2] = {{3, phdr}, {4, PHDR_SIZE}, {5, phnum}, {6, PAGE}, {7, 0},    {8, 0},  {9, entry}, {11, 0}, {12, 0}, {13, 0},
                          {14, 0},   {16, id[3]},       {17, 100},  {23, 0},   {25, 0},   {26, id7[1] & 1 ? 2 : 0 /* fs and gs bases can be set in user mode */},
                          {15, 0},   {31, 0},           {0, 0}};
     uint64_t nvec = 1 + (uint64_t)a->argc + 1 + (uint64_t)a->envc + 1 + 2 * countof(aux), total = strings + UP(nvec, 2) * 8;
@@ -447,7 +409,7 @@ static long image(Proc *p, char *path /* PATH_MAX bytes */, Args *a, Space **spa
             continue;
         }
         Space *s = space_create();
-        bool ok = s && load(s, n, &entry, &phdr, &phnum) && (sp = stack_build(s, path, a, entry, phdr, phnum));
+        bool ok = s && image_load(s, n, &entry, &phdr, &phnum) && (sp = stack_build(s, path, a, entry, phdr, phnum));
         node_put(n);
         if (!ok) {
             if (s) space_put(s);

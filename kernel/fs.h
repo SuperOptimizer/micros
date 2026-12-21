@@ -23,6 +23,8 @@ struct Node {
     uint64_t ino, size, mtime, rdev;
     atomic_int refs; /* names in the tree, open files, working directories */
     RwLock lock;     /* a file's contents and size */
+    _Atomic(Image *) image; /* image.c: what programs started from it share, or null */
+    atomic_ulong changes;   /* times its contents have changed */
     /* a file in memory */
     const uint8_t *ro;       /* contents that are not ours to change (the initrd's), until the first write */
     uint64_t *pages, npages; /* ours otherwise: a physical page each, 0 where nothing has been written */
@@ -52,6 +54,9 @@ Ent *ent_find(Node *dir, const char *name, size_t len);
 void ent_attach(Node *dir, Ent *e, Node *n);
 void ent_remove(Node *dir, Ent *e);
 const char *fs_mount(const char *name, const char *other, Node *root); /* a volume's root into "/", under the first of the names that is free: which */
+
+/* image.c */
+void image_stale(Node *n); /* its contents have just changed, or it is going */
 
 /* cache.c: files on volumes. All but the last four: n->lock held for writing. */
 void cache_init(void);

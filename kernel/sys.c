@@ -140,7 +140,7 @@ static long sys_mprotect(Space *s, uint64_t addr, uint64_t len, uint64_t prot)
             uint64_t a = MAX(v->start, addr), b = MIN(v->end, addr + len);
             if (a < b && uvm_alloc(s->root, a, b - a, prot_flags(prot))) r = -ENOMEM;
         }
-    if (!r) uvm_protect(s->root, addr, len, prot_flags(prot));
+    if (!r && uvm_protect(s->root, addr, len, prot_flags(prot))) r = -ENOMEM;
     mutex_unlock(&s->lock);
     return r;
 }
@@ -297,7 +297,7 @@ static void call(Frame *f)
         if ((uint32_t)a == 0xfee1dead && (uint32_t)c == 0x01234567) reboot();
         break;
     case 25: r = -ENOMEM; break;                                               /* mremap: the caller's other way is to map anew and copy */
-    case 28:                                                                   /* madvise: 4, "don't need", promises zeroes */
+    case 28:                                                                   /* madvise: 4, "don't need", promises zeroes (and a program's code again) */
         r = (a & (PAGE - 1)) || !urange(a, b) ? -EINVAL : 0;
         if (!r && c == 4) uvm_zero(s->root, a, UP(b, PAGE));
         break;

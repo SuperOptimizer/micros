@@ -56,7 +56,8 @@ real machine" is how to try, and what it will and will not do to the machine.
   off, so that devices reach the memory they are given.
 - **Processes:** user mode, an address space each, and Linux's x86-64 system calls by their numbers, so a static Linux
   executable runs unchanged: the test programs are linked against glibc (start-up code, thread-local storage, stdio,
-  malloc from the heap and from mmap, floating point). fork, vfork and `posix_spawn`; execve with arguments, an
+  malloc from the heap and from mmap, floating point). What a program only reads or runs is in memory once for all processes that
+  run it, and for the next: starting mcc (7 MB) from a shell takes 3 ms in QEMU without KVM, where copying it took 38. fork, vfork and `posix_spawn`; execve with arguments, an
   environment and `#!` scripts; exit, wait and orphans; process groups and sessions as numbers. A program that breaks
   the rules (16 ways are tested) is killed with the signal Linux would send, and nothing else notices.
 - **Threads in a process:** clone as pthreads uses it, each new thread on the next processor round; futexes (wait,
@@ -237,8 +238,8 @@ requeue is written and not tested: the C library the tests are linked against do
                          power (off, restart, the button), iommu, report (what the machine is; the pager)
     kernel/net.c         Ethernet, ARP, IPv4, ICMP, UDP, DHCP and the console over UDP; rtl8126.c: the card
     kernel/tcp.c         TCP; sock.c: sockets, as Linux's calls see it and UDP
-    kernel/proc.c        processes and their threads: clone, exec, exit and wait; sys.c: system calls, and memory's;
-                         procfs.c: what is in /proc
+    kernel/proc.c        processes and their threads: clone, exec, exit and wait; image.c: executables, and what of them is shared;
+                         sys.c: system calls, and memory's; procfs.c: what is in /proc
     kernel/sig.c         signals and alarms; futex.c: what the C library's locks sleep on
     kernel/fs.c          the file tree, descriptors, pipes and the file system calls; initrd.c: the archive it starts as
     kernel/mfs.c         volumes: the log, free blocks, mounting; cache.c: files' contents on them; part.c: partitions
@@ -261,7 +262,7 @@ requeue is written and not tested: the C library the tests are linked against do
 - **Memory up front.** What a process maps is there when mmap or brk returns, zeroed, in 2 MiB pages wherever the
   request allows: a training loop takes no page faults and few TLB misses. Reserving addresses without access
   (`PROT_NONE`) costs nothing; the stack alone grows on demand. The price: a program that maps far more than it touches
-  and counts on never paying for it gets `ENOMEM` here, and fork copies all of the parent's memory there and then. A
+  and counts on never paying for it gets `ENOMEM` here, and fork copies all that the parent can write there and then. A
   big process starts others with vfork or `posix_spawn`, which copy nothing.
 - **A volume is a log.** All a volume holds besides the files' data is one log of small changes, each with a checksum:
   read once at boot, in memory from then on, so that opening a file or finding a block never waits for the disk. Data
@@ -286,7 +287,6 @@ GPUs, xHCI controllers with no keyboard on them, a serial header. So, in order:
 3. Storage at speed: reading ahead without waiting, reading straight into a program's memory past the cache, NVMe queues
    per processor, a host memory buffer for drives without memory of their own; TRIM; making and unmounting volumes from within.
 4. The rest of micros built on micros: mcc does the kernel there; the loader wants a linker for Windows executables, the first
-   files a `tar`, and microbuild is to replace the Makefile. Programs shared between processes rather than copied at each exec
-   (mcc is 7 MB, and a build starts it for every file). Then what the tools after these ask for: epoll, `mremap`, git.
+   files a `tar`, and microbuild is to replace the Makefile. Then what the tools after these ask for: epoll, `mremap`, git.
 5. GPUs: PCI passthrough of BARs, DMA memory and interrupts to the process that runs nvrm.
 6. xHCI and a keyboard; the power button by interrupt.

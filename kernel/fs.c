@@ -42,6 +42,7 @@ Node *node_ref(Node *n)
 void node_put(Node *n)
 {
     if (atomic_fetch_sub(&n->refs, 1) != 1) return;
+    image_stale(n);
     if (n->vol) vol_node_gone(n);
     for (uint64_t i = 0; i < n->npages; i++)
         if (n->pages[i]) page_free(n->pages[i], 0);
@@ -295,7 +296,12 @@ static long node_rw(Node *n, uint64_t buf, uint64_t len, uint64_t off, bool writ
     uint64_t done = 0;
     long err = 0;
     if (TYPE(n) != S_IFREG) return -EINVAL;
-    if (n->vol) return write ? file_write(n, buf, len, off, user) : file_read(n, buf, len, off, user);
+    if (n->vol && !write) return file_read(n, buf, len, off, user);
+    if (n->vol) {
+        err = file_write(n, buf, len, off, user);
+        image_stale(n);
+        return err;
+    }
     rw_lock(&n->lock, write);
     if (write) {
         err = off > FILE_MAX || len > FILE_MAX - off ? -EFBIG : !len ? 0 : own(n);
@@ -315,6 +321,7 @@ static long node_rw(Node *n, uint64_t buf, uint64_t len, uint64_t off, bool writ
         }
     }
     rw_unlock(&n->lock);
+    if (write) image_stale(n);
     return done ? (long)done : err;
 }
 long node_read(Node *n, void *buf, uint64_t len, uint64_t off) { return node_rw(n, (uint64_t)buf, len, off, false, false); }
@@ -326,6 +333,7 @@ static long node_truncate(Node *n, uint64_t size)
     if (n->vol) {
         long r = file_truncate(n, size);
         rw_unlock(&n->lock);
+        image_stale(n);
         return r;
     }
     long err = 0;
@@ -341,6 +349,7 @@ static long node_truncate(Node *n, uint64_t size)
         n->size = size, n->mtime = wall_ns();
     }
     rw_unlock(&n->lock);
+    image_stale(n);
     return err;
 }
 static long node_sync(Node *n) /* fsync: a file's contents, a directory's names */
