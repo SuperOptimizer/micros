@@ -1,6 +1,6 @@
 /* Files as a C program uses them, through the build machine's C library: the initrd's, new ones that grow, shrink and
    have holes, directories, links, descriptors, pipes, devices, a file mapped into memory. Everything it makes it
-   removes. Says "files: ok" and exits with 0, or says what failed. */
+   removes. Says "files: ok" and exits with 0, or says what failed. files DIR: in DIR instead of /tmp. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -27,8 +27,11 @@ static int same(const unsigned char *p, uint64_t off, size_t n) /* the pattern, 
     return 1;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    const char *top = argc > 1 && argv[1][0] == '/' ? argv[1] : "/tmp"; /* everything is made in top/t */
+    char t[64], tl[64], big[80];
+    snprintf(t, sizeof t, "%s/t", top), snprintf(tl, sizeof tl, "%s/tl", top), snprintf(big, sizeof big, "%s/big", tl);
     enum { CHUNK = 65536, BIG = 3 << 20, FAR = 16 << 20, NFILES = 200 };
     static unsigned char buf[CHUNK];
     struct stat st;
@@ -48,8 +51,8 @@ int main(void)
     CHECK(!access("/bin/files", X_OK) && access("/etc/hostname", X_OK) == -1 && errno == EACCES && !access("/etc/hostname", R_OK));
 
     /* stdio in a new directory */
-    CHECK(!mkdir("/tmp/t", 0755) && mkdir("/tmp/t", 0755) == -1 && errno == EEXIST);
-    CHECK(!chdir("/tmp/t") && getcwd((char *)buf, sizeof buf) && !strcmp((char *)buf, "/tmp/t"));
+    CHECK(!mkdir(t, 0755) && mkdir(t, 0755) == -1 && errno == EEXIST);
+    CHECK(!chdir(t) && getcwd((char *)buf, sizeof buf) && !strcmp((char *)buf, t));
     FILE *f = fopen("a.txt", "w");
     CHECK(f);
     for (int i = 0; f && i < 1000; i++) fprintf(f, "line %d\n", i);
@@ -92,10 +95,10 @@ int main(void)
     CHECK(!stat("s", &st) && S_ISREG(st.st_mode));
     CHECK(!link("b.txt", "h") && !stat("h", &st) && st.st_nlink == 2 && !unlink("b.txt") && !stat("h", &st) && st.st_nlink == 1);
     CHECK(stat("s", &st) == -1 && errno == ENOENT && !lstat("s", &st));
-    CHECK(!symlink("/tmp/t", "/tmp/tl") && !stat("/tmp/tl/big", &st) && st.st_size == 200000 && !stat("../tl/../t/./big", &st));
+    CHECK(!symlink(t, tl) && !stat(big, &st) && st.st_size == 200000 && !stat("../tl/../t/./big", &st));
     CHECK(!symlink("loop", "loop") && open("loop", O_RDONLY) == -1 && errno == ELOOP);
     CHECK(!rename("big", "h") && !stat("h", &st) && st.st_size == 200000 && stat("big", &st) == -1); /* onto an existing name */
-    CHECK(!unlink("s") && !unlink("loop") && !unlink("/tmp/tl") && !unlink("h"));
+    CHECK(!unlink("s") && !unlink("loop") && !unlink(tl) && !unlink("h"));
 
     /* a directory of many files, listed, then emptied while it is being listed */
     CHECK(!mkdir("d", 0700) && !stat("d", &st) && S_ISDIR(st.st_mode));
@@ -155,7 +158,7 @@ int main(void)
     CHECK((fd = open("/dev/urandom", O_RDONLY)) >= 0 && read(fd, &r1, 8) == 8 && read(fd, &r2, 8) == 8 && r1 != r2 && !close(fd));
     CHECK(isatty(1) && !isatty(open("/dev/null", O_RDONLY)) && !fstat(1, &st) && S_ISCHR(st.st_mode));
 
-    CHECK(!chdir("/") && !rmdir("/tmp/t") && chdir("/tmp/t") == -1 && errno == ENOENT);
-    if (!failed) printf("files: ok\n");
+    CHECK(!chdir("/") && !rmdir(t) && chdir(t) == -1 && errno == ENOENT);
+    if (!failed) printf("files: ok%s%s\n", argc > 1 && argv[1][0] == '/' ? " in " : "", argc > 1 && argv[1][0] == '/' ? top : "");
     return failed ? 1 : 0;
 }

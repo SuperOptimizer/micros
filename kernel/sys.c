@@ -162,12 +162,13 @@ static long sys_brk(Space *s, uint64_t addr)
 /* ---- the rest ---- */
 
 static long put_time(uint64_t ts, uint64_t ns, uint64_t unit) { return copy_out(ts, (uint64_t[2]){ns / 1000000000, ns % 1000000000 / unit}, 16); }
-static long sys_sleep(uint64_t req, uint64_t rem, bool absolute)
+static bool wall(uint64_t clock) { return clock == 0 || clock == 5 || clock == 8 || clock == 11; } /* the clocks that know the date; the others count from boot */
+static long sys_sleep(uint64_t req, uint64_t rem, bool absolute, uint64_t base)
 {
     uint64_t t[2];
     if (copy_in(t, req, 16)) return -EFAULT;
     if (t[1] >= 1000000000 || t[0] >> 33) return -EINVAL;
-    uint64_t ns = t[0] * 1000000000 + t[1], now = now_ns(), until = absolute ? ns : now + ns;
+    uint64_t ns = t[0] * 1000000000 + t[1], now = now_ns(), until = absolute ? (ns > base ? ns - base : 0) : now + ns;
     if (until <= now || thread_sleep_until(until, ATT_SIG | ATT_KILL) == TIMEDOUT) return 0;
     now = now_ns(); /* a signal: how long was left is told, and the call is not made again by itself */
     if (rem && !absolute) put_time(rem, until > now ? until - now : 0, 1);
@@ -260,7 +261,7 @@ void syscall(Frame *f)
         r = (a & (PAGE - 1)) || !urange(a, b) ? -EINVAL : 0;
         if (!r && c == 4) uvm_zero(s->root, a, UP(b, PAGE));
         break;
-    case 35: r = sys_sleep(a, b, false); break;                                /* nanosleep */
+    case 35: r = sys_sleep(a, b, false, 0); break;                                /* nanosleep */
     case 39: r = p->pid; break;                                                /* getpid */
     case 186: r = t->tid; break;                                               /* gettid */
     case 56: r = proc_clone(f, a, b, c, d, arg[4]); break;                     /* clone */
@@ -273,7 +274,7 @@ void syscall(Frame *f)
         r = d && copy_out(d, zero, 144) ? -EFAULT : proc_wait4(p, (int)a, b, c);
         break;
     case 63: r = sys_uname(a); break;
-    case 96: r = a ? put_time(a, now_ns(), 1000) : 0; break;                   /* gettimeofday */
+    case 96: r = a ? put_time(a, wall_ns(), 1000) : 0; break;                  /* gettimeofday */
     case 97: r = sys_rlimit(a, b); break;                                      /* getrlimit */
     case 98: r = copy_out(b, zero, 144); break;                                /* getrusage: nobody is counting */
     case 99: r = sys_sysinfo(a); break;
@@ -294,16 +295,16 @@ void syscall(Frame *f)
     case 158: r = sys_arch_prctl(a, b); break;
     case 160: r = 0; break;                                                    /* setrlimit */
     case 201:                                                                  /* time */
-        r = (long)(now_ns() / 1000000000);
+        r = (long)(wall_ns() / 1000000000);
         if (a && copy_out(a, &r, 8)) r = -EFAULT;
         break;
     case 202: r = futex(t, a, b, c, d, arg[4], arg[5]); break;
     case 203: r = 0; break;                                                    /* sched_setaffinity: a thread stays where it started */
     case 204: r = sys_affinity(b, c); break;                                   /* sched_getaffinity: how many processors there are */
     case 218: t->tid_addr = a, r = t->tid; break;                              /* set_tid_address */
-    case 228: r = a > 11 ? -EINVAL : put_time(b, now_ns(), 1); break;          /* clock_gettime: every clock is time since boot */
+    case 228: r = a > 11 ? -EINVAL : put_time(b, wall(a) ? wall_ns() : now_ns(), 1); break; /* clock_gettime */
     case 229: r = a > 11 ? -EINVAL : b ? put_time(b, 1, 1) : 0; break;         /* clock_getres */
-    case 230: r = a > 11 ? -EINVAL : sys_sleep(c, d, b & 1); break;            /* clock_nanosleep */
+    case 230: r = a > 11 ? -EINVAL : sys_sleep(c, d, b & 1, wall(a) ? wall_base : 0); break;            /* clock_nanosleep */
     case 273: r = 0; break;                                                    /* set_robust_list */
     case 302: r = a && a != (uint64_t)p->pid ? -ESRCH : sys_rlimit(b, d); break; /* prlimit64 */
     case 309:                                                                  /* getcpu: where this thread runs, and stays */

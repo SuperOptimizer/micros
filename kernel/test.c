@@ -1,6 +1,6 @@
 /* The kernel's self tests: `test` on the command line runs them once everything is up, and under an emulator the
    result is the emulator's exit status (tests/run.sh). They run as a thread, on real devices: tools/mkdisk.py's disk. */
-#include "k.h"
+#include "fs.h"
 
 static int failed;
 #define CHECK(x)                                                                                                       \
@@ -395,11 +395,30 @@ static void test_user(void)
             (unsigned)countof(faults), rounds);
 }
 
+/* The file system on a disk, on a volume that calls itself "test" and on no other. The program disk (tests/glibc) leaves things
+   there on its first run, and on its next, which is after a restart, finds them again and clears them away. test=disk: only this. */
+static void test_volumes(void)
+{
+    for (Vol *v = vols; v; v = v->next) {
+        if (strcmp(v->label, "test")) continue;
+        CHECK(vol_check(v));
+        if (atomic_load(&v->nfree) >= (long)(6 * MiB / PAGE)) CHECK(run("files", "/test") == 0 && vol_check(v));
+        if (v->nblocks >= 128 * MiB / PAGE) CHECK(run("disk", "/test") == 0 && vol_check(v)); /* (it wants room) */
+        kprintf("test: %s ok (a volume: %lu of %lu MiB free, every block of it accounted for)\n", v->name, (uint64_t)atomic_load(&v->nfree) * PAGE / MiB,
+                v->nblocks * PAGE / MiB);
+    }
+}
+
 void run_tests(void)
 {
     if (!strcmp(cmdline_get("test"), "panic")) {
         if (cmdline_get("netcon")) thread_sleep(1000000000); /* time for the network console to find its other end, which is to read the report */
         *(volatile int *)8 = 1; /* the fault path itself: tests/run.sh expects the report */
+    }
+    if (!strcmp(cmdline_get("test"), "disk")) {
+        CHECK(vols);
+        test_volumes();
+        goto end;
     }
     uint64_t before = pmm_free_bytes();
     test_pmm();
@@ -412,6 +431,8 @@ void run_tests(void)
     test_user();
     test_net();
     kprintf("test: %lu KiB kept by the heap's classes and the stack cache\n", (before - pmm_free_bytes()) / KiB);
+    test_volumes();
+end:
     kprintf(failed ? "tests: %d FAILED\n" : "tests: all passed\n", failed);
     if (!cmdline_get("poweroff")) emu_exit(failed ? 1 : 0); /* with it the machine is to go on and turn itself off, as a real one would */
 }

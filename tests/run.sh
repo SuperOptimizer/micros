@@ -1,9 +1,11 @@
 #!/bin/sh
-# run.sh 'QEMU COMMAND' BUILD_DIR: boots the kernel twice. With `test` it runs its self tests (kernel/test.c), which
+# run.sh 'QEMU COMMAND' BUILD_DIR VOLUME: boots the kernel three times. With `test` it runs its self tests (kernel/test.c), which
 # include the programs of tests/user and tests/glibc, and leaves QEMU through isa-debug-exit, status 1 for "all passed"
 # (the device gives 2 * code + 1). One of those programs reads the terminal: each time it asks, this types at the
-# serial port. With `test=panic` the kernel faults on purpose: status 3 and a report with a backtrace are the pass.
-qemu=$1 b=$2
+# serial port. With `test=disk`, the second time, it has only the disk tests, which find what they left on VOLUME the first
+# time; between the two and after them tools/mfs.py, which shares no code with the kernel, looks at the volume and puts
+# more files on it. With `test=panic` the kernel faults on purpose: status 3 and a report with a backtrace are the pass.
+qemu=$1 b=$2 vol=$3 mfs="python3 $(dirname "$0")/../tools/mfs.py"
 boot() { # NAME CMDLINE [WHEN KEYS]...: the log, firmware's screen controls out, into $b/NAME.log; the status in $status.
          # Each KEYS is typed at the serial port once the log says WHEN. The port is a pipe we hold open, so it never ends.
     name=$1 cmdline=$2
@@ -34,8 +36,21 @@ boot test "test tty $TEST_CMDLINE" 'tty: type a line' 'hello micros\n' 'tty: typ
 grep -a -e '\] test' -e '^glibc' -e '^files' -e '^procs: [oF]' -e '^threads' -e '^signals: [oF]' -e '^net: [oF]' -e '^tty: ok' -e 'panic' -e 'backtrace' -A6 "$b/test.log" |
     grep -av '\] proc \|^sys: \|^--' | tail -n 40
 if [ "$status" -ne 1 ] || ! ksaid 'tests: all passed$' || ! ksaid 'test: nvme0n1 ok (the test disk: written and read back' || ! said 'glibc: hello from glibc, 2 arguments, PATH=/bin, sum 2088960, sqrt 21097.456, ' ||
-    ! said 'files: ok$' || ! said 'procs: ok$' || ! said 'threads: ok ' || ! said 'signals: ok$' || ! said 'net: ok$' || ! said 'tty: ok, a line and then the keys abc$'; then
+    ! said 'files: ok$' || ! said 'files: ok in /test$' || ! said 'disk: ok, left for the next start' || ! ksaid 'test: nvme1n1p1 ok (a volume' || ! said 'procs: ok$' || ! said 'threads: ok ' || ! said 'signals: ok$' || ! said 'net: ok$' || ! said 'tty: ok, a line and then the keys abc$'; then
     echo "FAIL (qemu status $status; the log: $b/test.log)"
+    exit 1
+fi
+printf 'from the host\n' > "$b/host.txt"
+if ! $mfs check "$vol" || [ "$($mfs get "$vol" /etc/hostname -)" != micros ] || ! $mfs put "$vol" "$b/host.txt" "$(dirname "$0")/../kernel" /; then
+    echo "FAIL: the volume, as the first start left it ($vol)"
+    exit 1
+fi
+boot disk "test=disk $TEST_CMDLINE"
+grep -a '^disk: \|volume' "$b/disk.log"
+rm -rf "$b/back"
+if [ "$status" -ne 1 ] || ! grep -aq '^disk: ok, all as it was left' "$b/disk.log" || ! $mfs check "$vol" || ! $mfs get "$vol" / "$b/back" ||
+    ! diff -r "$(dirname "$0")/../kernel" "$b/back/kernel" || [ "$(ls "$b/back" | tr '\n' ' ')" != "etc host.txt kernel " ]; then
+    echo "FAIL: the disk after a restart (qemu status $status; the log: $b/disk.log)"
     exit 1
 fi
 boot panic "test=panic $TEST_CMDLINE"

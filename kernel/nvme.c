@@ -34,6 +34,7 @@ typedef struct {
     PciDev *pci;
     volatile uint8_t *regs;
     Queue admin, io;
+    bool cached;     /* it keeps writes in memory that forgets, until told to flush */
     bool poll, lost; /* lost: an interrupt has gone missing before */
     int index;
 } Nvme;
@@ -159,6 +160,28 @@ static int rw(Blk *b, uint64_t lba, uint32_t count, void *buf, bool write)
     return 0;
 }
 
+/* Whole pages, each wherever it is. The list of them can be the controller's own: it is in one page, and names no more
+   than a page of PRPs holds. */
+static int rw_pages(Blk *b, uint64_t lba, const uint64_t *pa, uint32_t npages, bool write)
+{
+    Ns *ns = b->dev;
+    uint32_t per = 1u << (12 - ns->lba_shift), most = MAX(ns->max_blocks / per, 1);
+    if (lba + (uint64_t)npages * per > b->nblocks) return -1;
+    for (uint32_t n; npages; npages -= n, pa += n, lba += (uint64_t)n * per) {
+        n = MIN(npages, most);
+        Cmd c = {.opc = write ? 1 : 2, .nsid = ns->nsid, .prp1 = pa[0], .prp2 = n < 2 ? 0 : n == 2 ? pa[1] : V2P(pa + 1),
+                 .cdw10 = (uint32_t)lba, .cdw11 = (uint32_t)(lba >> 32), .cdw12 = n * per - 1};
+        if (submit(ns->n, &ns->n->io, &c, nullptr)) return -1;
+    }
+    return 0;
+}
+static int flush(Blk *b)
+{
+    Ns *ns = b->dev;
+    Cmd c = {.nsid = ns->nsid};
+    return ns->n->cached ? submit(ns->n, &ns->n->io, &c, nullptr) : 0;
+}
+
 static bool wait_ready(Nvme *n, uint32_t want, uint64_t ms)
 {
     for (uint64_t end = now_ns() + ms * 1000000; (r32(n, CSTS) & 1) != want;) {
@@ -201,7 +224,7 @@ static void namespace(Nvme *n, uint32_t nsid, uint64_t max_bytes, uint8_t *id, c
     ns->n = n, ns->nsid = nsid, ns->lba_shift = shift;
     ns->max_blocks = (uint32_t)(MIN(max_bytes, 512 * PAGE) >> shift); /* 512 pages: what one PRP list page holds */
     ksnprintf(ns->blk.name, sizeof ns->blk.name, "nvme%dn%u", n->index, nsid);
-    ns->blk.nblocks = nblocks, ns->blk.block_size = 1u << shift, ns->blk.rw = rw, ns->blk.dev = ns;
+    ns->blk.nblocks = nblocks, ns->blk.block_size = 1u << shift, ns->blk.rw = rw, ns->blk.pages = rw_pages, ns->blk.flush = flush, ns->blk.dev = ns;
     *blks_tail = &ns->blk, blks_tail = &ns->blk.next;
     kprintf("%s: %s (%s), %lu MiB, %u-byte blocks, %s\n", ns->blk.name, model, serial, nblocks << shift >> 20, ns->blk.block_size,
             n->poll ? "polled" : "MSI-X");
@@ -246,6 +269,7 @@ static void attach(PciDev *d, int index)
     Cmd c = {.opc = 6, .prp1 = V2P(id), .cdw10 = 1}; /* identify: the controller */
     if (submit(n, &n->admin, &c, nullptr)) return;
     trim(model, id + 24, 40), trim(serial, id + 4, 20);
+    n->cached = id[525] & 1;
     uint64_t max_bytes = id[77] ? PAGE << ((cap >> 48 & 0xf) + id[77]) : ~0ull;
     queue_init(n, &n->io, 1, stride);
     c = (Cmd){.opc = 9, .cdw10 = 7}; /* set features: one I/O queue pair */

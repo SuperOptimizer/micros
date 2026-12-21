@@ -1,0 +1,303 @@
+/* Files on a disk, across a restart: `disk DIR`, a directory on a volume. The first run makes a tree there and checks it, tries
+   what only a disk can do (run full, for one) and leaves the tree. The next run finds DIR/kept, checks that all of it is
+   as it was left, and removes it. Says "disk: ok, ..." and exits with 0, or says what failed. */
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <time.h>
+#include <unistd.h>
+
+static int failed;
+#define CHECK(x) ((x) ? (void)0 : bad(#x, __LINE__))
+static void bad(const char *what, int line)
+{
+    if (failed++ < 6) printf("disk: FAILED %s (line %d, errno %d)\n", what, line, errno);
+}
+enum { BIG = 40 << 20, SHADOW = 6 << 20, SMALL = 2000, BUF = 1 << 20, WRITERS = 4, ROUNDS = 40 };
+static unsigned char buf[BUF], *shadow;
+static uint64_t seed;
+static uint32_t rnd(uint32_t n) { return (uint32_t)((seed = seed * 6364136223846793005ull + 1442695040888963407ull) >> 33) % n; }
+static unsigned char pat(uint64_t off, uint32_t salt) { return (unsigned char)((off + salt) * 2654435761u >> 13 ^ off >> 12); }
+static void fill(unsigned char *p, uint64_t off, size_t n, uint32_t salt)
+{
+    for (size_t i = 0; i < n; i++) p[i] = pat(off + i, salt);
+}
+static int same(const unsigned char *p, uint64_t off, size_t n, uint32_t salt)
+{
+    for (size_t i = 0; i < n; i++)
+        if (p[i] != pat(off + i, salt)) return 0;
+    return 1;
+}
+static int zeroes(const unsigned char *p, size_t n)
+{
+    while (n && !*p) p++, n--;
+    return !n;
+}
+static double now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+/* 40 MiB in pieces of no particular size, in order */
+static void big_write(void)
+{
+    int fd = open("big", O_WRONLY | O_CREAT | O_EXCL, 0640);
+    CHECK(fd >= 0);
+    seed = 1;
+    for (uint64_t off = 0, n; off < BIG; off += n) {
+        n = 1 + rnd(300000);
+        if (n > BIG - off) n = BIG - off;
+        fill(buf, off, n, 7);
+        CHECK(write(fd, buf, n) == (ssize_t)n);
+    }
+    CHECK(!fsync(fd) && !close(fd));
+}
+static void big_check(void)
+{
+    struct stat st;
+    int fd = open("big", O_RDONLY);
+    CHECK(fd >= 0 && !fstat(fd, &st) && st.st_size == BIG && st.st_mode == (S_IFREG | 0640) && st.st_blocks == BIG / 512);
+    for (uint64_t off = 0; off < BIG && failed < 20; off += BUF) CHECK(read(fd, buf, BUF) == BUF && same(buf, off, BUF, 7));
+    CHECK(read(fd, buf, BUF) == 0);
+    seed = 2;
+    for (int i = 0; i < 300; i++) { /* and here and there */
+        uint64_t off = rnd(BIG - 20000), n = 1 + rnd(20000);
+        CHECK(pread(fd, buf, n, (off_t)off) == (ssize_t)n && same(buf, off, n, 7));
+    }
+    CHECK(!close(fd));
+}
+
+/* a file written, cut and grown at random; what it should be is worked out beside it. With fd -1 only that */
+static uint64_t mess(int fd)
+{
+    uint64_t size = 0;
+    seed = 3;
+    memset(shadow, 0, SHADOW);
+    for (int i = 0; i < 1500; i++) {
+        uint32_t what = rnd(20), off = rnd(SHADOW - 100000), n = 1 + (rnd(4) ? rnd(9000) : rnd(100000));
+        if (what == 0) { /* cut, or grown, to a size of its own */
+            if (off < size) memset(shadow + off, 0, size - off);
+            size = off;
+            if (fd >= 0) CHECK(!ftruncate(fd, off));
+        } else if (what == 1) {
+            if (fd >= 0) CHECK(!fsync(fd));
+        } else {
+            if (what > 12 && size < SHADOW - 100000) off = (uint32_t)size; /* at its end */
+            if (what == 2) off &= ~4095u, n = 8192;
+            fill(shadow + off, off, n, (uint32_t)i);
+            if (fd >= 0) CHECK(pwrite(fd, shadow + off, n, off) == (ssize_t)n);
+            if (off + n > size) size = off + n;
+        }
+        if (fd >= 0 && size && rnd(8) == 0) {
+            uint32_t at = rnd((uint32_t)size), k = rnd(50000);
+            if (k > size - at) k = (uint32_t)size - at;
+            CHECK(pread(fd, buf, k, at) == (ssize_t)k && !memcmp(buf, shadow + at, k));
+        } else if (fd < 0 && size && rnd(8) == 0)
+            rnd((uint32_t)size), rnd(50000);
+    }
+    return size;
+}
+static void mess_check(uint64_t size)
+{
+    struct stat st;
+    int fd = open("mess", O_RDONLY);
+    CHECK(fd >= 0 && !fstat(fd, &st) && (uint64_t)st.st_size == size);
+    for (uint64_t off = 0, n; off < size; off += n) {
+        n = size - off < BUF ? size - off : BUF;
+        CHECK(pread(fd, buf, n, (off_t)off) == (ssize_t)n && !memcmp(buf, shadow + off, n));
+    }
+    CHECK(!close(fd));
+}
+
+/* a gigabyte with three words in it */
+static void sparse(int make)
+{
+    const uint64_t at[] = {5, 300u << 20, (1u << 30) - 4};
+    struct stat st;
+    int fd = open("sparse", make ? O_RDWR | O_CREAT | O_EXCL : O_RDONLY, 0600);
+    CHECK(fd >= 0);
+    for (int i = 0; i < 3 && make; i++) CHECK(pwrite(fd, "word", 4, (off_t)at[i]) == 4);
+    if (make) CHECK(!fsync(fd));
+    CHECK(!fstat(fd, &st) && st.st_size == 1 << 30 && st.st_blocks == 3 * 8);
+    for (int i = 0; i < 3; i++) {
+        uint64_t from = at[i] > 100000 ? at[i] - 100000 : 0;
+        ssize_t n = pread(fd, buf, 200000, (off_t)from), o = (ssize_t)(at[i] - from);
+        CHECK(n >= o + 4 && zeroes(buf, (size_t)o) && !memcmp(buf + o, "word", 4) && zeroes(buf + o + 4, (size_t)(n - o - 4)));
+    }
+    CHECK(!close(fd));
+}
+
+/* many small files in directories; then a third of them goes and a fifth gets another name */
+static void small_name(char *s, int i, int renamed)
+{
+    char pad[230];
+    memset(pad, 'a' + i % 26, sizeof pad);
+    sprintf(s, "small/%d/%s%.*s\xc3\xa9%d", i % 7, renamed ? "new-" : "", i % 50 ? i % 13 : (int)sizeof pad, pad, i);
+}
+static void small_make(void)
+{
+    char a[300], b[300];
+    CHECK(!mkdir("small", 0755));
+    for (int i = 0; i < 7; i++) sprintf(a, "small/%d", i), CHECK(!mkdir(a, 0700 + i));
+    for (int i = 0; i < SMALL; i++) {
+        small_name(a, i, 0);
+        int fd = open(a, O_WRONLY | O_CREAT | O_EXCL, 0600 + i % 64), n = i * 37 % 9000;
+        fill(buf, 0, (size_t)n, (uint32_t)i);
+        CHECK(fd >= 0 && write(fd, buf, (size_t)n) == n && !close(fd));
+    }
+    for (int i = 0; i < SMALL; i++) {
+        small_name(a, i, 0), small_name(b, i, 1);
+        if (i % 3 == 0) CHECK(!unlink(a));
+        else if (i % 5 == 0) CHECK(!rename(a, b));
+    }
+    CHECK(!symlink("7/nowhere/at all", "small/sym") && !link("big", "small/again") && !mkdir("small/6/in", 0755) && !rename("small/6/in", "small/0/out"));
+    struct timespec t[2] = {{1000000000, 0}, {1234567890, 987654321}};
+    CHECK(!mkfifo("small/pipe", 0600) || errno);
+    unlink("small/pipe");
+    CHECK(!utimensat(AT_FDCWD, "small/1", t, 0) && !chmod("small/2", 0711));
+}
+static void small_check(int clear)
+{
+    char a[300];
+    struct stat st;
+    int left = 0, found = 0;
+    for (int i = 0; i < SMALL; i++) {
+        int n = i * 37 % 9000;
+        if (i % 3 == 0) {
+            small_name(a, i, 0);
+            CHECK(stat(a, &st) == -1 && errno == ENOENT);
+            continue;
+        }
+        left++, small_name(a, i, i % 5 == 0);
+        int fd = open(a, O_RDONLY);
+        CHECK(fd >= 0 && !fstat(fd, &st) && st.st_size == n && st.st_mode == (mode_t)(S_IFREG | (0600 + i % 64)) && st.st_nlink == 1);
+        CHECK(read(fd, buf, BUF) == n && same(buf, 0, (size_t)n, (uint32_t)i) && !close(fd));
+    }
+    for (int i = 0; i < 7; i++) {
+        sprintf(a, "small/%d", i);
+        DIR *d = opendir(a);
+        CHECK(d && !stat(a, &st) && st.st_mode == (mode_t)(S_IFDIR | (i == 2 ? 0711 : 0700 + i)));
+        for (struct dirent *e; d && (e = readdir(d));) found += e->d_name[0] != '.' && e->d_type == DT_REG;
+        if (d) closedir(d);
+    }
+    CHECK(found == left);
+    CHECK(readlink("small/sym", (char *)buf, 100) == 16 && !memcmp(buf, "7/nowhere/at all", 16));
+    CHECK(!stat("big", &st) && st.st_nlink == 2);
+    ino_t ino = st.st_ino;
+    CHECK(!stat("small/again", &st) && st.st_ino == ino && !stat("small/1", &st) && st.st_mtim.tv_sec == 1234567890 && st.st_mtim.tv_nsec == 987654321);
+    CHECK(!stat("small/0/out", &st) && S_ISDIR(st.st_mode));
+    if (!clear) return;
+    for (int i = 0; i < SMALL; i++)
+        if (i % 3) small_name(a, i, i % 5 == 0), CHECK(!unlink(a));
+    CHECK(!rmdir("small/0/out") && !unlink("small/sym") && !unlink("small/again"));
+    for (int i = 0; i < 7; i++) sprintf(a, "small/%d", i), CHECK(!rmdir(a));
+    CHECK(!rmdir("small"));
+}
+
+/* several threads that each replace a file again and again, the way a program that cares does; a reader sees one whole version or another */
+static void *writer(void *arg)
+{
+    int me = (int)(intptr_t)arg;
+    static _Thread_local unsigned char b[70000], c[70000];
+    char tmp[32], name[32];
+    sprintf(tmp, "w%d.tmp", me), sprintf(name, "w%d", me);
+    for (int i = 0; i < ROUNDS; i++) {
+        size_t n = (size_t)(1000 + i * 1500 + me);
+        int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        fill(b, 0, n, (uint32_t)i);
+        CHECK(fd >= 0 && write(fd, b, n) == (ssize_t)n && !fsync(fd) && !close(fd) && !rename(tmp, name));
+        sprintf(tmp, "w%d", (me + 1) % WRITERS); /* the neighbour's */
+        if ((fd = open(tmp, O_RDONLY)) >= 0) {
+            ssize_t r = read(fd, c, sizeof c);
+            int round = (int)((r - 1000) / 1500);
+            CHECK(r == 1000 + round * 1500 + (me + 1) % WRITERS && same(c, 0, (size_t)r, (uint32_t)round) && !close(fd));
+        }
+        sprintf(tmp, "w%d.tmp", me);
+    }
+    return NULL;
+}
+
+static uint64_t space(void) /* free, in KiB */
+{
+    struct statvfs s;
+    CHECK(!statvfs(".", &s));
+    return s.f_bavail * (s.f_frsize / 1024);
+}
+static void full(void) /* until there is no more; what is there stays right, and room given up can be used again */
+{
+    uint64_t before = space(), sizes[2] = {0, 0};
+    for (int round = 0; round < 2; round++) {
+        int fd = open("full", O_RDWR | O_CREAT | O_EXCL, 0600);
+        ssize_t r;
+        CHECK(fd >= 0);
+        fill(buf, 0, BUF, 99);
+        while ((r = write(fd, buf, BUF)) > 0) sizes[round] += (uint64_t)r;
+        CHECK(r == -1 && errno == ENOSPC && !fsync(fd));
+        CHECK(sizes[round] / 1024 + 20480 > before && space() < 8192);
+        int fd2 = open("more", O_WRONLY | O_CREAT, 0600);
+        CHECK(fd2 >= 0 && write(fd2, buf, BUF) < BUF && !close(fd2) && !unlink("more")); /* (there may be some room yet, but not that much) */
+        for (uint64_t off = 0; off < sizes[round]; off += (uint64_t)r) {
+            r = pread(fd, buf, BUF, (off_t)off);
+            CHECK(r > 0 && same(buf, 0, (size_t)r, 99));
+            if (r <= 0) break;
+        }
+        CHECK(!close(fd) && !unlink("full"));
+    }
+    sync();
+    CHECK(space() + 20480 > before);
+}
+
+int main(int argc, char **argv)
+{
+    struct stat st;
+    int fd;
+    if (argc < 2 || chdir(argv[1]) || !(shadow = malloc(SHADOW))) {
+        printf("disk: no directory to work in\n");
+        return 2;
+    }
+    umask(0);
+    double t0 = now();
+    if (!stat("kept", &st)) {
+        double t1 = now();
+        big_check();
+        double t2 = now();
+        sparse(0), mess_check(mess(-1)), small_check(1);
+        for (int i = 0; i < WRITERS; i++) {
+            char name[32];
+            size_t n = (size_t)(1000 + (ROUNDS - 1) * 1500 + i);
+            sprintf(name, "w%d", i);
+            CHECK((fd = open(name, O_RDONLY)) >= 0 && read(fd, buf, BUF) == (ssize_t)n && same(buf, 0, n, ROUNDS - 1) && !close(fd) && !unlink(name));
+        }
+        CHECK(!unlink("big") && !unlink("sparse") && !unlink("mess") && !unlink("kept"));
+        sync();
+        if (!failed) printf("disk: ok, all as it was left (%d MiB read in %.0f ms)\n", BIG >> 20, (t2 - t1) * 1000);
+        return failed ? 1 : 0;
+    }
+    big_write();
+    double t1 = now();
+    big_check(), sparse(1);
+    CHECK((fd = open("mess", O_RDWR | O_CREAT | O_EXCL, 0600)) >= 0);
+    uint64_t size = mess(fd);
+    CHECK(!close(fd));
+    mess_check(size);
+    small_make(), small_check(0);
+    pthread_t t[WRITERS];
+    for (int i = 0; i < WRITERS; i++) CHECK(!pthread_create(&t[i], NULL, writer, (void *)(intptr_t)i));
+    for (int i = 0; i < WRITERS; i++) CHECK(!pthread_join(t[i], NULL));
+    full();
+    big_check(), mess_check(size), small_check(0);
+    CHECK(rename("big", "/tmp/big") == -1 && errno == EXDEV && link("big", "/tmp/big") == -1 && errno == EXDEV);
+    CHECK((fd = open("kept", O_WRONLY | O_CREAT, 0600)) >= 0 && !fsync(fd) && !close(fd));
+    if (!failed) printf("disk: ok, left for the next start (%d MiB written in %.0f ms, all in %.1f s)\n", BIG >> 20, (t1 - t0) * 1000, now() - t0);
+    return failed ? 1 : 0;
+}

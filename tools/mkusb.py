@@ -63,6 +63,18 @@ def guid(text):  # a GUID from a name
     h[8] = h[8] & 0x3f | 0x80
     return bytes(h)
 
+def gpt(total, parts):  # what goes at the start and in the last 33 sectors of a disk of `total`; parts: (type, what its GUID is made from, name, first, last)
+    entries = b"".join(t + guid(g) + struct.pack("<QQQ", first, last, 0) + n.encode("utf-16le").ljust(72, b"\0") for t, g, n, first, last in parts)
+    entries = entries.ljust(128 * 128, b"\0")
+    def header(me, other, table):
+        h = struct.pack("<8sIIIIQQQQ16sQIII", b"EFI PART", 0x10000, 92, 0, 0, me, other, 34, total - 34, guid("micros disk"), table, 128, 128,
+                        zlib.crc32(entries) & 0xffffffff)
+        return (h[:16] + struct.pack("<I", zlib.crc32(h) & 0xffffffff) + h[20:]).ljust(SEC, b"\0")
+    mbr = bytearray(SEC)  # the protective MBR: one entry over the whole disk, so older tools see it as taken
+    mbr[446:462] = struct.pack("<BBBBBBBBII", 0, 0, 2, 0, 0xee, 0xff, 0xff, 0xff, 1, min(total - 1, 0xffffffff))
+    mbr[510:] = b"\x55\xaa"
+    return bytes(mbr) + header(1, total - 1, 2) + entries, entries + header(total - 1, 1, total - 33)
+
 def main(a):
     out, mib, tree = a[0], 64, {}
     a = a[1:]
@@ -77,21 +89,13 @@ def main(a):
     last = (total - 33) // 2048 * 2048 - 1  # the partition ends on a MiB; 33 sectors of backup table and header come after
     fat = volume(tree, last - START + 1, START)
     esp = bytes.fromhex("28732ac11ff8d211ba4b00a0c93ec93b")  # C12A7328-F81F-11D2-BA4B-00A0C93EC93B, as GPT stores it
-    entry = esp + guid("micros esp") + struct.pack("<QQQ", START, last, 0) + "micros".encode("utf-16le").ljust(72, b"\0")
-    entries = entry.ljust(128 * 128, b"\0")
-    def header(me, other, table):
-        h = struct.pack("<8sIIIIQQQQ16sQIII", b"EFI PART", 0x10000, 92, 0, 0, me, other, 34, total - 34, guid("micros disk"), table, 128, 128,
-                        zlib.crc32(entries) & 0xffffffff)
-        return (h[:16] + struct.pack("<I", zlib.crc32(h) & 0xffffffff) + h[20:]).ljust(SEC, b"\0")
-    mbr = bytearray(SEC)  # the protective MBR: one entry over the whole disk, so older tools see it as taken
-    mbr[446:462] = struct.pack("<BBBBBBBBII", 0, 0, 2, 0, 0xee, 0xff, 0xff, 0xff, 1, min(total - 1, 0xffffffff))
-    mbr[510:] = b"\x55\xaa"
+    head, tail = gpt(total, [(esp, "micros esp", "micros", START, last)])
     with open(out, "wb") as f:
-        f.write(mbr + header(1, total - 1, 2) + entries)
+        f.write(head)
         f.seek(START * SEC)
         f.write(fat)
         f.seek((total - 33) * SEC)
-        f.write(entries + header(total - 1, 1, total - 33))
+        f.write(tail)
 
 if __name__ == "__main__":
     main(sys.argv[1:])

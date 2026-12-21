@@ -57,7 +57,7 @@ long futex(Thread *t, uint64_t addr, uint64_t op, uint64_t val, uint64_t arg, ui
 {
     enum { WAIT = 0, WAKE = 1, REQUEUE = 3, CMP_REQUEUE = 4, WAIT_BITSET = 9, WAKE_BITSET = 10 };
     Space *s = t->proc->space;
-    unsigned cmd = op & 0x7f; /* without "private", which they all are, and the choice of clock, of which there is one */
+    unsigned cmd = op & 0x7f; /* without "private", which they all are, and the choice of clock */
     uint64_t ts[2], deadline = 0, f;
     uint32_t now;
     long r;
@@ -68,7 +68,10 @@ long futex(Thread *t, uint64_t addr, uint64_t op, uint64_t val, uint64_t arg, ui
         if (cmd == WAIT) val3 = ~0u;
         if (!(uint32_t)val3) return -EINVAL;
         if (arg && copy_in(ts, arg, 16)) return -EFAULT;
-        if (arg) deadline = MAX(ts[0] * 1000000000 + ts[1] + (cmd == WAIT ? now_ns() : 0), 1); /* WAIT's is from now, the other's a time */
+        if (arg) { /* WAIT's is from now, the other's a time by one clock or the other */
+            uint64_t ns = ts[0] * 1000000000 + ts[1], base = op & 0x100 ? wall_base : 0;
+            deadline = MAX(cmd == WAIT ? ns + now_ns() : ns > base ? ns - base : 0, 1);
+        }
         Waiter w = {.space = s, .addr = addr, .bits = (uint32_t)val3};
         f = spin_lock(&lock);
         r = copy_in(&now, addr, 4); /* read under the lock a waker takes after it has changed the word */

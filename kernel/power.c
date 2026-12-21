@@ -49,6 +49,7 @@ static void stop_the_rest(void)
 }
 void poweroff(void)
 {
+    fs_sync();
     kprintf("power: off\n");
     stop_the_rest();
     if (can_off) {
@@ -61,6 +62,7 @@ void poweroff(void)
 }
 void reboot(void)
 {
+    fs_sync();
     kprintf("power: starting again\n");
     stop_the_rest();
     if (reset_reg) { /* the way the board names */

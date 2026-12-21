@@ -71,6 +71,7 @@ size_t strlen(const char *s);
 int strcmp(const char *a, const char *b);
 int strncmp(const char *a, const char *b, size_t n);
 size_t strlcpy(char *d, const char *s, size_t n);
+uint32_t crc32(uint32_t crc, const void *p, size_t n); /* zip's: 0 to start with, or what the bytes before gave */
 
 /* printk.c: the console (serial and framebuffer) */
 [[gnu::format(printf, 1, 2)]] void kprintf(const char *fmt, ...);
@@ -260,6 +261,8 @@ void ioapic_route(uint8_t isa_irq, int vec, uint32_t apic_id);
 void time_init(void);
 uint64_t now_ns(void); /* monotonic, since boot (0 until time_init) */
 uint64_t ns_to_tsc(uint64_t ns); /* the counter's value at that time */
+uint64_t wall_ns(void); /* since 1970, by the machine's clock; since boot, if that says nothing */
+extern uint64_t wall_base; /* when the machine started, by that clock */
 void udelay(uint64_t us);
 extern uint64_t tsc_hz, tsc_boot;
 
@@ -320,6 +323,11 @@ typedef struct {
     bool held;
     WaitQ wait;
 } Mutex; /* a lock that can be held across a sleep or a long copy; not for interrupt handlers */
+typedef struct {
+    Spin lock;
+    int held, writers; /* readers that have it, or -1: a writer; writers that wait, which go before new readers */
+    WaitQ wait;
+} RwLock; /* the same, for one writer or any number of readers */
 void sched_init(void);
 void sched_init_cpu(Cpu *c); /* on c: what is running becomes its idle thread */
 Thread *thread_spawn(void (*fn)(void *), void *arg, const char *name, int cpu); /* cpu -1: the next one round */
@@ -329,6 +337,8 @@ void thread_start(Thread *t);
 void thread_drop(Thread *t); /* one that thread_create made and nobody started */
 void mutex_lock(Mutex *m);
 void mutex_unlock(Mutex *m);
+void rw_lock(RwLock *l, bool write);
+void rw_unlock(RwLock *l);
 void thread_leave_user(void); /* the running thread is done with its process: a kernel thread again, on the kernel's tables */
 void thread_join(Thread *t); /* waits for it and frees it: every thread is joined exactly once */
 [[noreturn]] void thread_exit(void);
@@ -380,10 +390,13 @@ typedef struct Blk {
     uint64_t nblocks;
     uint32_t block_size;
     int (*rw)(struct Blk *b, uint64_t lba, uint32_t n, void *buf, bool write); /* buf: direct-map memory; 0 or -1 */
+    int (*pages)(struct Blk *b, uint64_t lba, const uint64_t *pa, uint32_t n, bool write); /* n whole pages of memory, wherever each is; the list lies inside one page */
+    int (*flush)(struct Blk *b); /* what has been written stays written if the power goes */
     void *dev;
     struct Blk *next;
 } Blk;
 extern Blk *blks;
+Blk *parts_find(void); /* part.c: the partitions of every disk that has a table (GPT), and the disks that have none, as a list of their own */
 void nvme_init(void);
 void nvme_shutdown(void); /* the controllers told that the power is about to go */
 
@@ -483,6 +496,7 @@ struct File {
 };
 #define PATH_MAX 4096 /* a path's length, with its NUL */
 void fs_init(void);
+void fs_sync(void); /* before the machine stops: what the disks do not have yet */
 Node *fs_exec(Proc *p, const char *path, long *err); /* the program a path names, for p; or null and why not */
 long node_read(Node *n, void *buf, uint64_t len, uint64_t off); /* a regular file's contents into kernel memory */
 void node_put(Node *n);

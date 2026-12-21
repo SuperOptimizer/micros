@@ -1,0 +1,97 @@
+/* What the file tree (fs.c), file contents on a disk (cache.c) and the volumes (mfs.c) know of each other. */
+#ifndef FS_H
+#define FS_H
+#include "k.h"
+
+enum { S_IFMT = 0170000, S_IFIFO = 0010000, S_IFCHR = 0020000, S_IFDIR = 0040000, S_IFREG = 0100000, S_IFLNK = 0120000, NAME_MAX = 255 };
+#define FILE_MAX (1ull << 40)
+#define TYPE(n) ((n)->mode & S_IFMT)
+
+typedef struct Vol Vol;
+typedef struct Ent {
+    struct Ent *next, *prev, *hnext;
+    Node *node;
+    uint64_t seq; /* its place in the directory: a reader that comes back for more goes on after the last it saw */
+    uint8_t len;
+    char name[];
+} Ent;
+typedef struct {
+    uint64_t at, disk, count; /* `count` blocks of the file from block `at` on are at `disk` */
+} Ext;
+struct Node {
+    uint32_t mode, nlink; /* stat(2)'s; a directory's nlink is 0 once it has been removed */
+    uint64_t ino, size, mtime, rdev;
+    atomic_int refs; /* names in the tree, open files, working directories */
+    RwLock lock;     /* a file's contents and size */
+    /* a file in memory */
+    const uint8_t *ro;       /* contents that are not ours to change (the initrd's), until the first write */
+    uint64_t *pages, npages; /* ours otherwise: a physical page each, 0 where nothing has been written */
+    char *link;              /* a symbolic link: where it points, `size` bytes */
+    /* a directory (tree) */
+    Node *parent; /* the one it is in */
+    Ent *ents, *last, **hash; /* in the order they came; and, once there are many, by name */
+    uint32_t nents, nhash;
+    uint64_t seq;
+    /* on a volume */
+    Vol *vol;             /* or null: only in memory */
+    Node *vnext, **vprev; /* everything on the volume (vol->lock) */
+    Ext *ext;             /* where its blocks are, by `at`; changed with both `lock` and vol->lock held */
+    uint32_t next, cext;
+    uint64_t nmapped, dsize; /* blocks in all of them; the size the disk has been told, which counts only what has been written there */
+    uint32_t dirty, ndirty;  /* cache.c: its pages that the disk does not have yet */
+    Node *dnext, *dprev;
+    uint64_t ra; /* where a read would go on from the last one */
+};
+
+/* fs.c */
+extern Mutex tree; /* every directory's entries, and nlink and parent of every node */
+Node *node_new(uint32_t mode, Vol *v);
+Ent *ent_new(const char *name, size_t len);
+Ent *ent_find(Node *dir, const char *name, size_t len);
+void ent_attach(Node *dir, Ent *e, Node *n);
+void ent_remove(Node *dir, Ent *e);
+const char *fs_mount(const char *name, const char *other, Node *root); /* a volume's root into "/", under the first of the names that is free: which */
+
+/* cache.c: files on volumes. All but the last three: n->lock held for writing. */
+void cache_init(void);
+long file_flush(Node *n, bool attrs); /* what the disk does not have yet is written there; attrs: also what stat says, if that is all */
+long file_truncate(Node *n, uint64_t size);
+void file_drop(Node *n); /* n is going: so do its pages */
+long file_read(Node *n, uint64_t buf, uint64_t len, uint64_t off, bool user);
+long file_write(Node *n, uint64_t buf, uint64_t len, uint64_t off, bool user);
+void disks_sync(void); /* everything on every volume, for good */
+void disk_stir(bool now); /* there is something to write: in a few seconds, or now */
+
+/* mfs.c */
+struct Vol {
+    Vol *next;
+    Blk *b;
+    char name[48], label[NAME_MAX + 1]; /* its disk's; and what it is called in "/" */
+    uint64_t dev, nblocks;
+    Node *root;
+    bool loading;
+    atomic_bool failed; /* the disk did not do as it was told: nothing more is written */
+    atomic_bool wrote;  /* data has gone to the disk since it was last told to make everything last */
+    atomic_long nfree, promised; /* blocks nobody has; of them, those that pages waiting to be written will need */
+    uint64_t margin;             /* free blocks that files do not get: the log's */
+    Mutex commit;                /* one at a time; before `tree` and `lock` */
+    Mutex lock;                  /* the rest of this. The order: a node's lock, tree, this one, cache.c's */
+    struct VolPrivate *p;
+    Node *nodes;
+    uint64_t next_ino;
+};
+extern Vol *vols;
+void vols_mount(void);
+long vol_commit(Vol *v); /* all that was logged is on the disk when it returns, with the data it speaks of */
+bool vol_check(Vol *v);  /* everything written; does what is free add up to all that is nobody's? */
+bool vol_frees(Vol *v);  /* blocks are about to become free: vol_commit would do it */
+uint64_t vol_alloc(Vol *v, uint64_t goal, uint64_t want, uint64_t *got); /* lock held: a run of up to `want` free blocks, at goal if it can be; 0: none */
+void vol_node(Vol *v, Node *n);      /* a new one of v's */
+void vol_node_gone(Node *n);         /* its last reference went */
+uint64_t map_find(Node *n, uint64_t at, uint64_t *run); /* where block `at` is, or 0 for nowhere, and for how many blocks that goes on */
+bool map_put(Node *n, uint64_t at, uint64_t disk, uint64_t count); /* lock held, as for the rest: logged as well */
+void map_cut(Node *n, uint64_t at);
+void log_inode(Node *n);
+void log_target(Node *n);
+void log_name(Node *dir, Ent *e, bool gone); /* takes the lock itself, being called with `tree` */
+#endif

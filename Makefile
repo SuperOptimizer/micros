@@ -3,6 +3,7 @@
 #   make            build/esp/EFI/BOOT/BOOTX64.EFI: the loader with the kernel inside, the one file a machine boots
 #   make run        boot it in QEMU (serial on stdio; CMDLINE="..." for the kernel's command line)
 #   make test       boot it with `test`: the kernel's self tests, then QEMU exits with their result
+#   make crashtest  a disk as the power going at any moment could leave it, again and again (tests/crash.py)
 #   make where A="ffffffff80001234 ..."   a panic's addresses as functions and lines
 CC  := clang
 LD  := ld.lld
@@ -62,7 +63,7 @@ $(B)/root/bin/%: $(B)/obj/%.o
 	$(LD) -static -e _start -o $@ $<
 $(B)/root/bin/%: tests/glibc/%.c
 	@mkdir -p $(@D)
-	$(HOSTCC) -static -O2 -Wall -Wextra -o $@ $< -lm
+	$(HOSTCC) -static -O2 -Wall -Wextra -o $@ $< -lm -pthread
 $(B)/initrd.tar: $(UPROGS) tests/root $(wildcard tests/root/* tests/root/*/*) $(ROOT)
 	cp -a tests/root/. $(if $(ROOT),$(ROOT)/.) $(B)/root/
 	tar --format=ustar --owner=0 --group=0 -C $(B)/root -cf $@ .
@@ -75,15 +76,29 @@ $(B)/vars.fd:
 $(B)/disk.img: tools/mkdisk.py
 	@mkdir -p $(@D)
 	python3 tools/mkdisk.py $@
+$(B)/vol.img: # a volume of its own, /disk, for `make run`: what is put there stays
+	@mkdir -p $(@D)
+	python3 tools/mfs.py image $@ 1024
+$(B)/testvol.img: tests/root tools/mfs.py FORCE # and one for the tests, /test, new each time
+	@mkdir -p $(@D)
+	python3 tools/mfs.py image $@ 160 --label test
+	python3 tools/mfs.py put $@ tests/root/etc /
+VOL = $(B)/vol.img
 QEMU = qemu-system-x86_64 -machine q35 -cpu $(CPU) -smp $(SMP) -m $(MEM) -net none -no-reboot \
        -drive if=pflash,format=raw,readonly=on,file=$(OVMF)/OVMF_CODE_4M.fd -drive if=pflash,format=raw,file=$(B)/vars.fd \
        -drive format=raw,file=fat:rw:$(B)/esp \
        -drive file=$(B)/disk.img,format=raw,if=none,id=nvm0 -device nvme,serial=micros0,drive=nvm0 \
+       -drive file=$(VOL),format=raw,if=none,id=nvm1 -device nvme,serial=micros1,drive=nvm1 \
        -device isa-debug-exit,iobase=0xf4,iosize=4 -serial stdio
-run: $(EFI) $(B)/vars.fd $(B)/disk.img
+run: $(EFI) $(B)/vars.fd $(B)/disk.img $(B)/vol.img
 	$(QEMU) -display none -fw_cfg name=opt/micros/cmdline,string="$(CMDLINE) "
-test: $(EFI) $(B)/vars.fd $(B)/disk.img
-	sh tests/run.sh '$(QEMU)' $(B)
+test: VOL = $(B)/testvol.img
+test: $(EFI) $(B)/vars.fd $(B)/disk.img $(B)/testvol.img
+	sh tests/run.sh '$(QEMU)' $(B) $(VOL)
+
+# The power goes, hundreds of times, while a volume is written to: SEED= STEPS= CUTS=
+crashtest: $(EFI)
+	python3 tests/crash.py $(B) $(OVMF) "$(SEED)" $(or $(STEPS),400) $(or $(CUTS),500)
 
 # A machine. `make usb` makes build/micros.img: write it to a USB stick whole (dd of=/dev/sdX bs=1M, or any image
 # writer) and start the machine from the stick, with Secure Boot off. Its command line is the file boot/cmdline.txt,
@@ -114,5 +129,5 @@ where: $(B)/kernel.elf
 	llvm-addr2line -f -p -e $< $(A)
 clean:
 	rm -rf $(B)
-.PHONY: all run test usb usbtest linuxtest where clean FORCE
+.PHONY: all run test crashtest usb usbtest linuxtest where clean FORCE
 -include $(KOBJ:.o=.d) $(B)/boot/loader.d

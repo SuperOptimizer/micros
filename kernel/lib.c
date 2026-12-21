@@ -55,3 +55,28 @@ size_t strlcpy(char *d, const char *s, size_t n)
     }
     return l;
 }
+
+uint32_t crc32(uint32_t crc, const void *p, size_t n) /* eight bytes at a time, by tables made at the first call */
+{
+    static uint32_t t[8][256];
+    static atomic_bool made;
+    const uint8_t *s = p;
+    if (!atomic_load(&made)) { /* (two that make them at once write the same) */
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++) c = c >> 1 ^ (c & 1 ? 0xedb88320 : 0);
+            t[0][i] = c;
+        }
+        for (int k = 1; k < 8; k++)
+            for (int i = 0; i < 256; i++) t[k][i] = t[k - 1][i] >> 8 ^ t[0][t[k - 1][i] & 255];
+        atomic_store(&made, true);
+    }
+    crc = ~crc;
+    for (; n >= 8; n -= 8, s += 8) {
+        uint32_t a, b;
+        memcpy(&a, s, 4), memcpy(&b, s + 4, 4), a ^= crc;
+        crc = t[7][a & 255] ^ t[6][a >> 8 & 255] ^ t[5][a >> 16 & 255] ^ t[4][a >> 24] ^ t[3][b & 255] ^ t[2][b >> 8 & 255] ^ t[1][b >> 16 & 255] ^ t[0][b >> 24];
+    }
+    while (n--) crc = crc >> 8 ^ t[0][(crc ^ *s++) & 255];
+    return ~crc;
+}

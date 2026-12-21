@@ -345,6 +345,27 @@ void mutex_unlock(Mutex *m)
     spin_unlock(&m->lock, f);
 }
 
+void rw_lock(RwLock *l, bool write)
+{
+    uint64_t f = spin_lock(&l->lock);
+    if (write) {
+        l->writers++;
+        while (l->held) wq_sleep(&l->wait, &l->lock);
+        l->writers--, l->held = -1;
+    } else {
+        while (l->held < 0 || l->writers) wq_sleep(&l->wait, &l->lock);
+        l->held++;
+    }
+    spin_unlock(&l->lock, f);
+}
+void rw_unlock(RwLock *l)
+{
+    uint64_t f = spin_lock(&l->lock);
+    l->held = l->held < 0 ? 0 : l->held - 1;
+    if (!l->held) wq_wake(&l->wait, ALL);
+    spin_unlock(&l->lock, f);
+}
+
 static void timer_irq(Frame *, void *)
 {
     Cpu *c = this_cpu();

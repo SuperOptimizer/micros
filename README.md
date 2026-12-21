@@ -2,15 +2,16 @@
 
 A micro operating system for our Vesuvius work: a kernel, drivers and loader written from scratch for the machines we
 train on, and for nothing else. No legacy hardware, no general-purpose compromises: x86-64-v3 processors, UEFI, ACPI, PCI
-Express, NVMe, the network card of the first machine, and (to come) TCP, the file system and the GPUs that nwc and
-mega need.
+Express, NVMe with a file system on it, the network card of the first machine with TCP over it, and (to come) the GPUs
+that nwc and mega need.
 
     make            # build/esp/EFI/BOOT/BOOTX64.EFI: the loader with the kernel inside, the one file a machine boots
     make run        # boot it in QEMU; CMDLINE="memmap" etc. for the kernel's command line; SMP=8 MEM=6G CPU=...
     make run CMDLINE="init=glibc"         # ... and run a program from the initrd once it is up
     make run CMDLINE="init=/init.sh" ROOT=dir   # ... with the files under dir added to the initrd
     microemu -smp 4 -initrd build/initrd.tar -append "init=glibc exit" build/kernel.elf   # the same in our own emulator
-    make test       # the kernel's self tests inside QEMU, and a deliberate fault: PASS or FAIL
+    make test       # the kernel's self tests inside QEMU, a restart that must find the files again, and a deliberate fault
+    make crashtest  # the power goes, well over a thousand times, while a volume is written to: PASS or FAIL
     make usb        # build/micros.img: what goes on a USB stick to start a real machine (see "On a real machine")
     make usbtest    # QEMU started from such an image, as a machine would be
     make where A="ffffffff80003476 ..."   # a panic's backtrace as functions and lines
@@ -64,7 +65,15 @@ real machine" is how to try, and what it will and will not do to the machine.
   state, siginfo) and return through `rt_sigreturn`; masks, pending and waiting (`sigsuspend`, `sigtimedwait`); kill to
   a process, a group or one thread; SIGCHLD, SIGPIPE, faults a handler can catch; calls cut short with `EINTR` or made
   again (`SA_RESTART`); `alarm` and the real-time interval timer.
-- **Files:** a tree in memory, filled from the initrd (a tar archive inside the loader, read in place until a file is
+- **Files on disks:** volumes in our own format (`include/mfs.h`), found on any GPT partition, or disk without
+  partitions, by their own mark, and put at `/LABEL`; no other partition is touched, and finding one writes nothing
+  (`mount=off` leaves them alone too). They hold what the tree in memory does, and every call works on them alike.
+  After a power cut a volume is as it was at some moment, never in between: nothing to repair, no check to run. What
+  `fsync`, `fdatasync`, `sync` or `syncfs` returned from is there; the rest follows within some five seconds, and
+  before the kernel turns the machine off. What has been read or waits to be written is kept in up to an eighth of
+  memory (`cache=MiB`). A disk that fails to write is not written to again, and programs get `EIO`. `tools/mfs.py` makes volumes
+  on Linux, checks them and copies files in and out.
+- **Files in memory:** a tree filled from the initrd (a tar archive inside the loader, read in place until a file is
   written): directories, symbolic and hard links, rename, truncate, stat, the `*at` calls; descriptors with dup, fcntl
   and close-on-exec; pipes; `/dev/null`, `zero`, `random`, `tty`; poll and select. Mapping a file gives a private copy
   of it.
@@ -86,17 +95,19 @@ real machine" is how to try, and what it will and will not do to the machine.
   acknowledgements, urgent data, keep-alive of our own (another side's is answered); socket options are accepted and
   ignored.
 
+The clock knows the date, from the machine's real-time clock at boot (taken to be in UTC).
+
 `make test` checks all of that on 1 to 32 processors and 512 MiB to 6 GiB in QEMU; the programs in `tests/glibc` give
 the same answers on Linux. The disk tests read every disk and write only to one that holds `tools/mkdisk.py`'s
-pattern in the very blocks to be written: `make usbtest` runs them beside a disk of noise and checks that not a bit
+pattern in the very blocks to be written; the file system's write only to a volume labelled `test`. `make usbtest` runs them beside a disk of noise and checks that not a bit
 of it changed. Beyond the tests, a static busybox is a usable shell here, typed at or from scripts:
 pipelines, substitutions, redirections, background jobs, traps, ^C (`ROOT=` puts it in the initrd, `init=/bin/sh`
 starts it).
 
 Not there yet: stopping and continuing a process (^Z does nothing), moving a thread to another processor
 (`sched_setaffinity` is accepted and ignored), futexes between processes that do not share an address space, epoll,
-IPv6, sockets within the machine (`AF_UNIX`), name lookup (there is no resolver configuration), `mremap`, `/proc`, a clock that knows the date, a keyboard. Nothing in
-the file tree is on a disk: it is gone at reboot.
+IPv6, sockets within the machine (`AF_UNIX`), name lookup (there is no resolver configuration), `mremap`, `/proc`, a keyboard; shared mappings of
+files, locks on them, special files or pipes with a name on a volume, unmounting one, making one from within. What is not under a volume's name is gone at reboot.
 System calls return through `iretq`; the `sysretq` fast path is not written.
 
 ## On a real machine
@@ -115,9 +126,15 @@ goes wrong the last lines say what: a `panic` comes with registers and a backtra
 addresses into source lines, with the same build). A short press of the power button turns the machine off; holding
 it down does so regardless.
 
-What it does to the machine: nothing that lasts. It writes to no disk (the tests only read one that is not their
-own image), sets no firmware variable and leaves the firmware's settings alone; it does reset each NVMe controller,
+What it does to the machine: nothing that lasts. It writes to no disk that has not been given to it (see below; the
+tests only read one that is not their own image), sets no firmware variable and leaves the firmware's settings alone; it does reset each NVMe controller,
 as any system does when it starts. With the stick out, the machine starts what it started before.
+
+For files that stay, give it a partition, from Linux, on that machine or with the drive in another. All that is on
+that partition goes; if something is there already the first line refuses, and `--force` is how to insist:
+
+    tools/mfs.py mkfs /dev/nvme0n1p4 --label work           # micros will have it as /work
+    tools/mfs.py put /dev/nvme0n1p4 models data.bin /       # files and directories into it; also: ls, get, check
 
 With a cable in the machine's 5 Gb/s port it can also be talked to. Add `netcon=ADDRESS` to `cmdline.txt`, the address
 of another machine on the same network (and `ip=`/`gw=` if that network has no DHCP), and on that machine:
@@ -129,8 +146,7 @@ The first shows the console from the first line of the boot and types what is ty
 (`init=/bin/sh` and a busybox in the initrd make that a shell); `ping MACHINE` from anywhere is answered. This is the
 part that has only ever run against an emulated card: see below for what to expect of it.
 
-What it cannot do there yet: there is no keyboard driver and no file system on a disk.
-Those are "Next".
+What it cannot do there yet: there is no keyboard driver. That is "Next".
 
 ## Not yet verified
 Nothing has run on real hardware: no real firmware has started the loader, and every device the kernel has driven
@@ -164,6 +180,16 @@ DHCP with two renewals, ARP and echo both ways, a machine beyond the gateway, th
 console, a panic's report arriving, frames that must be ignored being ignored, a program's stream and datagram to
 the other machine, and (but for that last) the same with the card's interrupts taken away.
 
+The file system has met emulated disks only. What a power cut can do to it is tried by `make crashtest`: QEMU writes
+down every write and flush while a program takes a small volume through hundreds of steps, and at places all along that
+record the disk is put together as it could have been left, with any part of what was not yet flushed; `tools/mfs.py`,
+which shares no code with the kernel, must find there exactly what the finished steps left. (A kernel with any one of
+its flushes taken out, or that gives freed blocks out too early, fails it.) That believes a drive that says it has flushed, and that
+a drive's sectors are old or new. Damage to a volume's log is noticed by checksum, and the volume is then left alone, except that a
+bad block at the log's very end cannot be told from a power cut; one of the two super blocks can be lost. Files' data has
+no checksum. How fast it is has not been measured where it would mean something, nor has it run with more than 160 MiB,
+or many thousands of files: all names and extents are in memory, and read at boot.
+
 QEMU here is 8.2 without KVM, whose emulated processor has neither x2APIC nor a TSC-deadline timer. Those two paths
 (`apic.c`) run, and the whole test suite passes, on microemu's small machine, under its own processor emulator and
 with KVM inside an emulated machine (microemu's `make nested`). The saved vector state has only been exercised up to
@@ -173,7 +199,7 @@ moved the TSC, a machine check. Of the ways to restart only the first, the regis
 requeue is written and not tested: the C library the tests are linked against does not use it.
 
 ## Layout
-    include/bootinfo.h   the boot protocol, shared with loaders and emulators
+    include/bootinfo.h   the boot protocol, shared with loaders and emulators; mfs.h: the disk format
     boot/                the UEFI loader: efi.h (the part of UEFI it uses), loader.c, blob.S (the kernel inside it);
                          cmdline.txt, the command line a USB stick starts with
     kernel/k.h           one header for the kernel; x86.h: all the inline assembly
@@ -185,8 +211,10 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/proc.c        processes and their threads: clone, exec, exit and wait; sys.c: system calls, and memory's
     kernel/sig.c         signals and alarms; futex.c: what the C library's locks sleep on
     kernel/fs.c          the file tree, descriptors, pipes and the file system calls; initrd.c: the archive it starts as
+    kernel/mfs.c         volumes: the log, free blocks, mounting; cache.c: files' contents on them; part.c: partitions
     kernel/tty.c         the terminal
     kernel/test.c        the self tests; tests/run.sh runs them; tools/mkdisk.py makes their disk
+    tools/mfs.py         volumes from Linux; tests/crash.py: the power cuts (tests/glibc/crash.c is what is interrupted)
     tests/linux.sh       TCP against Linux's: linux.py the Linux end, tests/glibc/peer.c the program here
     tools/mkusb.py       the USB stick's image: a GPT, a FAT32 partition, the two files; tests/usb.sh starts QEMU from it
     tests/user/          programs for the tests with no C library (u.h); tests/glibc/: with the build machine's
@@ -204,6 +232,12 @@ requeue is written and not tested: the C library the tests are linked against do
   (`PROT_NONE`) costs nothing; the stack alone grows on demand. The price: a program that maps far more than it touches
   and counts on never paying for it gets `ENOMEM` here, and fork copies all of the parent's memory there and then. A
   big process starts others with vfork or `posix_spawn`, which copy nothing.
+- **A volume is a log.** All a volume holds besides the files' data is one log of small changes, each with a checksum:
+  read once at boot, in memory from then on, so that opening a file or finding a block never waits for the disk. Data
+  goes to the disk before the records that name it, and freed blocks are used again only once that is on record. When the log
+  has grown to some times what it needs, a new one is written beside it. Blocks get their place when they are
+  written out, not before: a file of gigabytes, written in pieces, lies in few long runs, which is what reading it at the
+  drive's speed takes.
 - **Linux's system calls.** Our tools are static Linux executables already; the same files should run on both.
 - **Pinned threads, no tick.** A thread lives on one processor: a process's threads are dealt round the processors as
   they are made, and stay. A processor running one thread takes no timer interrupts.
@@ -218,8 +252,8 @@ GPUs, xHCI controllers with no keyboard on them, a serial header. So, in order:
 2. Network, the rest of it: the card on the real machine; TCP at speed (delayed acknowledgements, buffers handed up
    and down without a copy, a lock per connection, a queue per processor); what our tools ask for above it (name
    lookup, TLS, HTTP).
-3. Storage above blocks: partitions and a file system; per-processor NVMe queues, a host memory buffer for drives
-   without memory of their own.
+3. Storage at speed: reading ahead without waiting, reading straight into a program's memory past the cache, NVMe queues
+   per processor, a host memory buffer for drives without memory of their own; TRIM; making and unmounting volumes from within.
 4. Our own tools running here, mcc and microbuild first, and what they turn out to ask for (epoll, `/proc`, `mremap`).
 5. GPUs: PCI passthrough of BARs, DMA memory and interrupts to the process that runs nvrm.
-6. xHCI and a keyboard; the real-time clock; the power button by interrupt.
+6. xHCI and a keyboard; the power button by interrupt.

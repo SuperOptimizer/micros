@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""crash.py BUILD_DIR OVMF_DIR [SEED [STEPS [CUTS]]]: the power goes, some hundreds of times.
+
+QEMU writes down every write and every flush its NVMe disk is given (blklogwrites) while tests/glibc/crash.c takes a
+volume through random steps, each made to last by fsync or sync. Then, at places all along that record, the disk is
+put together as it could be had the power gone there: everything up to the last flush, and of what came after it any
+part, by sectors. Each time the volume must add up (tools/mfs.py, which knows the format and not the kernel's code) and hold
+what every finished step left; the step that was under way may be done, or not, or as far as such a step may be. The
+last few of those disks are given to the kernel, which must find on them what mfs.py finds, and pass its own tests there."""
+import io
+import os
+import random
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+here = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(here, "..", "tools"))
+import mfs  # noqa: E402
+
+SEC, MIB = 512, 8  # small, so that room is used again soon
+
+
+def pattern(off, n, salt, cache={}):
+    if not cache:
+        cache[0] = bytes((i * 2654435761 & 0xFFFFFFFF) >> 13 & 255 for i in range(1 << 22))  # more than any file is long
+    return cache[0][off + salt : off + salt + n]
+
+
+class Model:  # the tree as it should be: name -> [contents], None for a directory; two names of a file have the same list
+    def __init__(self):
+        self.t = {}
+
+    def copy(self):
+        m, seen = Model(), {}
+        m.t = {k: v if v is None else seen.setdefault(id(v), [v[0]]) for k, v in self.t.items()}
+        return m
+
+    def step(self, s):
+        op, a, *r = s.split()
+        t, n = self.t, [int(x) if x.isdigit() else x for x in r]
+        if op == "replace":
+            t[a] = [pattern(0, n[0], n[1])]
+        elif op == "rewrite":
+            t[a][0] = pattern(0, n[0], n[1])
+        elif op == "append":
+            f = t.setdefault(a, [b""])
+            f[0] += pattern(len(f[0]), n[0], n[1])
+        elif op == "over":
+            f = t[a]
+            f[0] = f[0][: n[0]] + pattern(n[0], n[1], n[2]) + f[0][n[0] + n[1] :]
+        elif op == "cut":
+            t[a][0] = t[a][0][: n[0]].ljust(n[0], b"\0")
+        elif op in ("unlink", "rmdir"):
+            del t[a]
+        elif op == "mkdir":
+            t[a] = None
+        elif op == "rename":
+            t[n[0]] = t.pop(a)
+        elif op == "link":
+            t[n[0]] = t[a]
+        elif op == "many":
+            for i in range(n[0]):
+                t["%s%d" % (a, i)] = [pattern(0, n[1], n[2] + i)]
+        elif op == "few":
+            for i in range(n[0]):
+                del t["%s%d" % (a, i)]
+
+
+def invent(rnd, steps):
+    m, out, serial, sets = Model(), [], 0, []
+    while len(out) < steps:
+        files = [k for k, v in m.t.items() if v is not None and not k.startswith("m")]
+        dirs = [k for k, v in m.t.items() if v is None]
+        serial += 1
+        new = rnd.choice([d + "/" for d in dirs] + [""] * 3) + "f%d" % serial
+        size = rnd.choice([rnd.randrange(1, 300), rnd.randrange(1, 40000), rnd.randrange(1, 900000)])
+        salt, op = rnd.randrange(1 << 18), rnd.randrange(17)
+        total = sum(len(v[0]) for v in m.t.values() if v)
+        a = rnd.choice(files) if files else None
+        if total > 5 << 20 or len(files) > 60:
+            op = 6
+        if a is None or op < 2:
+            s = "replace %s %d %d" % (new, size, salt)
+        elif op == 2:
+            s = "replace %s %d %d" % (a, size, salt)
+        elif op > 13:
+            s = "rewrite %s %d %d" % (a, size if op == 14 else min(max(len(m.t[a][0]), 1), 1 << 20), salt)
+        elif op < 5:
+            s = "append %s %d %d" % (a if len(m.t[a][0]) < 1 << 20 else new, size, salt)
+        elif op == 5 and len(m.t[a][0]) > 1:
+            at = rnd.randrange(len(m.t[a][0]) - 1)
+            s = "over %s %d %d %d" % (a, at, rnd.randrange(1, min(len(m.t[a][0]) - at, 100000) + 1), salt)
+        elif op == 6:
+            s = "unlink %s" % a
+        elif op == 7:
+            s = "cut %s %d" % (a, rnd.randrange(len(m.t[a][0]) + 9000))
+        elif op == 8 and len(dirs) < 5:
+            s = "mkdir d%d" % serial
+        elif op == 9 and [d for d in dirs if not any(k.startswith(d + "/") for k in m.t)]:
+            s = "rmdir %s" % [d for d in dirs if not any(k.startswith(d + "/") for k in m.t)][0]
+        elif op == 10:
+            s = "rename %s %s" % (a, new)
+        elif op == 11:
+            s = "link %s %s" % (a, new)
+        elif op == 12 and len(sets) < 3:
+            sets.append((serial, rnd.randrange(2, 60)))
+            s = "many m%d- %d %d %d" % (*sets[-1], rnd.randrange(1, 9000), salt)
+        elif op == 13 and sets:
+            s = "few m%d- %d" % sets.pop(0)
+        else:
+            continue
+        m.step(s)
+        out.append(s)
+    return out
+
+
+def mixed(now, old, new):  # every sector as before or as after
+    return len(now) == max(len(old), len(new)) and all(
+        now[i : i + SEC] in (old[i : i + SEC], new[i : i + SEC]) for i in range(0, len(now), SEC))
+
+
+def excused(s, name, now, old, new):  # what a step under way may have made of one of its files
+    op = s.split()[0]
+    if now in (old, new):
+        return True
+    if op == "replace" and name == "tmp" or op == "many":
+        return now == b"" or op == "replace"  # there, and its contents not yet
+    if op == "rewrite":
+        return now == b""
+    if op == "append":
+        return now == b"" and old is None
+    return op == "over" and now is not None and mixed(now, old, new)
+
+
+def compare(v, before, after, s):  # None, or what is wrong
+    tree = {}
+    for p, f in v.tree():
+        tree[p[1:]] = "dir" if f.isdir() else v.data(p)
+    for k in ("steps", "mark"):
+        if len(tree.pop(k, b"")) == 0:
+            return "%s is gone" % k
+    flat = [{k: "dir" if c is None else c[0] for k, c in m.t.items()} for m in (before, after)]
+    for k in set(tree) | set(flat[0]) | set(flat[1]):
+        now, old, new = tree.get(k), flat[0].get(k), flat[1].get(k)
+        if now == old == new:
+            continue
+        if old == new and not (k == "tmp" and s and s.startswith("replace")):
+            return "%s is not as finished steps left it: %s, not %s" % (k, *("absent" if x is None else "%d bytes" % len(x) for x in (now, old)))
+        if not s or not excused(s, k, now, old, new):
+            return "%s is as '%s' cannot leave it" % (k, s)
+    return None
+
+
+def record(path):  # [(kind, sector, data)] of dm-log-writes' format
+    out = []
+    with open(path, "rb") as f:
+        b = f.read(SEC)
+        magic, version, n, size = struct.unpack_from("<QQQI", b)
+        assert magic == 0x6A736677736872 and version == 1
+        f.seek(size)
+        for _ in range(n):
+            b = f.read(size)
+            sector, count, flags, _ = struct.unpack_from("<QQQQ", b)
+            assert not flags & 4, "a discard"
+            out.append((flags & 1, sector * size, f.read(count * size) if count else b""))
+    return out
+
+
+class Disk:  # a file, as far as mfs.Volume cares: a disk and some other sectors in front of it
+    def __init__(self, base, over):
+        self.base, self.over, self.at = base, over, 0
+
+    def seek(self, at):
+        self.at = at
+
+    def read(self, n):
+        b = bytearray(self.base[self.at : self.at + n])
+        first = self.at // SEC
+        if self.over:
+            for s in range(first, first + n // SEC):
+                if s in self.over:
+                    b[s * SEC - self.at : (s + 1) * SEC - self.at] = self.over[s]
+        self.at += n
+        return bytes(b)
+
+
+def qemu(b, ovmf, disk, cmdline, log, timeout=300):
+    with tempfile.NamedTemporaryFile(dir=b) as pflash:
+        shutil.copyfile(ovmf + "/OVMF_VARS_4M.fd", pflash.name)
+        r = subprocess.run(["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-smp", os.environ.get("SMP", "4"), "-m", "1G", "-net", "none", "-no-reboot",
+                            "-drive", "if=pflash,format=raw,readonly=on,file=%s/OVMF_CODE_4M.fd" % ovmf, "-drive", "if=pflash,format=raw,file=" + pflash.name,
+                            "-drive", "format=raw,file=fat:rw:%s/esp" % b, *disk, "-device", "nvme,serial=micros1,drive=vol",
+                            "-device", "isa-debug-exit,iobase=0xf4,iosize=4", "-serial", "stdio", "-display", "none",
+                            "-fw_cfg", "name=opt/micros/cmdline,string=" + cmdline + " "], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+    out = re.sub(rb"\x1b\[[0-9;=?]*[A-Za-z]|\r", b"", r.stdout).decode(errors="replace")
+    with open(log, "w") as f:
+        f.write(out)
+    return r.returncode, out
+
+
+def main(b, ovmf, seed=None, steps=300, cuts=400):
+    seed = int(seed) if seed else random.randrange(1 << 32)
+    rnd, steps, cuts = random.Random(seed), int(steps), int(cuts)
+    img, log, name = "%s/crash.img" % b, "%s/crash.writes" % b, "%s/crash" % b
+    print("crash: seed %d" % seed)
+    script = invent(rnd, steps)
+    with tempfile.TemporaryDirectory(dir=b) as t:
+        with open(t + "/steps", "w") as f:
+            f.write("\n".join(script) + "\n")
+        with open(t + "/mark", "wb") as f:
+            f.write(b"\1" * 4096)
+        with open(img, "wb+") as f:
+            f.truncate(MIB << 20)
+            mfs.mkfs(f, 0, MIB << 20, "test")
+        mfs.main(["put", img, t + "/steps", t + "/mark", "/"])
+    with open(img, "rb") as f:
+        base = bytearray(f.read())
+    open(log, "wb").close()
+    status, out = qemu(b, ovmf, ["-drive", "if=none,id=vol,driver=blklogwrites,file.driver=raw,file.file.driver=file,file.file.filename=%s," % img +
+                                 "log.driver=raw,log.file.driver=file,log.file.filename=%s,log-sector-size=512" % log], "init=crash exit", name + ".log")
+    if "crash: %d steps done" % steps not in out:
+        sys.exit("FAIL: the steps were not done (qemu status %d; the log: %s.log)" % (status, name))
+    writes = record(log)
+    models = [Model()]
+    for s in script:
+        m = models[-1].copy()
+        m.step(s)
+        models.append(m)
+
+    places = set(rnd.sample(range(1, len(writes) + 1), min(cuts, len(writes))))
+    for i, (_, where, data) in enumerate(writes):  # and wherever one log takes another's place
+        if data and where < 2 * mfs.BLOCK:
+            places |= set(range(i, min(i + 5, len(writes) + 1)))
+    places = sorted(places)
+    pending, at, done, checked, kept, supers = [], 0, 0, 0, [], set()
+    for cut in places:
+        while at < cut:
+            flush, where, data = writes[at]
+            if data[:16] == b"MARK OF A STEP: ":
+                done, = struct.unpack_from("<I", data, 16)
+            if data:
+                pending.append((where, data))
+            if flush:
+                for w, d in pending:
+                    base[w : w + len(d)] = d
+                pending = []
+            at += 1
+        for share in (0, 1, rnd.random(), rnd.random()) if pending else (0,):
+            over = {}
+            for w, d in pending:
+                whole = rnd.random() < 0.5  # each write as a whole, or each of its sectors
+                yes = rnd.random() < share
+                for i in range(0, len(d), SEC):
+                    if yes if whole else rnd.random() < share:
+                        over[(w + i) // SEC] = d[i : i + SEC]
+            disk = Disk(base, over)
+            step = script[done] if done < steps else None
+            try:
+                v = mfs.Volume(disk)
+                v.check()
+                bad = compare(v, models[done], models[min(done + 1, steps)], step)
+            except mfs.Bad as e:
+                bad = "the volume does not add up: %s" % e
+            checked += 1
+            if bad or (len(kept) < 3 and cut >= places[(len(kept) + 1) * len(places) // 4] and share not in (0, 1)):
+                disk.seek(0)
+                kept.append(disk.read(len(base)))
+            if bad:
+                with open(name + ".bad", "wb") as f:
+                    f.write(kept[-1])
+                sys.exit("FAIL: cut after write %d of %d, %d steps done, then '%s': %s (the disk: %s.bad)" % (cut, len(writes), done, step, bad, name))
+            supers.add(v.gen)
+    print("crash: %d steps, %d writes; %d disks as a power cut could leave them, with %d different logs: all of them right" % (steps, len(writes), checked, len(supers)))
+    for i, disk in enumerate(kept):
+        v = mfs.Volume(io.BytesIO(disk))
+        with open(img, "wb") as f:
+            f.write(disk)
+        status, out = qemu(b, ovmf, ["-drive", "if=none,id=vol,format=raw,file=" + img], "test=disk", name + "-%d.log" % i)
+        dirs = sum(f.isdir() for f in v.files.values()) - 1
+        want = "volume /test: %d files, %d directories" % (len(v.files) - 1 - dirs, dirs)
+        if want not in out or not re.search("tests: all passed", out):
+            sys.exit("FAIL: the kernel on such a disk: %s, or a test failed (the log: %s-%d.log)" % (want, name, i))
+        with open(img, "rb") as f:
+            again = mfs.Volume(f)
+            again.check()
+            if {p: x.isdir() or v.data(p) for p, x in v.tree()} != {p: x.isdir() or again.data(p) for p, x in again.tree()}:
+                sys.exit("FAIL: the kernel, having tested on such a disk, left other files than there were")
+    print("crash: the kernel starts from %d of them" % len(kept))
+    print("PASS")
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])

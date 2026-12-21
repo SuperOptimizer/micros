@@ -76,6 +76,7 @@ static void init(void *)
         else {
             int status = proc_wait(p);
             kprintf("init: %s ended, %s %d\n", prog, status & 0x7f ? "signal" : "exit status", status & 0x7f ? status & 0x7f : status >> 8);
+            fs_sync();
             if (cmdline_get("exit")) emu_exit(status & 0x7f ? 128 + (status & 0x7f) : status >> 8); /* as a shell would report it */
         }
     }

@@ -63,6 +63,39 @@ static uint64_t measure_pit(void)
     return c1 < c0 && c0 - c1 >= WANT ? (t1 - t0) * 1193182 / (c0 - c1) : 0;
 }
 
+/* The date, from the clock that runs on the board's battery: taken once, as UTC. A machine without one answers all ones. */
+uint64_t wall_base;
+static uint8_t cmos(uint8_t i)
+{
+    outb(0x70, i);
+    return inb(0x71);
+}
+static void date_init(void)
+{
+    static const uint8_t regs[6] = {0, 2, 4, 7, 8, 9}; /* second, minute, hour, day, month, year */
+    uint32_t v[6], was[6] = {0};
+    bool same = false;
+    for (int tries = 0; tries < 10 && !same; tries++) { /* read until twice the same, and never while it is being set forward */
+        for (uint64_t end = now_ns() + 10000000; (cmos(0x0a) & 0x80) && now_ns() < end;) cpu_relax();
+        for (int i = 0; i < 6; i++) v[i] = cmos(regs[i]);
+        same = !memcmp(v, was, sizeof v);
+        memcpy(was, v, sizeof v);
+    }
+    uint8_t how = cmos(0x0b);
+    bool pm = !(how & 2) && (v[2] & 0x80);
+    v[2] &= 0x7f;
+    for (int i = 0; i < 6 && !(how & 4); i++) v[i] = (v[i] >> 4) * 10 + (v[i] & 15);
+    if (!(how & 2)) v[2] = v[2] % 12 + (pm ? 12 : 0);
+    if (!same || v[0] > 59 || v[1] > 59 || v[2] > 23 || !v[3] || v[3] > 31 || !v[4] || v[4] > 12 || v[5] > 99 || v[5] < 25) {
+        kprintf("time: no date\n");
+        return;
+    }
+    uint32_t y = 2000 + v[5] - (v[4] < 3), m = (v[4] + 9) % 12; /* the year from March on: a leap day is its last */
+    uint64_t days = 365ull * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + v[3] - 1 - 719468;
+    wall_base = (days * 86400 + v[2] * 3600 + v[1] * 60 + v[0]) * 1000000000 - now_ns();
+    kprintf("time: %u-%02u-%02u %02u:%02u:%02u UTC\n", 2000 + v[5], v[4], v[3], v[2], v[1], v[0]);
+}
+
 /* The rate by the first way that gives one; clock=cpuid|hpet|pmtmr|pit on the command line asks for one way only. The
    processor's own word is exact where it gives it whole (leaf 0x15). Its nominal frequency (leaf 0x16) is a label, good
    to a percent or so, and comes last. */
@@ -95,9 +128,11 @@ void time_init(void)
     ns_per_tick = ratio32(1000000000, tsc_hz), ticks_per_ns = ratio32(tsc_hz, 1000000000);
     kprintf("time: TSC %lu.%03lu MHz (%s)%s\n", tsc_hz / 1000000, tsc_hz / 1000 % 1000, how,
             cpu_features & CPU_INVTSC ? "" : ", not marked invariant");
+    date_init();
 }
 
 uint64_t now_ns(void) { return (uint64_t)((unsigned __int128)(rdtsc() - tsc_boot) * ns_per_tick >> 32); }
+uint64_t wall_ns(void) { return wall_base + now_ns(); }
 uint64_t ns_to_tsc(uint64_t ns) { return tsc_boot + (uint64_t)((unsigned __int128)ns * ticks_per_ns >> 32); }
 void udelay(uint64_t us)
 {
