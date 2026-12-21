@@ -415,6 +415,7 @@ typedef struct {
     char *buf;
     uint32_t head, len;
     int readers, writers; /* open ends */
+    uint32_t came, full; /* for poll's stamp */
     WaitQ rwait, wwait;
 } Pipe;
 /* What poll(2) waits for is any change in anything it can ask about: whoever changes such a thing says so here, and
@@ -428,6 +429,21 @@ void poll_notify(void)
     uint64_t f = spin_lock(&poll_lock);
     wq_wake(&poll_wait, ALL);
     spin_unlock(&poll_lock, f);
+}
+
+uint64_t poll_begin(void) { return atomic_load(&poll_gen); }
+int poll_sleep(uint64_t gen, uint64_t deadline)
+{
+    uint64_t f = spin_lock(&poll_lock);
+    int why = atomic_load(&poll_gen) != gen ? WOKEN : wq_wait(&poll_wait, &poll_lock, deadline, ATT_SIG | ATT_KILL);
+    spin_unlock(&poll_lock, f);
+    return why;
+}
+uint64_t poll_deadline(uint64_t ns) { return ns ? now_ns() + ns : 1; }
+uint32_t poll_bits(File *f, uint32_t stamp[2])
+{
+    uint32_t m = f->ops->poll ? f->ops->poll(f, stamp) : POLLIN | POLLOUT;
+    return m | (m & POLLIN ? 0x40 : 0) | (m & POLLOUT ? 0x100 : 0); /* and under the names for "normal" data, which is all there is */
 }
 
 static long pipe_read(File *f, uint64_t buf, uint64_t n, uint64_t)
@@ -466,6 +482,7 @@ static long pipe_write(File *f, uint64_t buf, uint64_t n, uint64_t)
         if (!p->readers)
             err = -EPIPE;
         else if (!room || (n <= PAGE && room < n)) { /* up to a page goes in whole or not at all */
+            p->full++;
             if (f->flags & O_NONBLOCK)
                 err = -EAGAIN;
             else if (wq_wait(&p->wwait, &p->lock, 0, ATT_SIG | ATT_KILL) == INTERRUPTED)
@@ -475,7 +492,7 @@ static long pipe_write(File *f, uint64_t buf, uint64_t n, uint64_t)
             if (copy_in(p->buf + tail, buf + done, c1) || copy_in(p->buf, buf + done + c1, c - c1))
                 err = -EFAULT;
             else {
-                p->len += c, done += c;
+                p->len += c, done += c, p->came++;
                 wq_wake(&p->rwait, ALL);
                 poll_notify();
             }
@@ -486,12 +503,13 @@ static long pipe_write(File *f, uint64_t buf, uint64_t n, uint64_t)
     if (err == -EPIPE) sig_send(t->proc, t->tid, 13 /* SIGPIPE */, nullptr); /* acted on as the call returns, with the file let go */
     return done ? (long)done : err;
 }
-static uint32_t pipe_poll(File *f)
+static uint32_t pipe_poll(File *f, uint32_t *stamp)
 {
     Pipe *p = f->priv;
     uint64_t fl = spin_lock(&p->lock);
     uint32_t m = (f->flags & O_ACCMODE) == O_WRONLY ? (PIPE_SIZE - p->len >= PAGE ? POLLOUT : 0) | (p->readers ? 0 : POLLERR)
                                                     : (p->len ? POLLIN : 0) | (p->writers ? 0 : POLLHUP);
+    stamp[0] = p->came, stamp[1] = p->full;
     spin_unlock(&p->lock, fl);
     return m;
 }
@@ -516,6 +534,7 @@ File *file_new(const FileOps *ops, uint32_t flags, Node *n /* its reference beco
 void file_put(File *f)
 {
     if (atomic_fetch_sub(&f->refs, 1) != 1) return;
+    if (f->watch) epoll_gone(f);
     if (f->ops->close) f->ops->close(f);
     if (f->node) node_put(f->node);
     kfree(f);
@@ -1090,24 +1109,19 @@ typedef struct {
 static long poll_wait_for(Proc *p, PollFd *fds, uint64_t n, uint64_t deadline /* 0: for ever; 1: not at all */)
 {
     for (;;) {
-        uint64_t gen = atomic_load(&poll_gen);
+        uint64_t gen = poll_begin();
         long ready = 0;
         for (uint64_t i = 0; i < n; i++) {
             File *f = fds[i].fd < 0 ? nullptr : fd_get(p, (uint64_t)fds[i].fd);
-            uint32_t m = f ? (f->ops->poll ? f->ops->poll(f) : POLLIN | POLLOUT) : fds[i].fd < 0 ? 0 : POLLNVAL;
-            if (m & POLLIN) m |= 0x40; /* and under the names for "normal" data, which is all there is */
-            if (m & POLLOUT) m |= 0x100;
+            uint32_t stamp[2], m = f ? poll_bits(f, stamp) : fds[i].fd < 0 ? 0 : POLLNVAL;
             if (f) file_put(f);
             ready += (fds[i].revents = (uint16_t)(m & (fds[i].events | POLLERR | POLLHUP | POLLNVAL))) != 0;
         }
         if (ready || deadline == 1) return ready;
-        uint64_t fl = spin_lock(&poll_lock);
-        int why = atomic_load(&poll_gen) != gen ? WOKEN : wq_wait(&poll_wait, &poll_lock, deadline, ATT_SIG | ATT_KILL);
-        spin_unlock(&poll_lock, fl);
+        int why = poll_sleep(gen, deadline);
         if (why != WOKEN) return why == TIMEDOUT ? 0 : -EINTR;
     }
 }
-static uint64_t poll_deadline(uint64_t ns) { return ns ? now_ns() + ns : 1; }
 /* poll and ppoll: uts a timespec or null (ms then counts, negative for ever); umask: signals blocked meanwhile */
 static long sys_poll(Proc *p, uint64_t ufds, uint64_t n, long ms, uint64_t uts, uint64_t umask, uint64_t masksize)
 {

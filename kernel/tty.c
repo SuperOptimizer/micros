@@ -18,6 +18,7 @@ static struct {
     char line[1024]; /* being typed, not yet a line */
     char buf[4096];  /* ready to be read */
     uint32_t nline, head, n;
+    uint32_t came; /* for poll's stamp */
     int eof; /* ends of file typed and not yet read */
     int pgrp; /* whom ^C and its like signal: the foreground process group */
     uint16_t winsz[4]; /* rows, columns, and their size in pixels */
@@ -32,6 +33,7 @@ static void echo(const char *s, size_t n)
 static void ready(const char *s, uint32_t n) /* lock held */
 {
     for (uint32_t i = 0; i < n && tty.n < sizeof tty.buf; i++) tty.buf[(tty.head + tty.n++) % sizeof tty.buf] = s[i];
+    tty.came++;
     wq_wake(&tty.wait, ALL);
     poll_notify();
 }
@@ -141,10 +143,11 @@ static long tty_ioctl(File *, uint64_t cmd, uint64_t arg)
     default: return -ENOTTY;
     }
 }
-static uint32_t tty_poll(File *)
+static uint32_t tty_poll(File *, uint32_t *stamp)
 {
     uint64_t f = spin_lock(&tty.lock);
     uint32_t m = POLLOUT | (tty.n || tty.eof ? POLLIN : 0);
+    stamp[0] = tty.came, stamp[1] = 0;
     spin_unlock(&tty.lock, f);
     return m;
 }

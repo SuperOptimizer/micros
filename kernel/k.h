@@ -195,6 +195,8 @@ int uvm_protect(uint64_t root, uint64_t va, uint64_t len, uint64_t flags); /* sh
 void uvm_zero(uint64_t root, uint64_t va, uint64_t len);
 int uvm_write(uint64_t root, uint64_t va, const void *src, uint64_t n); /* into a space that need not be the current one */
 uint64_t uvm_resolve(uint64_t root, uint64_t va);
+int uvm_move(uint64_t root, uint64_t from, uint64_t to, uint64_t len); /* pages to addresses where there are none; 0, or -1 and nothing moved */
+uint64_t uvm_flags(uint64_t root, uint64_t va);                         /* what the page at va may be used for, or 0: there is none */
 int uvm_share(uint64_t to, uint64_t from); /* an image's pages, mapped in `to` as well, shared; 0 or -1 */
 int uvm_copy(uint64_t to, uint64_t from); /* everything in the caller's space `from`, again in the empty `to`; 0 or -1 */
 extern uint64_t xsave_features;           /* the register sets a thread's saved state holds (XCR0) */
@@ -454,7 +456,7 @@ long tcp_read(Tcp *c, uint64_t ubuf, uint64_t n, bool nonblock);  /* into the ca
 long tcp_write(Tcp *c, uint64_t ubuf, uint64_t n, bool nonblock);
 void tcp_shutdown(Tcp *c);                                        /* nothing more will be written */
 void tcp_close(Tcp *c);                                           /* the process is done with it; it ends by itself */
-uint32_t tcp_poll(Tcp *c);
+uint32_t tcp_poll(Tcp *c, uint32_t stamp[2]);
 int tcp_error(Tcp *c);                                            /* what went wrong, once */
 void tcp_names(Tcp *c, uint32_t *lip, uint16_t *lport, uint32_t *rip, uint16_t *rport);
 bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r); /* false: not a call about sockets */
@@ -490,7 +492,8 @@ typedef struct {
     long (*read)(File *f, uint64_t buf, uint64_t n, uint64_t off); /* buf: the calling process's memory */
     long (*write)(File *f, uint64_t buf, uint64_t n, uint64_t off);
     long (*ioctl)(File *f, uint64_t cmd, uint64_t arg);
-    uint32_t (*poll)(File *f); /* what it is ready for now, poll(2)'s bits; none: always for reading and writing */
+    uint32_t (*poll)(File *f, uint32_t stamp[2]); /* what it is ready for now, poll(2)'s bits; none: always for reading and writing. The stamp,
+                               for epoll, is another whenever there has been, since the last, [0] more to read, [1] no room to write */
     void (*close)(File *f); /* the last reference to f went */
 } FileOps;
 struct File {
@@ -501,6 +504,7 @@ struct File {
     uint64_t off;
     Node *node;      /* null: a pipe */
     void *priv;
+    struct Watch *watch; /* the epolls that ask about it (epoll.c) */
 };
 #define PATH_MAX 4096 /* a path's length, with its NUL */
 void fs_init(void);
@@ -522,7 +526,15 @@ File *file_new(const FileOps *ops, uint32_t flags, Node *n); /* an open file tha
 long fd_install(Proc *p, File *f, bool cloexec);             /* ... under the lowest free number, or an error */
 bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r); /* false: not a call about files */
 void poll_notify(void); /* something poll(2) could be waiting for has changed */
-enum { POLLIN = 1, POLLPRI = 2, POLLOUT = 4, POLLERR = 8, POLLHUP = 0x10, POLLNVAL = 0x20 };
+enum { POLLIN = 1, POLLPRI = 2, POLLOUT = 4, POLLERR = 8, POLLHUP = 0x10, POLLNVAL = 0x20, POLLRDHUP = 0x2000 };
+uint32_t poll_bits(File *f, uint32_t stamp[2]); /* f's poll, whatever kind it is */
+uint64_t poll_begin(void);                      /* before looking at what may be ready: what poll_sleep then has to be told */
+int poll_sleep(uint64_t gen, uint64_t deadline /* 0: for ever */); /* nothing was: until something has changed since (WOKEN), or as wq_wait */
+uint64_t poll_deadline(uint64_t ns);            /* that long from now; 1, which is not to wait at all, for no time */
+
+/* epoll.c: epoll and eventfd */
+bool epoll_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r); /* false: another call */
+void epoll_gone(File *f);
 
 /* tty.c: the terminal, which is the console and what is typed at the serial port */
 extern const FileOps tty_ops;

@@ -23,6 +23,7 @@ typedef struct {
     uint32_t rip;
     Dgram *head, **tail;
     uint64_t queued;
+    uint32_t came; /* for poll's stamp */
 } Sock;
 typedef struct {
     uint16_t family, port; /* the port and the address as they go on the wire */
@@ -61,7 +62,7 @@ static void udp_arrived(void *arg, uint32_t src, uint16_t sport, const uint8_t *
         kfree(d);
         return;
     }
-    *s->tail = d, s->tail = &d->next, s->queued += len;
+    *s->tail = d, s->tail = &d->next, s->queued += len, s->came++;
     wq_wake(&s->wait, ALL);
     spin_release(&s->lock);
     poll_notify();
@@ -121,12 +122,13 @@ static long sock_rx(File *f, uint64_t ubuf, uint64_t n, uint64_t flags, uint64_t
 }
 static long sock_read(File *f, uint64_t buf, uint64_t n, uint64_t) { return sock_rx(f, buf, n, 0, 0, 0); }
 static long sock_write(File *f, uint64_t buf, uint64_t n, uint64_t) { return sock_tx(f, buf, n, 0, 0, 0); }
-static uint32_t sock_poll(File *f)
+static uint32_t sock_poll(File *f, uint32_t *stamp)
 {
     Sock *s = f->priv;
-    if (s->type == STREAM) return tcp_poll(s->tcp);
+    if (s->type == STREAM) return tcp_poll(s->tcp, stamp);
     uint64_t fl = spin_lock(&s->lock);
     uint32_t m = POLLOUT | (s->head ? POLLIN : 0);
+    stamp[0] = s->came, stamp[1] = 0;
     spin_unlock(&s->lock, fl);
     return m;
 }

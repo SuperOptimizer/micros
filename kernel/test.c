@@ -326,6 +326,7 @@ static void test_net(void)
     for (bool settled = false; rounds < 6 && !settled;) {
         net_loop_bad = rounds ? 40 : 0;
         CHECK(run("net", rounds ? "bad" : "all") == 0);
+        CHECK(run("events", "all") == 0); /* epoll and eventfd, with a server of many connections */
         thread_sleep(2500000000);
         uint64_t now = pmm_free_bytes();
         settled = rounds++ > 1 && now >= before;
@@ -384,8 +385,9 @@ static void test_user(void)
         CHECK(run("procs", "all") == 0); /* fork, exec, wait, pipes: some 60 more processes */
         CHECK(run("threads", "all") == 0); /* pthreads: locks, condition variables, signals, and processes that end with threads running */
         CHECK(run("signals", "all") == 0); /* handlers, masks, interrupted calls, timers, poll */
+        CHECK(run("memory", "all") == 0); /* mremap */
         thread_sleep(50000000);          /* the kernel buries the last orphan */
-        nprocs += 9 + (int)countof(faults) + N;
+        nprocs += 10 + (int)countof(faults) + N;
         uint64_t now = pmm_free_bytes();
         settled = rounds++ && now >= before;
         before = now;

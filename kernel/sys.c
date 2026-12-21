@@ -144,6 +144,64 @@ static long sys_mprotect(Space *s, uint64_t addr, uint64_t len, uint64_t prot)
     mutex_unlock(&s->lock);
     return r;
 }
+/* mremap: a range of mmap's made longer or shorter, where it is or, if it may, at another address: its pages are mapped there, not
+   copied. What is new is zeroes, in the way the last page before it could be used; for a file's copy too, which here does not go on. */
+static bool vma_covers(Space *s, uint64_t start, uint64_t end)
+{
+    for (Vma *v = s->vmas; v && v->end > start; v = v->next)
+        if (v->start <= start && v->end >= end) return true;
+    return false;
+}
+static long sys_mremap(Space *s, uint64_t addr, uint64_t old, uint64_t len, uint64_t flags, uint64_t to)
+{
+    enum { MAYMOVE = 1, FIXED = 2 };
+    if ((addr & (PAGE - 1)) || !old || !len || len > USER_END || !urange(addr, old) || (flags & ~3ull) || flags == FIXED) return -EINVAL;
+    old = UP(old, PAGE), len = UP(len, PAGE);
+    if ((flags & FIXED) && ((to & (PAGE - 1)) || to < USER_MIN || !urange(to, len) || (to < addr + old && addr < to + len))) return -EINVAL;
+    long r = 0;
+    mutex_lock(&s->lock);
+    uint64_t keep = MIN(old, len), prot;
+    if (!vma_covers(s, addr, addr + old)) {
+        r = -EFAULT;
+        goto out;
+    }
+    prot = uvm_flags(s->root, addr + old - PAGE);
+    if (len > old && prot && len - old > pmm_free_bytes()) {
+        r = -ENOMEM;
+        goto out;
+    }
+    if (!(flags & FIXED) && (len <= old || (addr + len <= MMAP_TOP && !vma_overlap(s, addr + old, addr + len)))) /* it can stay */
+        to = addr;
+    else if (!(flags & MAYMOVE))
+        r = -ENOMEM;
+    else if (!(flags & FIXED))
+        r = (to = vma_gap(s, len)) ? 0 : -ENOMEM;
+    else if (vma_remove(s, to, to + len))
+        uvm_free(s->root, to, len);
+    else
+        r = -ENOMEM;
+    if (r) goto out;
+    /* the new range first, and what can fail; then what it was */
+    if (to != addr ? !vma_add(s, to, to + len) : len > old && !vma_add(s, addr + old, addr + len)) {
+        r = -ENOMEM;
+        goto out;
+    }
+    if ((len > old && prot && uvm_alloc(s->root, to + old, len - old, prot)) || (to != addr && uvm_move(s->root, addr, to, keep))) {
+        if (len > old) uvm_free(s->root, to + old, len - old);
+        vma_remove(s, to != addr ? to : addr + old, to + len);
+        r = -ENOMEM;
+        goto out;
+    }
+    if (to != addr || len < old) {
+        uint64_t from = to != addr ? addr : addr + len;
+        if (vma_remove(s, from, addr + old)) uvm_free(s->root, from, addr + old - from);
+        else if (to == addr) r = -ENOMEM; /* as it was; a range that has moved is left reserved and empty but for what was cut off */
+    }
+    if (!r) r = (long)to;
+out:
+    mutex_unlock(&s->lock);
+    return r;
+}
 static long sys_brk(Space *s, uint64_t addr)
 {
     mutex_lock(&s->lock);
@@ -296,7 +354,7 @@ static void call(Frame *f)
         if ((uint32_t)a == 0xfee1dead && (uint32_t)c == 0x4321fedc) poweroff();
         if ((uint32_t)a == 0xfee1dead && (uint32_t)c == 0x01234567) reboot();
         break;
-    case 25: r = -ENOMEM; break;                                               /* mremap: the caller's other way is to map anew and copy */
+    case 25: r = sys_mremap(s, a, b, c, d, arg[4]); break;
     case 28:                                                                   /* madvise: 4, "don't need", promises zeroes (and a program's code again) */
         r = (a & (PAGE - 1)) || !urange(a, b) ? -EINVAL : 0;
         if (!r && c == 4) uvm_zero(s->root, a, UP(b, PAGE));
@@ -350,7 +408,7 @@ static void call(Frame *f)
         break;
     case 318: r = sys_getrandom(a, b); break;
     default:
-        if (fs_syscall(p, nr, arg, &r) || sock_syscall(p, nr, arg, &r)) break;
+        if (fs_syscall(p, nr, arg, &r) || sock_syscall(p, nr, arg, &r) || epoll_syscall(p, nr, arg, &r)) break;
         /* said once a call: what a program wanted that is not here. Not for the two every program tries and none needs. */
         if (nr != 334 /* rseq */ && nr != 435 /* clone3: the C library falls back to clone */ &&
             !(atomic_fetch_or(&warned[nr >> 6 & 7], 1ul << (nr & 63)) >> (nr & 63) & 1))

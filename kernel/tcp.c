@@ -55,6 +55,7 @@ struct Tcp {
     WaitQ rwait, wwait, cwait;
     Tcp *parent, *accept[64]; /* a listener's connections that are ready, oldest first */
     int naccept, backlog, nchildren;
+    uint32_t came, full; /* for poll's stamp: connections to accept, and how often there was no room for what was written */
     Tcp *next;
 };
 static Spin lock;
@@ -318,7 +319,7 @@ static void established(Tcp *c)
     c->lost = c->again = c->recover = c->snd_una, c->wnd_seq = c->rcv_nxt;
     if (c->parent) { /* a listener's: ready to be accepted */
         Tcp *l = c->parent;
-        l->accept[l->naccept++] = c;
+        l->accept[l->naccept++] = c, l->came++;
         wq_wake(&l->cwait, ALL);
     }
     wq_wake(&c->cwait, ALL), wq_wake(&c->wwait, ALL);
@@ -654,6 +655,7 @@ long tcp_write(Tcp *c, uint64_t ubuf, uint64_t n, bool nonblock)
         else if (c->wr_shut || (c->state != ESTABLISHED && c->state != CLOSE_WAIT))
             r = -EPIPE;
         else if (c->s_len == BUF) {
+            c->full++;
             if (nonblock)
                 r = -EAGAIN;
             else if (wq_wait(&c->wwait, &lock, 0, ATT_SIG | ATT_KILL) == INTERRUPTED)
@@ -711,10 +713,11 @@ void tcp_close(Tcp *c)
     }
     spin_unlock(&lock, f);
 }
-uint32_t tcp_poll(Tcp *c)
+uint32_t tcp_poll(Tcp *c, uint32_t stamp[2])
 {
     uint64_t f = spin_lock(&lock);
     uint32_t m = 0;
+    stamp[0] = c->state == LISTEN ? c->came : c->rcv_nxt, stamp[1] = c->full;
     if (c->state == LISTEN)
         m = c->naccept ? POLLIN : 0;
     else {
@@ -722,6 +725,7 @@ uint32_t tcp_poll(Tcp *c)
         if (c->r_len || c->rcv_fin || c->err || (c->state == CLOSED && c->rip)) m |= POLLIN;
         if ((open && !c->wr_shut && BUF - c->s_len >= MSS) || c->err) m |= POLLOUT;
         if (c->err) m |= POLLERR;
+        if (c->rcv_fin || (c->state == CLOSED && c->rip)) m |= POLLRDHUP;
         if ((c->rcv_fin && c->wr_shut) || (c->state == CLOSED && c->rip)) m |= POLLHUP;
     }
     spin_unlock(&lock, f);

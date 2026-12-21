@@ -273,6 +273,54 @@ static void flush_user(uint64_t root, uint64_t va, uint64_t len)
         }
 }
 
+uint64_t uvm_flags(uint64_t root, uint64_t va)
+{
+    int level;
+    uint64_t f = spin_lock(&lock), *e = leaf(P2V(root), va, &level), flags = e ? *e & (PTE_U | PTE_W | PTE_NX) : 0;
+    spin_unlock(&lock, f);
+    return flags;
+}
+int uvm_move(uint64_t root, uint64_t from, uint64_t to, uint64_t len)
+{
+    uint64_t *r = P2V(root), f = spin_lock(&lock), off = 0;
+    int ret = 0, level;
+    /* First a place for every page, a large one in small ones where it will not fit as it is; then nothing can fail. */
+    while (off < len) {
+        uint64_t *e = leaf(r, from + off, &level), *d;
+        if (!e) {
+            off = NEXT(from + off, level) - from;
+            continue;
+        }
+        bool whole = !((from + off) & (SIZE(level) - 1)) && !((to + off) & (SIZE(level) - 1)) && len - off >= SIZE(level);
+        if (level && (!whole || !(d = entry(r, to + off, level, true)) || (*d & PTE_P))) {
+            if (level == 1 && split(e)) continue;
+            ret = -1;
+            break;
+        }
+        if (!level && !entry(r, to + off, 0, true)) {
+            ret = -1;
+            break;
+        }
+        off += SIZE(level);
+        spin_unlock(&lock, f); /* a moment for interrupts: the caller sees to it that nothing here changes meanwhile */
+        f = spin_lock(&lock);
+    }
+    for (off = 0; !ret && off < len;) {
+        uint64_t *e = leaf(r, from + off, &level);
+        if (!e) {
+            off = NEXT(from + off, level) - from;
+            continue;
+        }
+        *entry(r, to + off, level, false) = *e, *e = 0;
+        off += SIZE(level);
+        spin_unlock(&lock, f);
+        f = spin_lock(&lock);
+    }
+    spin_unlock(&lock, f);
+    if (!ret) flush_user(root, from, len);
+    return ret;
+}
+
 /* Zeroed memory at [va, va + len): 2 MiB pages wherever the range and free memory allow, 4 KiB ones for the rest;
    pages already there are kept. 0, or -1 when memory runs out (what was mapped stays, for the caller to free). */
 int uvm_alloc(uint64_t root, uint64_t va, uint64_t len, uint64_t flags)
