@@ -1,5 +1,5 @@
-# micros. clang and lld for now: the kernel is freestanding C23 with a little assembly; mcc and microbuild take over
-# once mcc can target it.
+# micros. The kernel is freestanding C23 with a little assembly. clang and lld build it, or with MCC=path/to/mcc our own
+# compiler, for every target below (in build/mcc then); the loader is clang's either way.
 #   make            build/esp/EFI/BOOT/BOOTX64.EFI: the loader with the kernel inside, the one file a machine boots
 #   make run        boot it in QEMU (serial on stdio; CMDLINE="..." for the kernel's command line)
 #   make test       boot it with `test`: the kernel's self tests, then QEMU exits with their result
@@ -16,9 +16,22 @@ CPU ?= max
 OVMF ?= /usr/share/OVMF
 CMDLINE ?=
 
-KCFLAGS := --target=x86_64-unknown-none-elf -march=x86-64-v3 -mgeneral-regs-only -mno-red-zone -mcmodel=kernel \
+# The kernel by our own compiler, assembler and linker: MCC= where mcc is. The loader, a Windows executable, stays clang's.
+# What it builds has a place of its own, so that the two never mix.
+MCC ?=
+ifneq ($(MCC),)
+B       := build/mcc
+KCC     := $(MCC)
+KLD     := $(MCC) elf ld
+KTARGET := --target=x86_64-linux-gnu -mno-glibc
+else
+KCC     := $(CC)
+KLD     := $(LD)
+KTARGET := --target=x86_64-unknown-none-elf -Wall -Wextra -Werror
+endif
+KCFLAGS := $(KTARGET) -march=x86-64-v3 -mgeneral-regs-only -mno-red-zone -mcmodel=kernel \
            -std=c23 -ffreestanding -fno-pic -fno-stack-protector -fno-omit-frame-pointer -fno-strict-aliasing \
-           -O2 -g -Wall -Wextra -Werror -MMD -Iinclude -Ikernel
+           -O2 -g -MMD -Iinclude -Ikernel
 BCFLAGS := --target=x86_64-unknown-windows -std=c23 -ffreestanding -fshort-wchar -fno-stack-protector -mno-red-zone \
            -mgeneral-regs-only -mno-stack-arg-probe -O2 -Wall -Wextra -Werror -MMD -Iinclude
 
@@ -33,12 +46,12 @@ all: $(EFI)
 
 $(B)/kernel/%.c.o: kernel/%.c
 	@mkdir -p $(@D)
-	$(CC) $(KCFLAGS) -c $< -o $@
+	$(KCC) $(KCFLAGS) -c $< -o $@
 $(B)/kernel/%.S.o: kernel/%.S
 	@mkdir -p $(@D)
-	$(CC) $(KCFLAGS) -c $< -o $@
+	$(KCC) $(KCFLAGS) -c $< -o $@
 $(B)/kernel.elf: $(KOBJ) kernel/kernel.ld
-	$(LD) -T kernel/kernel.ld -z max-page-size=4096 --gc-sections -o $@ $(KOBJ)
+	$(KLD) -T kernel/kernel.ld -z max-page-size=4096 --gc-sections -o $@ $(KOBJ)
 
 $(B)/boot/loader.o: boot/loader.c
 	@mkdir -p $(@D)

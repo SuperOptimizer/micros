@@ -43,6 +43,22 @@ sh tests/run.sh build/mb /usr/bin/mcc > ../out/tests.log 2>&1
 while read -r l; do case $l in "ok "* | "FAIL "*) say "$l" ;; esac; done < ../out/tests.log
 
 cd /work; wait
+
+# the kernel of micros, four files at a time
+cd micros && mkdir -p out
+flags="-mno-glibc -march=x86-64-v3 -mgeneral-regs-only -mno-red-zone -mcmodel=kernel -std=c23 -ffreestanding -fno-pic -fno-stack-protector -fno-omit-frame-pointer -fno-strict-aliasing -O2 -g -Iinclude -Ikernel"
+compile() { for f; do mcc $flags -c "$f" -o "out/${f##*/}.o" || echo "$f" >> out/failed; done; }
+compile_all() {
+    while [ $# -gt 0 ]; do
+        for f in "$1" "$2" "$3" "$4"; do [ -z "$f" ] || compile "$f" & done
+        wait
+        shift $(($# < 4 ? $# : 4))
+    done
+}
+compile_all kernel/*.c kernel/*.S
+mcc elf ld -T kernel/kernel.ld -z max-page-size=4096 --gc-sections -o out/kernel.elf out/*.o
+say "the kernel by mcc: $? $(ls out/*.o | wc -l) files $(cat out/failed 2>/dev/null)"; sum out/kernel.elf
+cd /work
 cat out/mcc.log out/libc.log
 say "mcc by mcc: $(cat out/mcc.status)"; sum out/mcc
 say "libc by mcc: $(cat out/libc.status)"; sum out/linux-x64/lib/libc.a out/linux-x64/lib/libc.so

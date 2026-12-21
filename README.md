@@ -6,6 +6,7 @@ Express, NVMe with a file system on it, the network card of the first machine wi
 that nwc and mega need.
 
     make            # build/esp/EFI/BOOT/BOOTX64.EFI: the loader with the kernel inside, the one file a machine boots
+    make MCC=../microc/build/stage0/mcc         # the kernel by our own compiler, in build/mcc; goes with every target below
     make run        # boot it in QEMU; CMDLINE="memmap" etc. for the kernel's command line; SMP=8 MEM=6G CPU=...
     make run CMDLINE="init=glibc"         # ... and run a program from the initrd once it is up
     make run CMDLINE="init=/init.sh" ROOT=dir   # ... with the files under dir added to the initrd
@@ -124,6 +125,12 @@ way. On micros and on Linux, from the same files, mcc builds itself and its C li
 finds nothing to do, takes everything from its cache, rebuilds what a change needs, and runs its own tests; every exit
 code, message and hash must be the same on both. They are, on one processor and on four, down to the bytes of mcc,
 `libc.a`, `libc.so` and microbuild. (Five of microbuild's tests fail on both for want of git.)
+
+mcc also builds this kernel: its C, its assembly and the link by `kernel.ld`, with nothing of clang or lld (`make
+MCC=../microc/build/stage0/mcc`). That kernel passes every test here that clang's does, and `make toolstest` builds it on
+micros as well: the same bytes as on Linux, and, debug information aside, the same as the kernel it then runs on. Its code is
+about a third larger than clang's; how fast it is has not been measured. The loader is a Windows executable, which
+mcc does not make: clang and lld-link still build that, and with it the image that a machine starts from.
 
 Not there yet: stopping and continuing a process (^Z does nothing), moving a thread to another processor
 (`sched_setaffinity` is accepted and ignored), futexes between processes that do not share an address space, epoll,
@@ -266,8 +273,8 @@ requeue is written and not tested: the C library the tests are linked against do
 - **Pinned threads, no tick.** A thread lives on one processor: a process's threads are dealt round the processors as
   they are made, and stay. A processor running one thread takes no timer interrupts.
 - **Devices by MSI-X, queues per processor** (NVMe has one queue pair so far).
-- **Plain C23.** Everything a compiler has to be special for is in `x86.h`, two `.S` files and the loader, so that mcc
-  can take over from clang, and microbuild from the Makefile.
+- **Plain C23.** Everything a compiler has to be special for is in `x86.h`, two `.S` files and the loader. clang and
+  mcc both build the kernel; microbuild can take over from the Makefile.
 
 ## Next
 The first machine is an AMD Zen 5 desktop: 32 threads, three NVMe drives, a Realtek RTL8126 for the network, NVIDIA
@@ -278,9 +285,8 @@ GPUs, xHCI controllers with no keyboard on them, a serial header. So, in order:
    lookup, TLS, HTTP).
 3. Storage at speed: reading ahead without waiting, reading straight into a program's memory past the cache, NVMe queues
    per processor, a host memory buffer for drives without memory of their own; TRIM; making and unmounting volumes from within.
-4. mcc in clang's place and microbuild in the Makefile's, and then micros built on micros. mcc compiles 24 of the 37 C files of the
-   kernel once `[[gnu::format]]` is taken out; what the others want of its assembler is the kernel's own instructions
-   (port I/O, control registers, `lretq`, `xrstor64`). Programs shared between processes rather than copied at each exec
+4. The rest of micros built on micros: mcc does the kernel there; the loader wants a linker for Windows executables, the first
+   files a `tar`, and microbuild is to replace the Makefile. Programs shared between processes rather than copied at each exec
    (mcc is 7 MB, and a build starts it for every file). Then what the tools after these ask for: epoll, `mremap`, git.
 5. GPUs: PCI passthrough of BARs, DMA memory and interrupts to the process that runs nvrm.
 6. xHCI and a keyboard; the power button by interrupt.
