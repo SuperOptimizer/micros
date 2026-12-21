@@ -304,6 +304,9 @@ struct Thread {
     Proc *proc;
     void *xsave;
     uint64_t fsbase, gsbase;
+    atomic_ulong spent[2], since; /* time it has run: in its program, and in the kernel for it; up to `since` */
+    atomic_uint counting;         /* odd: they are just being changed */
+    bool in_kernel;               /* for a system call: whose time it is */
     int tid;
     atomic_uint attention; /* ATT_ bits: something to see to before it goes back to its program, or sleeps on */
     Thread *pnext;         /* the process's threads (proc->sig) */
@@ -344,6 +347,8 @@ void thread_join(Thread *t); /* waits for it and frees it: every thread is joine
 [[noreturn]] void thread_exit(void);
 void thread_yield(void);
 void thread_sleep(uint64_t ns);
+void thread_charge(Thread *t, uint64_t now); /* the calling thread: its time up to now is counted */
+void thread_times(Thread *t, uint64_t ns[2]); /* anyone's, added to ns */
 int thread_sleep_until(uint64_t deadline_ns, unsigned intr); /* TIMEDOUT, or INTERRUPTED by one of the ATT_ bits in intr */
 void thread_attention(Thread *t, unsigned bits); /* sets t's ATT_ bits: a sleep that allows one ends, a thread in its program comes in */
 void user_root_set(uint64_t root); /* interrupts off: this processor onto that address space (0: the kernel's alone) */
@@ -497,7 +502,8 @@ struct File {
 #define PATH_MAX 4096 /* a path's length, with its NUL */
 void fs_init(void);
 void fs_sync(void); /* before the machine stops: what the disks do not have yet */
-Node *fs_exec(Proc *p, const char *path, long *err); /* the program a path names, for p; or null and why not */
+Node *fs_exec(Proc *p, const char *path, char **real, long *err); /* the program a path names, for p; or null and why not. *real: its path with no
+                                                                     links in it, to be freed; null if there was no memory for it */
 long node_read(Node *n, void *buf, uint64_t len, uint64_t off); /* a regular file's contents into kernel memory */
 void node_put(Node *n);
 Node *node_ref(Node *n);
@@ -543,6 +549,7 @@ struct Proc {
     Space *space;
     Files *files;
     Node *cwd; /* (sig) */
+    char *exe; /* the path of its program (/proc/self/exe), or null; changed by exec, when it has one thread */
     uint32_t umask;
     /* its threads and its signals: under `sig` */
     Spin sig;
@@ -557,6 +564,8 @@ struct Proc {
     /* its alarm (sig.c's own lock) */
     uint64_t alarm_ns, alarm_every;
     Proc *alarm_next;
+    uint64_t spent[2]; /* by threads that have ended (sig) */
+    uint64_t kids[2];  /* by children that have been waited for, and theirs (proc.c's lock) */
     /* its place among the others and its end: all under proc.c's lock */
     Proc *parent, *children, *sibling, *next; /* next: in the list of all processes */
     WaitQ child_wait;        /* its threads, in wait4 */
@@ -582,7 +591,9 @@ void proc_kill_threads(Proc *p, Thread *survivor, int status); /* p->sig held: a
 bool proc_trap(Frame *f);     /* an exception in a process or in a copy on its behalf: true if the instruction can go on */
 long proc_clone(Frame *f, uint64_t flags, uint64_t stack, uint64_t ptid, uint64_t ctid, uint64_t tls); /* clone(2): fork, vfork, a thread */
 long proc_exec(Frame *f, uint64_t path, uint64_t argv, uint64_t envp);
-long proc_wait4(Proc *p, long pid, uint64_t status, uint64_t options);
+long proc_wait4(Proc *p, long pid, uint64_t status, uint64_t options, uint64_t rusage);
+void proc_times(Proc *p, uint64_t t[4]); /* ns: by the program, by the kernel for it, and both by the children it has waited for */
+long put_rusage(uint64_t to, const uint64_t t[2]); /* as getrusage says it, with nothing else counted */
 long proc_pgid(Proc *p, int pid, int set); /* getpgid, or with set >= 0 setpgid, of p itself (pid 0) or one of its children */
 int proc_ppid(Proc *p);
 long proc_kill(Proc *from /* or null: the kernel */, long pid, int tid, int sig); /* kill(2)'s pid; tid: that thread alone (tgkill) */

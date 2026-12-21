@@ -71,9 +71,10 @@ static void init(void *)
     const char *prog = cmdline_get("init"); /* init=PROGRAM: what to run, a path or a name in /bin; `exit`: leave the emulator when it ends */
     if (prog && *prog) {
         Proc *p = proc_spawn(prog, (const char *const[]){prog, nullptr}, -1);
-        if (!p)
+        if (!p) {
             kprintf("init: cannot run %s\n", prog);
-        else {
+            if (cmdline_get("exit")) emu_exit(127); /* as a shell would report that */
+        } else {
             int status = proc_wait(p);
             kprintf("init: %s ended, %s %d\n", prog, status & 0x7f ? "signal" : "exit status", status & 0x7f ? status & 0x7f : status >> 8);
             fs_sync();

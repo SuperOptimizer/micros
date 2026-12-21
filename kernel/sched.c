@@ -111,6 +111,38 @@ void thread_leave_user(void)
     irq_restore(f);
 }
 
+/* Whose time it was. Only the thread itself, or its processor leaving it, writes these; others read them as they run. */
+void thread_charge(Thread *t, uint64_t now)
+{
+    uint64_t since = atomic_load_explicit(&t->since, memory_order_relaxed);
+    atomic_ulong *to = &t->spent[t->in_kernel];
+    unsigned n = atomic_load_explicit(&t->counting, memory_order_relaxed);
+    atomic_store_explicit(&t->counting, n + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    if (now > since) {
+        atomic_store_explicit(to, atomic_load_explicit(to, memory_order_relaxed) + now - since, memory_order_relaxed);
+        atomic_store_explicit(&t->since, now, memory_order_relaxed);
+    }
+    atomic_store_explicit(&t->counting, n + 2, memory_order_release);
+}
+void thread_times(Thread *t, uint64_t ns[2])
+{
+    uint64_t v[2], since;
+    bool running, k;
+    for (unsigned n;;) {
+        n = atomic_load_explicit(&t->counting, memory_order_acquire);
+        v[0] = atomic_load_explicit(&t->spent[0], memory_order_relaxed), v[1] = atomic_load_explicit(&t->spent[1], memory_order_relaxed);
+        since = atomic_load_explicit(&t->since, memory_order_relaxed);
+        running = t->cpu->cur == t, k = t->in_kernel;
+        atomic_thread_fence(memory_order_acquire);
+        if (!(n & 1) && atomic_load_explicit(&t->counting, memory_order_relaxed) == n) break;
+        cpu_relax();
+    }
+    uint64_t now = now_ns();
+    if (running && now > since) v[k] += now - since; /* it may have been running for long without anyone looking */
+    ns[0] += v[0], ns[1] += v[1];
+}
+
 void sched(void)
 {
     Cpu *c = this_cpu();
@@ -140,6 +172,8 @@ void sched(void)
         return;
     }
     c->switches++;
+    if (prev->xsave) thread_charge(prev, now); /* a process's, even if it has just left it */
+    if (next->xsave) atomic_store_explicit(&next->since, now, memory_order_relaxed);
     c->cur = next, c->prev = prev;
     next->on_cpu = true;
     user_switch(c, prev, next);

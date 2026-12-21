@@ -27,6 +27,7 @@ struct Node {
     const uint8_t *ro;       /* contents that are not ours to change (the initrd's), until the first write */
     uint64_t *pages, npages; /* ours otherwise: a physical page each, 0 where nothing has been written */
     char *link;              /* a symbolic link: where it points, `size` bytes */
+    uint8_t made;            /* PROC_*: made up when it is asked for */
     /* a directory (tree) */
     Node *parent; /* the one it is in */
     Ent *ents, *last, **hash; /* in the order they came; and, once there are many, by name */
@@ -52,15 +53,20 @@ void ent_attach(Node *dir, Ent *e, Node *n);
 void ent_remove(Node *dir, Ent *e);
 const char *fs_mount(const char *name, const char *other, Node *root); /* a volume's root into "/", under the first of the names that is free: which */
 
-/* cache.c: files on volumes. All but the last three: n->lock held for writing. */
+/* cache.c: files on volumes. All but the last four: n->lock held for writing. */
 void cache_init(void);
 long file_flush(Node *n, bool attrs); /* what the disk does not have yet is written there; attrs: also what stat says, if that is all */
 long file_truncate(Node *n, uint64_t size);
 void file_drop(Node *n); /* n is going: so do its pages */
 long file_read(Node *n, uint64_t buf, uint64_t len, uint64_t off, bool user);
 long file_write(Node *n, uint64_t buf, uint64_t len, uint64_t off, bool user);
+uint64_t cache_bytes(void); /* the memory it has taken */
 void disks_sync(void); /* everything on every volume, for good */
 void disk_stir(bool now); /* there is something to write: in a few seconds, or now */
+
+/* procfs.c */
+enum { PROC_CPUINFO = 1, PROC_MEMINFO, PROC_EXE /* a link; the others are text */ };
+char *proc_text(int which, size_t *len);
 
 /* mfs.c */
 struct Vol {

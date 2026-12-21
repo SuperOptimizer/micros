@@ -117,10 +117,18 @@ user_enter:
     jmp isr_return
 
 /* long ucopy(void *dst, const void *src, size_t n): a copy to or from a process's memory, which may not be there. The
-   page-fault handler knows the one instruction that can fault and continues at ucopy_fixup (proc.c). */
-    .globl ucopy, ucopy_fault, ucopy_fixup
+   page-fault handler knows the two instructions that can fault and continues at ucopy_fixup (proc.c). Long ones by the
+   word, as in lib.c. */
+    .globl ucopy, ucopy_faultq, ucopy_fault, ucopy_fixup
 ucopy:
     mov %rdx, %rcx
+    cmp $256, %rdx
+    jb ucopy_fault
+    shr $3, %rcx
+ucopy_faultq:
+    rep movsq
+    mov %edx, %ecx
+    and $7, %ecx
 ucopy_fault:
     rep movsb
     xor %eax, %eax

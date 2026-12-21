@@ -228,7 +228,47 @@ static long sys_affinity(uint64_t len, uint64_t umask)
     return !n ? -EINVAL : copy_out(umask, mask, n) ? -EFAULT : (long)n;
 }
 
+static uint64_t cpu_ns(Thread *t, Proc *p, bool one) /* CLOCK_THREAD_CPUTIME_ID, or the whole process's */
+{
+    uint64_t v[4] = {0};
+    if (one) thread_times(t, v);
+    else proc_times(p, v);
+    return v[0] + v[1];
+}
+static long sys_rusage(Thread *t, Proc *p, int who, uint64_t to)
+{
+    uint64_t v[4] = {0};
+    if (who == 1) thread_times(t, v);
+    else if (!who || who == -1) proc_times(p, v);
+    else return -EINVAL;
+    return put_rusage(to, who == -1 ? v + 2 : v);
+}
+static long sys_times(Proc *p, uint64_t to)
+{
+    uint64_t v[4];
+    proc_times(p, v);
+    for (int i = 0; i < 4; i++) v[i] /= 10000000; /* in hundredths of a second */
+    return to && copy_out(to, v, sizeof v) ? -EFAULT : (long)(now_ns() / 10000000);
+}
+
+/* The way into the kernel and the way out are where a thread's time changes hands. An interrupt's or a fault's stays with
+   whoever it came upon. */
+static void side(Thread *t, bool kernel)
+{
+    uint64_t f = irq_save();
+    thread_charge(t, now_ns());
+    t->in_kernel = kernel;
+    irq_restore(f);
+}
+static void call(Frame *f);
 void syscall(Frame *f)
+{
+    Thread *t = this_cpu()->cur;
+    side(t, true);
+    call(f);
+    side(t, false);
+}
+static void call(Frame *f)
 {
     static atomic_ulong warned[8];
     Thread *t = this_cpu()->cur;
@@ -270,15 +310,13 @@ void syscall(Frame *f)
     case 59: r = proc_exec(f, a, b, c); break;                                 /* execve */
     case 60: thread_die((int)(a & 0xff) << 8);                                 /* exit: this thread */
     case 231: proc_exit((int)(a & 0xff) << 8);                                 /* exit_group: all of them */
-    case 61:                                                                   /* wait4 */
-        r = d && copy_out(d, zero, 144) ? -EFAULT : proc_wait4(p, (int)a, b, c);
-        break;
+    case 61: r = proc_wait4(p, (int)a, b, c, d); break;                        /* wait4 */
     case 63: r = sys_uname(a); break;
     case 96: r = a ? put_time(a, wall_ns(), 1000) : 0; break;                  /* gettimeofday */
     case 97: r = sys_rlimit(a, b); break;                                      /* getrlimit */
-    case 98: r = copy_out(b, zero, 144); break;                                /* getrusage: nobody is counting */
+    case 98: r = sys_rusage(t, p, (int)a, b); break;                           /* getrusage */
     case 99: r = sys_sysinfo(a); break;
-    case 100: r = a && copy_out(a, zero, 32) ? -EFAULT : (long)(now_ns() / 10000000); break; /* times */
+    case 100: r = sys_times(p, a); break;                                      /* times */
     case 102: case 104: case 107: case 108: r = 0; break;                      /* getuid, getgid, geteuid, getegid: one user */
     case 105: case 106: case 113: case 114: case 116: case 117: case 119: r = 0; break; /* set*id, setgroups */
     case 109: r = proc_pgid(p, (int)a, (int)b); break;                         /* setpgid */
@@ -302,7 +340,7 @@ void syscall(Frame *f)
     case 203: r = 0; break;                                                    /* sched_setaffinity: a thread stays where it started */
     case 204: r = sys_affinity(b, c); break;                                   /* sched_getaffinity: how many processors there are */
     case 218: t->tid_addr = a, r = t->tid; break;                              /* set_tid_address */
-    case 228: r = a > 11 ? -EINVAL : put_time(b, wall(a) ? wall_ns() : now_ns(), 1); break; /* clock_gettime */
+    case 228: r = a > 11 ? -EINVAL : put_time(b, wall(a) ? wall_ns() : a == 2 || a == 3 ? cpu_ns(t, p, a == 3) : now_ns(), 1); break; /* clock_gettime */
     case 229: r = a > 11 ? -EINVAL : b ? put_time(b, 1, 1) : 0; break;         /* clock_getres */
     case 230: r = a > 11 ? -EINVAL : sys_sleep(c, d, b & 1, wall(a) ? wall_base : 0); break;            /* clock_nanosleep */
     case 273: r = 0; break;                                                    /* set_robust_list */

@@ -1,16 +1,28 @@
 #include "k.h"
 
-/* rep movsb/stosb: microcoded fast paths on every processor we run on (ERMS, FSRM), and nothing for the compiler to turn
-   back into a call to the function it is compiling. */
+/* rep movs/stos: microcoded fast paths on every processor we run on (ERMS, FSRM), and nothing for the compiler to turn
+   back into a call to the function it is compiling. The long ones by the word, which costs a processor nothing and is
+   eight times as fast in an emulator that does what the instruction says one step at a time (QEMU). */
+enum { LONG = 256 };
 void *memset(void *d, int c, size_t n)
 {
     void *r = d;
+    if (n >= LONG) {
+        size_t w = n / 8;
+        __asm__ volatile("rep stosq" : "+D"(d), "+c"(w) : "a"((uint8_t)c * 0x0101010101010101ull) : "memory");
+        if (!(n %= 8)) return r;
+    }
     __asm__ volatile("rep stosb" : "+D"(d), "+c"(n) : "a"(c) : "memory");
     return r;
 }
 void *memcpy(void *d, const void *s, size_t n)
 {
     void *r = d;
+    if (n >= LONG) {
+        size_t w = n / 8;
+        __asm__ volatile("rep movsq" : "+D"(d), "+S"(s), "+c"(w) : : "memory");
+        if (!(n %= 8)) return r;
+    }
     __asm__ volatile("rep movsb" : "+D"(d), "+S"(s), "+c"(n) : : "memory");
     return r;
 }

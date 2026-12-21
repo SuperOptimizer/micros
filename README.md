@@ -14,6 +14,7 @@ that nwc and mega need.
     make crashtest  # the power goes, well over a thousand times, while a volume is written to: PASS or FAIL
     make usb        # build/micros.img: what goes on a USB stick to start a real machine (see "On a real machine")
     make usbtest    # QEMU started from such an image, as a machine would be
+    make toolstest MICROC=../microc MICROBUILD=../microbuild   # as root: mcc and microbuild at work here, against Linux (see "Our own tools")
     make where A="ffffffff80003476 ..."   # a panic's backtrace as functions and lines
     make linuxtest MICROEMU=...   # as root: micros in microemu, its TCP against this machine's Linux, on a good line and a bad one
     make net MICROS=$PWD                  # in microemu's directory: this kernel on the network (QEMU has no such card)
@@ -77,6 +78,9 @@ real machine" is how to try, and what it will and will not do to the machine.
   written): directories, symbolic and hard links, rename, truncate, stat, the `*at` calls; descriptors with dup, fcntl
   and close-on-exec; pipes; `/dev/null`, `zero`, `random`, `tty`; poll and select. Mapping a file gives a private copy
   of it.
+- **`/proc`, as much as our tools ask for:** `cpuinfo` (with the features under Linux's names, which is how
+  `-march=native` finds them), `meminfo`, `self/exe`. Processes and threads know the processor time they took, their
+  own and the kernel's for them: `time`, `times`, `getrusage`, `wait4`, the CPU clocks.
 - **Terminal:** the serial port, input by interrupt, with the line discipline programs expect through termios: a line
   at a time with editing and echo, or key by key; ^C and ^\ signal the foreground process group.
 - **Network:** a driver for the Realtek RTL8126 (5 Gb/s), and over it Ethernet, ARP, IPv4, ICMP echo both ways, UDP
@@ -104,9 +108,27 @@ of it changed. Beyond the tests, a static busybox is a usable shell here, typed 
 pipelines, substitutions, redirections, background jobs, traps, ^C (`ROOT=` puts it in the initrd, `init=/bin/sh`
 starts it).
 
+### Our own tools
+mcc (compiler, assembler, linker), microbuild, and the shell and Unix tools of microc's `mbox` run here, unchanged: the
+static executables microc makes for Linux. Its root file system is laid out for `/usr`, so it goes on a volume of that
+name; `/bin/sh` is a link there, and programs start with `PATH=/bin:/usr/bin`:
+
+    (cd ../microc && STATIC=1 sh rootfs/mkhostfs.sh)        # build/hostfs/rootfs, 13 MB
+    tools/mfs.py image usr.img 128 --label usr
+    tools/mfs.py put usr.img ../microc/build/hostfs/rootfs/usr/* /
+    make run VOL=usr.img CMDLINE="init=/bin/sh"
+
+What is built belongs on another volume: microbuild takes everything in the compiler's directory for part of the
+compiler, so a workspace or a cache under `/usr` would make it build everything again each time. `make toolstest` does it that
+way. On micros and on Linux, from the same files, mcc builds itself and its C library, microbuild builds itself,
+finds nothing to do, takes everything from its cache, rebuilds what a change needs, and runs its own tests; every exit
+code, message and hash must be the same on both. They are, on one processor and on four, down to the bytes of mcc,
+`libc.a`, `libc.so` and microbuild. (Five of microbuild's tests fail on both for want of git.)
+
 Not there yet: stopping and continuing a process (^Z does nothing), moving a thread to another processor
 (`sched_setaffinity` is accepted and ignored), futexes between processes that do not share an address space, epoll,
-IPv6, sockets within the machine (`AF_UNIX`), name lookup (there is no resolver configuration), `mremap`, `/proc`, a keyboard; shared mappings of
+IPv6, sockets within the machine (`AF_UNIX`), name lookup (there is no resolver configuration), `mremap`, the rest of `/proc` (so `ps`
+and `df` have nothing to show), `flock`, executables that need a dynamic linker, a keyboard; shared mappings of
 files, locks on them, special files or pipes with a name on a volume, unmounting one, making one from within. What is not under a volume's name is gone at reboot.
 System calls return through `iretq`; the `sysretq` fast path is not written.
 
@@ -208,7 +230,8 @@ requeue is written and not tested: the C library the tests are linked against do
                          power (off, restart, the button), iommu, report (what the machine is; the pager)
     kernel/net.c         Ethernet, ARP, IPv4, ICMP, UDP, DHCP and the console over UDP; rtl8126.c: the card
     kernel/tcp.c         TCP; sock.c: sockets, as Linux's calls see it and UDP
-    kernel/proc.c        processes and their threads: clone, exec, exit and wait; sys.c: system calls, and memory's
+    kernel/proc.c        processes and their threads: clone, exec, exit and wait; sys.c: system calls, and memory's;
+                         procfs.c: what is in /proc
     kernel/sig.c         signals and alarms; futex.c: what the C library's locks sleep on
     kernel/fs.c          the file tree, descriptors, pipes and the file system calls; initrd.c: the archive it starts as
     kernel/mfs.c         volumes: the log, free blocks, mounting; cache.c: files' contents on them; part.c: partitions
@@ -216,6 +239,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/test.c        the self tests; tests/run.sh runs them; tools/mkdisk.py makes their disk
     tools/mfs.py         volumes from Linux; tests/crash.py: the power cuts (tests/glibc/crash.c is what is interrupted)
     tests/linux.sh       TCP against Linux's: linux.py the Linux end, tests/glibc/peer.c the program here
+    tests/tools/         mcc and microbuild on micros and on Linux: run.sh, and work.sh, what they are to do
     tools/mkusb.py       the USB stick's image: a GPT, a FAT32 partition, the two files; tests/usb.sh starts QEMU from it
     tests/user/          programs for the tests with no C library (u.h); tests/glibc/: with the build machine's
     tests/root/          files the initrd has besides the programs (which go in /bin)
@@ -254,6 +278,9 @@ GPUs, xHCI controllers with no keyboard on them, a serial header. So, in order:
    lookup, TLS, HTTP).
 3. Storage at speed: reading ahead without waiting, reading straight into a program's memory past the cache, NVMe queues
    per processor, a host memory buffer for drives without memory of their own; TRIM; making and unmounting volumes from within.
-4. Our own tools running here, mcc and microbuild first, and what they turn out to ask for (epoll, `/proc`, `mremap`).
+4. mcc in clang's place and microbuild in the Makefile's, and then micros built on micros. mcc compiles 26 of the 37 C files of the
+   kernel once `[[gnu::format]]` is taken out; what the others want of its assembler is the kernel's own instructions
+   (port I/O, control registers, `lretq`, `xrstor64`). Programs shared between processes rather than copied at each exec
+   (mcc is 7 MB, and a build starts it for every file). Then what the tools after these ask for: epoll, `mremap`, git.
 5. GPUs: PCI passthrough of BARs, DMA memory and interrupts to the process that runs nvrm.
 6. xHCI and a keyboard; the power button by interrupt.

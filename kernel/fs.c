@@ -130,6 +130,17 @@ static long can_change(Node *dir) { return dir->vol && atomic_load(&dir->vol->fa
 /* The node a path names, from the directory `at`, with a reference; or null and *err. `follow`: if the path ends at a
    symbolic link, what the link names. With `leaf` the walk stops one name short: the result is the directory, and leaf
    gets the last name, which need not exist ("" if the path has none, as "/" has not). Tree held. */
+static struct {
+    Node *dir;
+    Ent *e;
+} came; /* (tree) the last name walk() went by */
+static const char *points_to(Node *n, size_t *len) /* what a symbolic link says; null: nothing */
+{
+    Proc *p = this_cpu()->cur->proc;
+    const char *s = n->made ? (p ? p->exe : nullptr) : n->link;
+    *len = !s ? 0 : n->made ? strlen(s) : n->size;
+    return s;
+}
 static Node *walk(Node *at, const char *path, bool follow, char *leaf, long *err)
 {
     char *spliced = nullptr; /* a link's target with the rest of the path after it */
@@ -151,19 +162,20 @@ static Node *walk(Node *at, const char *path, bool follow, char *leaf, long *err
         }
         Node *c = l == 1 && path[0] == '.' ? n : l == 2 && path[0] == '.' && path[1] == '.' ? (n->parent ? n->parent : n) : nullptr;
         if (!c) {
-            Ent *e = ent_find(n, path, l);
-            c = e ? e->node : nullptr;
+            came.dir = n, came.e = ent_find(n, path, l);
+            c = came.e ? came.e->node : nullptr;
         }
         if (!c)
             *err = -ENOENT;
         else if (TYPE(c) == S_IFLNK && (*rest || follow || path[l])) {
-            size_t rl = strlen(rest);
-            char *s = ++links > 8 ? nullptr : kmalloc(c->size + rl + 2);
+            size_t rl = strlen(rest), cl;
+            const char *to = points_to(c, &cl);
+            char *s = ++links > 8 || !to ? nullptr : kmalloc(cl + rl + 2);
             if (!s) {
-                *err = links > 8 ? -ELOOP : -ENOMEM;
+                *err = links > 8 ? -ELOOP : !to ? -ENOENT : -ENOMEM;
                 break;
             }
-            memcpy(s, c->link, c->size), s[c->size] = path[l], memcpy(s + c->size + (path[l] != 0), rest, rl + 1); /* the slash only if one followed */
+            memcpy(s, to, cl), s[cl] = path[l], memcpy(s + cl + (path[l] != 0), rest, rl + 1); /* the slash only if one followed */
             kfree(spliced), path = spliced = s;
             if (*path == '/') n = root;
         } else if (!*rest && path[l] && TYPE(c) != S_IFDIR)
@@ -209,15 +221,40 @@ static Node *resolve(Proc *p, uint64_t dirfd, uint64_t upath, bool follow, char 
     kfree(path);
     return n;
 }
-Node *fs_exec(Proc *p, const char *path, long *err)
+/* Where directory n is, written so that it ends at `end`, in the PATH_MAX - 1 bytes before it ("" for the root): its start, or null and why. */
+static char *path_to(Node *n, char *end, long *err)
 {
+    char *s = end;
+    for (; n != root; n = n->parent) { /* each directory's name is in its parent */
+        Ent *e = n->parent ? n->parent->ents : nullptr;
+        while (e && e->node != n) e = e->next;
+        if (!e || s - (end - (PATH_MAX - 1)) < e->len + 1) {
+            *err = e ? -ENAMETOOLONG : -ENOENT;
+            return nullptr;
+        }
+        s -= e->len, memcpy(s, e->name, e->len), *--s = '/';
+    }
+    return s;
+}
+Node *fs_exec(Proc *p, const char *path, char **real, long *err)
+{
+    long why;
+    char *b = kmalloc(PATH_MAX + NAME_MAX + 1), *s, *end = b + PATH_MAX - 1;
+    *real = nullptr;
     mutex_lock(&tree);
     Node *n = walk(p ? p->cwd : root, path, true, nullptr, err);
+    if (n && b && TYPE(n) == S_IFREG && (s = path_to(came.dir, end, &why))) {
+        size_t l = (size_t)(end - s), el = came.e->len;
+        *end = '/', memcpy(end + 1, came.e->name, el), end[1 + el] = 0;
+        if ((*real = kmalloc(l + el + 2))) memcpy(*real, s, l + el + 2);
+    }
     mutex_unlock(&tree);
+    kfree(b);
     if (n && (TYPE(n) != S_IFREG || !(n->mode & 0111))) {
         *err = TYPE(n) == S_IFDIR ? -EISDIR : -EACCES;
         node_put(n), n = nullptr;
     }
+    if (!n) kfree(*real), *real = nullptr;
     return n;
 }
 
@@ -283,7 +320,7 @@ static long node_rw(Node *n, uint64_t buf, uint64_t len, uint64_t off, bool writ
 long node_read(Node *n, void *buf, uint64_t len, uint64_t off) { return node_rw(n, (uint64_t)buf, len, off, false, false); }
 static long node_truncate(Node *n, uint64_t size)
 {
-    if (TYPE(n) != S_IFREG) return TYPE(n) == S_IFDIR ? -EISDIR : -EINVAL;
+    if (TYPE(n) != S_IFREG || n->made) return TYPE(n) == S_IFDIR ? -EISDIR : -EINVAL;
     if (size > FILE_MAX) return -EFBIG;
     rw_lock(&n->lock, true);
     if (n->vol) {
@@ -326,6 +363,16 @@ void fs_sync(void)
 
 static long reg_read(File *f, uint64_t buf, uint64_t n, uint64_t off) { return node_rw(f->node, buf, n, off, false, true); }
 static long reg_write(File *f, uint64_t buf, uint64_t n, uint64_t off) { return node_rw(f->node, buf, n, off, true, true); }
+static long made_read(File *f, uint64_t buf, uint64_t n, uint64_t off)
+{
+    size_t len;
+    char *t = proc_text(f->node->made, &len);
+    if (!t) return -ENOMEM;
+    n = off < len ? MIN(n, len - off) : 0;
+    long r = copy_out(buf, t + off, n) ? -EFAULT : (long)n;
+    kfree(t);
+    return r;
+}
 static long dir_read(File *, uint64_t, uint64_t, uint64_t) { return -EISDIR; }
 static long null_read(File *, uint64_t, uint64_t, uint64_t) { return 0; }
 static long null_write(File *, uint64_t, uint64_t n, uint64_t) { return (long)n; }
@@ -344,7 +391,7 @@ static long random_read(File *, uint64_t buf, uint64_t n, uint64_t)
     }
     return (long)n;
 }
-static const FileOps reg_ops = {.seek = true, .read = reg_read, .write = reg_write}, dir_ops = {.seek = true, .read = dir_read},
+static const FileOps reg_ops = {.seek = true, .read = reg_read, .write = reg_write}, dir_ops = {.seek = true, .read = dir_read}, made_ops = {.seek = true, .read = made_read},
                      null_ops = {.read = null_read, .write = null_write}, zero_ops = {.read = zero_read, .write = null_write},
                      random_ops = {.read = random_read, .write = null_write};
 static const struct {
@@ -551,7 +598,7 @@ void files_exec(Files *fs)
 static long open_node(Proc *p, Node *n /* its reference is taken */, uint64_t flags)
 {
     uint32_t acc = flags & O_ACCMODE;
-    const FileOps *ops = TYPE(n) == S_IFREG ? &reg_ops : TYPE(n) == S_IFDIR ? &dir_ops : nullptr;
+    const FileOps *ops = TYPE(n) == S_IFREG ? (n->made ? &made_ops : &reg_ops) : TYPE(n) == S_IFDIR ? &dir_ops : nullptr;
     for (unsigned i = 0; TYPE(n) == S_IFCHR && i < countof(devs); i++)
         if (devs[i].rdev == n->rdev) ops = devs[i].ops;
     long r = TYPE(n) == S_IFLNK ? -ELOOP : (flags & O_DIRECTORY) && TYPE(n) != S_IFDIR ? -ENOTDIR : TYPE(n) == S_IFDIR && acc ? -EISDIR : !ops ? -ENODEV : 0;
@@ -889,8 +936,10 @@ static long sys_readlink(Proc *p, uint64_t dirfd, uint64_t upath, uint64_t ubuf,
     long err;
     Node *n = resolve(p, dirfd, upath, false, nullptr, &err);
     if (!n) return err;
-    uint64_t c = MIN(cap, n->size);
-    err = TYPE(n) != S_IFLNK ? -EINVAL : copy_out(ubuf, n->link, c) ? -EFAULT : (long)c;
+    size_t c = 0;
+    const char *s = TYPE(n) == S_IFLNK ? points_to(n, &c) : nullptr;
+    c = MIN(cap, c);
+    err = TYPE(n) != S_IFLNK ? -EINVAL : !s ? -ENOENT : copy_out(ubuf, s, c) ? -EFAULT : (long)c;
     node_put(n);
     return err;
 }
@@ -909,25 +958,17 @@ static long sys_chdir(Proc *p, Node *n /* its reference is taken */)
 }
 static long sys_getcwd(Proc *p, uint64_t ubuf, uint64_t cap)
 {
-    char *path = kmalloc(PATH_MAX);
-    uint64_t at = PATH_MAX - 1;
-    long r = path ? 0 : -ENOMEM;
-    if (r) return r;
-    path[at] = 0;
+    char *path = kmalloc(PATH_MAX), *end = path + PATH_MAX - 1, *s;
+    long r = 0;
+    if (!path) return -ENOMEM;
+    *end = 0;
     Node *cwd = proc_cwd(p);
     mutex_lock(&tree);
-    for (Node *n = cwd; n != root && !r; n = n->parent) { /* each directory's name is in its parent */
-        Ent *e = n->parent ? n->parent->ents : nullptr;
-        while (e && e->node != n) e = e->next;
-        if (!e || at < (uint64_t)e->len + 1)
-            r = e ? -ENAMETOOLONG : -ENOENT;
-        else
-            at -= e->len, memcpy(path + at, e->name, e->len), path[--at] = '/';
-    }
+    s = path_to(cwd, end, &r);
     mutex_unlock(&tree);
     node_put(cwd);
-    if (!r && !path[at]) path[--at] = '/';
-    if (!r) r = PATH_MAX - at > cap ? -ERANGE : copy_out(ubuf, path + at, PATH_MAX - at) ? -EFAULT : (long)(PATH_MAX - at);
+    if (s == end) *--s = '/';
+    if (s) r = (uint64_t)(end + 1 - s) > cap ? -ERANGE : copy_out(ubuf, s, (uint64_t)(end + 1 - s)) ? -EFAULT : end + 1 - s;
     kfree(path);
     return r;
 }
@@ -1267,6 +1308,9 @@ void fs_init(void)
     Node *dev = make(root, "dev", S_IFDIR | 0755);
     for (unsigned i = 0; i < countof(devs); i++) make(dev, devs[i].name, S_IFCHR | 0666)->rdev = devs[i].rdev;
     make(root, "tmp", S_IFDIR | 01777);
+    Node *proc = make(root, "proc", S_IFDIR | 0555);
+    make(proc, "cpuinfo", S_IFREG | 0444)->made = PROC_CPUINFO, make(proc, "meminfo", S_IFREG | 0444)->made = PROC_MEMINFO;
+    make(make(proc, "self", S_IFDIR | 0555), "exe", S_IFLNK | 0777)->made = PROC_EXE;
     kprintf("fs: %lu files from the initrd, %lu KiB\n", files, bytes / KiB);
     vols_mount();
 }

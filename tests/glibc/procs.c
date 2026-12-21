@@ -11,7 +11,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/times.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -32,6 +34,14 @@ static int killed(pid_t pid, int sig)
     int st = -1;
     return waitpid(pid, &st, 0) == pid && WIFSIGNALED(st) && WTERMSIG(st) == sig;
 }
+
+static double cpu(clockid_t c)
+{
+    struct timespec t;
+    clock_gettime(c, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+static double used(const struct rusage *r) { return (double)(r->ru_utime.tv_sec + r->ru_stime.tv_sec) + (double)(r->ru_utime.tv_usec + r->ru_stime.tv_usec) / 1e6; }
 
 /* What the tests exec: checks what it was given and says so with its exit status. */
 static int child(int argc, char **argv)
@@ -191,6 +201,21 @@ int main(int argc, char **argv)
     /* groups */
     if (!(pid = fork())) _exit(!setpgid(0, 0) && getpgrp() == getpid() ? 12 : 1);
     CHECK(exited(pid, 12) && getpgid(0) == getpgrp());
+
+    /* whose time it was: the child's that worked, once it has been waited for; not its parent's, who slept */
+    struct rusage ru, before, after;
+    struct tms t0, t1;
+    CHECK(!getrusage(RUSAGE_CHILDREN, &before) && times(&t0) != (clock_t)-1);
+    double mine = cpu(CLOCK_PROCESS_CPUTIME_ID);
+    if (!(pid = fork())) {
+        double end = cpu(CLOCK_PROCESS_CPUTIME_ID) + 0.1;
+        while (cpu(CLOCK_THREAD_CPUTIME_ID) < end)
+            for (volatile int i = 0; i < 20000; i++) {}
+        _exit(13);
+    }
+    CHECK(wait4(pid, &st, 0, &ru) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 13 && used(&ru) >= 0.1 && used(&ru) < 10 && ru.ru_utime.tv_sec * 1000000 + ru.ru_utime.tv_usec >= 40000);
+    CHECK(!getrusage(RUSAGE_CHILDREN, &after) && used(&after) - used(&before) > used(&ru) - 0.001 && cpu(CLOCK_PROCESS_CPUTIME_ID) - mine < 0.08);
+    CHECK(times(&t1) - t0.tms_cutime > 0 && t1.tms_cutime + t1.tms_cstime - t0.tms_cutime - t0.tms_cstime >= 9);
 
     if (!failed) printf("procs: ok\n");
     return failed ? 1 : 0;

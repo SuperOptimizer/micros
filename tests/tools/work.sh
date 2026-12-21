@@ -1,0 +1,50 @@
+#!/usr/bin/sh
+# work.sh: what mcc and microbuild are asked to do, on micros and on Linux alike (run.sh). In /work, which has the sources.
+# Lines that begin with "= " have to be the same on both; the rest is for whoever reads the log.
+export PATH=/usr/bin HOME=/work/home TMPDIR=/work/tmp LC_ALL=C MCC=/usr/bin/mcc MICROBUILD_JOBS=4
+say() { echo "= $(printf %s "$*" | tr "\n" " ")"; }
+sum() { for f; do say "$(sha256sum "$f" 2>&1)"; done; }
+last() { sed -n 's/ ([0-9.]* s)$//; /^microbuild: .* actions/p' "$1"; }
+cd /work && mkdir -p home tmp out || exit 1
+
+printf '#include <math.h>\n#include <stdio.h>\nint main(int c, char **v) { printf("%%s %%d %%.6f\\n", v[1], c, sqrt(2.0)); return 7; }\n' > hello.c
+for how in "" "-static -O2" "-static -O2 -march=native"; do
+    mcc $how -o out/hello hello.c
+    say "mcc $how: $? $(out/hello micros; echo $?)"
+done
+printf 'int f(void) { return 1 +; }\n' > bad.c
+mcc -c -o out/bad.o bad.c > out/bad.txt 2>&1
+say "a mistake: $? $(cat out/bad.txt)"
+
+# mcc from its sources, and the C library, each on its own processor while microbuild has the rest
+( cd microc && time mcc -mno-glibc -static -o ../out/mcc src/*.c; echo $? > ../out/mcc.status ) > out/mcc.log 2>&1 &
+( cd microc && time sh libc/mklxlibc.sh /usr/bin/mcc ../out x86_64; echo $? > ../out/libc.status ) > out/libc.log 2>&1 &
+
+# microbuild from its sources: all of it, then nothing, then only what a change needs, and with a mistake
+cd microbuild
+export MICROBUILD_ROOT=$PWD
+build() { # WHAT
+    time microbuild > ../out/mb.log 2>&1
+    status=$?
+    grep '^real\|^user\|^sys' ../out/mb.log | tr '\n' ' '; echo
+    say "microbuild, $1: $status $(last ../out/mb.log)"
+}
+build "the first time"
+sum build/mb
+build "again"
+rm -rf build; build "from the cache"
+sum build/mb
+cp src/main.c ../out/main.c
+echo 'int unused_and_new;' >> src/main.c; build "one file changed"
+echo 'int f(void) { return 1 +; }' >> src/main.c; build "with a mistake"
+cp ../out/main.c src/main.c; build "as it was"
+sum build/mb
+sh tests/run.sh build/mb /usr/bin/mcc > ../out/tests.log 2>&1
+while read -r l; do case $l in "ok "* | "FAIL "*) say "$l" ;; esac; done < ../out/tests.log
+
+cd /work; wait
+cat out/mcc.log out/libc.log
+say "mcc by mcc: $(cat out/mcc.status)"; sum out/mcc
+say "libc by mcc: $(cat out/libc.status)"; sum out/linux-x64/lib/libc.a out/linux-x64/lib/libc.so
+out/mcc -static -O2 -o out/hello hello.c; say "the new mcc: $? $(out/hello again; echo $?)"; sum out/hello
+say "done"

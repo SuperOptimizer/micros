@@ -12,6 +12,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int failed;
@@ -49,6 +50,20 @@ int main(int argc, char **argv)
     CHECK(open("/etc/hostname/x", O_RDONLY) == -1 && errno == ENOTDIR);
     CHECK(open("/etc", O_WRONLY) == -1 && errno == EISDIR);
     CHECK(!access("/bin/files", X_OK) && access("/etc/hostname", X_OK) == -1 && errno == EACCES && !access("/etc/hostname", R_OK));
+
+    /* /proc: what programs ask of it. A name with links in it is not what it says of us. */
+    CHECK(readlink("/proc/self/exe", name, sizeof name) == 10 && !memcmp(name, "/bin/files", 10));
+    CHECK(!stat("/proc/self/exe", &st) && S_ISREG(st.st_mode) && st.st_size > 0 && !lstat("/proc/self/exe", &st) && S_ISLNK(st.st_mode));
+    if (argc > 1 && !strcmp(argv[1], "exe")) return failed != 0; /* ourselves again, by another name (below) */
+    FILE *pf = fopen("/proc/cpuinfo", "r");
+    long cpus = 0, flags = 0, kb = 0, left = 0;
+    while (pf && fgets((char *)buf, sizeof buf, pf)) cpus += !strncmp((char *)buf, "processor\t: ", 12), flags += !strncmp((char *)buf, "flags\t", 6) && strstr((char *)buf, " fpu ") && strstr((char *)buf, " avx2 ");
+    CHECK(pf && !fclose(pf) && cpus == sysconf(_SC_NPROCESSORS_ONLN) && flags == cpus);
+    CHECK((pf = fopen("/proc/meminfo", "r")) && fscanf(pf, "MemTotal: %ld kB MemFree: %ld kB", &kb, &left) == 2 && left > 0 && kb > left && !fclose(pf));
+    CHECK(open("/proc/cpuinfo", O_WRONLY | O_TRUNC) == -1 && errno == EINVAL);
+    CHECK(!symlink("/bin/../bin/files", "/tmp/again"));
+    if (!(fd = fork())) execl("/tmp/again", "again", "exe", (char *)0), _exit(9);
+    CHECK(waitpid(fd, &fd2, 0) == fd && fd2 == 0 && !unlink("/tmp/again"));
 
     /* stdio in a new directory */
     CHECK(!mkdir(t, 0755) && mkdir(t, 0755) == -1 && errno == EEXIST);

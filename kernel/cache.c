@@ -33,6 +33,7 @@ static struct {
 } writer;
 
 static uint64_t phys(uint32_t i) { return chunk[(i - 1) / PER] + (i - 1) % PER * PAGE; }
+uint64_t cache_bytes(void) { return made * PAGE; }
 static uint32_t *slot(Node *n, uint64_t at) { return &hash[((uint64_t)n / 64 * 0x9e3779b97f4a7c15 + at * 0xff51afd7ed558ccd) >> 32 & (nhash - 1)]; }
 static uint32_t find(Node *n, uint64_t at)
 {

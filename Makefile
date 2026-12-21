@@ -4,6 +4,7 @@
 #   make run        boot it in QEMU (serial on stdio; CMDLINE="..." for the kernel's command line)
 #   make test       boot it with `test`: the kernel's self tests, then QEMU exits with their result
 #   make crashtest  a disk as the power going at any moment could leave it, again and again (tests/crash.py)
+#   make toolstest MICROC=dir MICROBUILD=dir   mcc and microbuild at work on micros, against what they do on Linux
 #   make where A="ffffffff80001234 ..."   a panic's addresses as functions and lines
 CC  := clang
 LD  := ld.lld
@@ -65,7 +66,7 @@ $(B)/root/bin/%: tests/glibc/%.c
 	@mkdir -p $(@D)
 	$(HOSTCC) -static -O2 -Wall -Wextra -o $@ $< -lm -pthread
 $(B)/initrd.tar: $(UPROGS) tests/root $(wildcard tests/root/* tests/root/*/*) $(ROOT)
-	cp -a tests/root/. $(if $(ROOT),$(ROOT)/.) $(B)/root/
+	cp -a --remove-destination tests/root/. $(if $(ROOT),$(ROOT)/.) $(B)/root/
 	tar --format=ustar --owner=0 --group=0 -C $(B)/root -cf $@ .
 .SECONDARY:
 
@@ -125,9 +126,16 @@ MICROEMU ?= microemu
 linuxtest: $(B)/kernel.elf $(B)/initrd.tar
 	sh tests/linux.sh $(MICROEMU) $(B)
 
+# Our own tools on micros: a volume `usr` with microc's static root file system, another with the sources of mcc and
+# microbuild, which they build there; what comes out has to be what comes out on Linux (tests/tools/run.sh; as root).
+MICROC ?= ../microc
+MICROBUILD ?= ../microbuild
+toolstest: $(EFI)
+	sh tests/tools/run.sh $(MICROC) $(MICROBUILD) $(B) $(OVMF)
+
 where: $(B)/kernel.elf
 	llvm-addr2line -f -p -e $< $(A)
 clean:
 	rm -rf $(B)
-.PHONY: all run test crashtest usb usbtest linuxtest where clean FORCE
+.PHONY: all run test crashtest usb usbtest linuxtest toolstest where clean FORCE
 -include $(KOBJ:.o=.d) $(B)/boot/loader.d
