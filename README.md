@@ -278,7 +278,7 @@ GPUs, xHCI controllers with no keyboard on them, a serial header. So, in order:
    lookup, TLS, HTTP).
 3. Storage at speed: reading ahead without waiting, reading straight into a program's memory past the cache, NVMe queues
    per processor, a host memory buffer for drives without memory of their own; TRIM; making and unmounting volumes from within.
-4. mcc in clang's place and microbuild in the Makefile's, and then micros built on micros. mcc compiles 26 of the 37 C files of the
+4. mcc in clang's place and microbuild in the Makefile's, and then micros built on micros. mcc compiles 24 of the 37 C files of the
    kernel once `[[gnu::format]]` is taken out; what the others want of its assembler is the kernel's own instructions
    (port I/O, control registers, `lretq`, `xrstor64`). Programs shared between processes rather than copied at each exec
    (mcc is 7 MB, and a build starts it for every file). Then what the tools after these ask for: epoll, `mremap`, git.
