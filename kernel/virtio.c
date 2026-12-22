@@ -6,9 +6,14 @@
    there is something new, and what only a network card has. A queue is three arrays in our memory: descriptors, each naming a buffer; the
    numbers of those we hand to the device; the numbers of those it has done with. The last two count up for ever, and wrap.
 
-   One queue in, one out, up to 256 buffers of 2 KiB each. A frame has twelve bytes before it that could say what work on it (checksums,
-   cutting into segments) is left to the other side: none, here. What was sent is taken back when the next is sent, so nothing has to
-   interrupt us for that. The device writes to our memory: what it says there is checked before it is used. */
+   One queue in, one out, up to 256 buffers of 2 KiB each. What was sent is taken back when the next is sent, so nothing has to
+   interrupt us for that. The device writes to our memory: what it says there is checked before it is used.
+
+   A frame has twelve bytes before it (Head) that say what work on it is left to the other side: checksums, and the cutting into segments.
+   Where the device can do that, which it says it can if whatever is behind it can, we leave it to it, and take it upon us in turn, for what comes
+   from it: then data between us and the host's own programs is never cut up, and nobody adds it up. Such frames, of up to 64 KiB, take several buffers.
+   On their way in these follow each other in memory, as long as the device uses them in the order we handed them over, for that is the order they
+   go back in; only where the last one is followed by the first, and if a device does it otherwise, is the frame put together elsewhere. */
 #include "k.h"
 
 enum {
@@ -19,11 +24,19 @@ enum {
     SEEN = 1, DRIVER = 2, READY = 4, AGREED = 8, BROKEN = 0x40, FAILED = 0x80,
     /* a network card's own */
     NET_MAC = 0, NET_LINK = 6, NET_MTU = 10, NET_SPEED = 12,
+    F_SUM = 0, F_SUM_IN = 1, F_CUT_IN = 7, F_CUT = 11, F_MERGE = 15, /* checksums and cutting, by the device and, "in", by us; a frame in several buffers */
     F_MTU = 3, F_MAC = 5, F_LINK = 16, F_VERSION_1 = 32, F_IOMMU = 33, F_ORDER = 36, F_SPEED = 63,
-    TO_WRITE = 2,                    /* a descriptor: the device writes there */
+    TO_SUM = 1, SUM_SEEN = 2, CUT_TCP4 = 1, /* a Head's flags, and its `cut` */
+    LONGER = 1, TO_WRITE = 2,        /* a descriptor: the frame goes on in the one that `next` says; the device writes there */
     QUIET = 1,                       /* in what we hand over: no interrupts, please; in what comes back: no need to tell me */
     NBUF = 256, SIZE = 2048, HEAD = 12, NONE = 0xffff,
+    MOST = 44 * 1460, WHOLE = 1 << 16, PARTS = (HEAD + WHOLE + SIZE - 1) / SIZE, /* data in a frame, a frame, and how many buffers it can take */
 };
+typedef struct {
+    uint8_t flags, cut;
+    uint16_t head, mss, at, sum, parts; /* as in Rest; parts: on the way in, how many buffers the frame is in */
+} Head;
+static_assert(sizeof(Head) == HEAD);
 typedef struct {
     uint64_t addr;
     uint32_t len;
@@ -63,6 +76,7 @@ typedef struct {
     WaitQ wait;
     bool link_changed;
     bool poll, lost, stopped, broken;
+    uint8_t *whole; /* a frame put together, HEAD and all */
 } Virtio;
 
 static uint8_t r8(Virtio *n, unsigned off) { return n->regs[off]; }
@@ -107,7 +121,7 @@ static uint16_t back(Queue *q, uint32_t *len)
     return NONE;
 }
 
-static int virtio_send(Nic *nic, const Piece *p, int np, bool more)
+static int virtio_send(Nic *nic, const Piece *p, int np, const Rest *rest, bool more)
 {
     Virtio *n = nic->dev;
     Queue *q = &n->out;
@@ -121,19 +135,33 @@ static int virtio_send(Nic *nic, const Piece *p, int np, bool more)
     } else
         spin_acquire(&q->lock);
     uint32_t wrote;
-    for (uint16_t id; n->nfree < q->size && (id = back(q, &wrote)) != NONE;) n->free[n->nfree++] = id;
+    for (uint16_t id; n->nfree < q->size && (id = back(q, &wrote)) != NONE;)
+        for (bool longer = true; longer && n->nfree < q->size; id = q->desc[id].next & (q->size - 1)) n->free[n->nfree++] = id, longer = q->desc[id].flags & LONGER;
+    size_t len = 0;
+    for (int i = 0; i < np; i++) len += p[i].n;
     int r = -1;
-    uint16_t id = n->nfree ? n->free[n->nfree - 1] : 0;
-    uint8_t *b = q->buf + (size_t)id * SIZE; /* (its first HEAD bytes stay zero) */
-    size_t len = n->nfree ? net_gather(b + HEAD, 1514, p, np) : 0;
-    if (len) {
-        n->nfree--;
-        if (len < 60) memset(b + HEAD + len, 0, 60 - len), len = 60; /* the least a frame may be, less its check sequence */
-        q->desc[id].len = (uint32_t)(HEAD + len);
-        hand(q, id), q->untold = true;
+    if (len <= (rest && rest->mss ? WHOLE : 1514) && (HEAD + len + SIZE - 1) / SIZE <= n->nfree) {
+        uint16_t first = n->free[--n->nfree], id = first;
+        uint8_t *b = q->buf + (size_t)id * SIZE;
+        Head h = rest ? (Head){TO_SUM, rest->mss ? CUT_TCP4 : 0, rest->head, rest->mss, rest->at, rest->sum, 0} : (Head){};
+        memcpy(b, &h, HEAD);
+        size_t used = HEAD;
+        for (int i = 0; i < np; i++)
+            for (size_t done = 0, k; done < p[i].n; done += k, used += k) {
+                if (used == SIZE) {
+                    uint16_t next = n->free[--n->nfree];
+                    q->desc[id].len = SIZE, q->desc[id].flags = LONGER, q->desc[id].next = next;
+                    id = next, b = q->buf + (size_t)id * SIZE, used = 0;
+                }
+                k = MIN(p[i].n - done, SIZE - used);
+                memcpy(b + used, (const uint8_t *)p[i].p + done, k);
+            }
+        if (len < 60) memset(b + used, 0, 60 - len), used += 60 - len; /* the least a frame may be, less its check sequence */
+        q->desc[id].len = (uint32_t)used, q->desc[id].flags = 0;
+        hand(q, first), q->untold = true;
         r = 0;
     }
-    if (q->untold && (!more || !n->nfree)) tell(q);
+    if (q->untold && (!more || r || !n->nfree)) tell(q);
     spin_unlock(&q->lock, f);
     return r;
 }
@@ -151,7 +179,29 @@ static int rx_poll(Virtio *n) /* every frame that has arrived, up to the stack; 
     uint32_t len;
     uint64_t f = spin_lock(&q->lock);
     for (uint16_t id; !n->stopped && (id = back(q, &len)) != NONE; got++) {
-        if (len > HEAD && len <= SIZE) net_rx(&n->nic, q->buf + (size_t)id * SIZE + HEAD, len - HEAD);
+        const uint8_t *b = q->buf + (size_t)id * SIZE;
+        Head h;
+        memcpy(&h, b, HEAD);
+        unsigned parts = has(n, F_MERGE) ? h.parts : 1;
+        bool ok = len > HEAD && len <= SIZE && parts && parts <= PARTS;
+        if (ok && parts > 1) {
+            uint16_t ids[PARTS] = {id};
+            bool straight = true; /* they follow each other, and all but the last are full */
+            size_t total = len;
+            unsigned k = 1;
+            for (; k < parts && (ids[k] = back(q, &len)) != NONE; total += len, k++) {
+                straight = straight && ids[k] == ids[k - 1] + 1 && total == k * SIZE;
+                if (len > SIZE) ok = false, len = 0;
+                if (ok && !straight) {
+                    if (b != n->whole) memcpy(n->whole, b, total), b = n->whole;
+                    memcpy(n->whole + total, q->buf + (size_t)ids[k] * SIZE, len);
+                }
+            }
+            if (ok && k == parts) net_rx(&n->nic, b + HEAD, total - HEAD, h.flags & (TO_SUM | SUM_SEEN));
+            for (unsigned i = 0; i < k; i++) hand(q, ids[i]);
+            continue;
+        }
+        if (ok) net_rx(&n->nic, b + HEAD, len - HEAD, h.flags & (TO_SUM | SUM_SEEN));
         hand(q, id);
     }
     if (got) net_rx_end(), tell(q);
@@ -266,7 +316,13 @@ static const char *attach(Virtio *n) /* what is wrong with it, or null */
     w8(n, STATUS, SEEN), w8(n, STATUS, SEEN | DRIVER);
     for (uint32_t i = 0; i < 2; i++) w32(n, FEATURES_SEL, i), n->features |= (uint64_t)r32(n, FEATURES) << 32 * i;
     uint32_t mtu = has(n, F_MTU) && n->net_len >= NET_MTU + 2 ? *(volatile uint16_t *)(n->net + NET_MTU) : 1500;
-    n->features &= BIT(F_MAC) | BIT(F_LINK) | BIT(F_VERSION_1) | BIT(F_IOMMU) | BIT(F_ORDER) | (n->net_len >= NET_SPEED + 4 ? BIT(F_SPEED) : 0);
+    const char *offload = cmdline_get("offload");
+    if (offload && !strcmp(offload, "off")) n->features &= ~(BIT(F_SUM) | BIT(F_SUM_IN) | BIT(F_CUT) | BIT(F_CUT_IN) | BIT(F_MERGE));
+    if (!has(n, F_SUM)) n->features &= ~BIT(F_CUT);
+    if (!has(n, F_SUM_IN) || !has(n, F_MERGE)) n->features &= ~BIT(F_CUT_IN);
+    if (!has(n, F_CUT_IN)) n->features &= ~BIT(F_MERGE); /* (no other frame needs more than one buffer) */
+    n->features &= BIT(F_SUM) | BIT(F_SUM_IN) | BIT(F_CUT) | BIT(F_CUT_IN) | BIT(F_MERGE) |
+                   BIT(F_MAC) | BIT(F_LINK) | BIT(F_VERSION_1) | BIT(F_IOMMU) | BIT(F_ORDER) | (n->net_len >= NET_SPEED + 4 ? BIT(F_SPEED) : 0);
     if (!has(n, F_VERSION_1)) return "it is of the kind before version 1";
     for (uint32_t i = 0; i < 2; i++) w32(n, ACCEPT_SEL, i), w32(n, ACCEPT, (uint32_t)(n->features >> 32 * i));
     w8(n, STATUS, SEEN | DRIVER | AGREED);
@@ -286,6 +342,11 @@ static const char *attach(Virtio *n) /* what is wrong with it, or null */
     w16(n, CONFIG_VEC, vec2 >= 0 ? 1 : NONE); /* (if it has no room for that one, the thread's look once a second has to do) */
     if (!queue(n, &n->in, 0, bells, bells_len, apart, n->poll ? NONE : 0) || !queue(n, &n->out, 1, bells, bells_len, apart, NONE)) return "its queues cannot be set up";
     n->out.avail->flags = QUIET;
+    uint64_t whole = has(n, F_MERGE) ? page_alloc(5) : 0; /* PARTS buffers fit there */
+    static_assert(PARTS * SIZE <= PAGE << 5);
+    if (has(n, F_MERGE) && !whole) return "there is no memory for it";
+    if (whole) n->whole = P2V(whole);
+    n->nic.sums = has(n, F_SUM), n->nic.most = has(n, F_CUT) ? MOST : 0;
     for (; n->nfree < n->out.size; n->nfree++) n->free[n->nfree] = n->nfree;
     w8(n, STATUS, SEEN | DRIVER | AGREED | READY);
     uint64_t f = spin_lock(&n->in.lock);
@@ -296,6 +357,8 @@ static const char *attach(Virtio *n) /* what is wrong with it, or null */
     n->nic.send = virtio_send, n->nic.push = virtio_push, n->nic.stop = virtio_stop, n->nic.drain = virtio_drain, n->nic.dev = n;
     kprintf("%s: virtio-net at %02x:%02x.%u, %02x:%02x:%02x:%02x:%02x:%02x, %u buffers in, %u out%s\n", n->nic.name, d->bus, d->dev, d->fn, mac[0],
             mac[1], mac[2], mac[3], mac[4], mac[5], n->in.size, n->out.size, n->poll ? ", no MSI-X: looked at 1000 times a second" : "");
+    if (n->nic.sums || has(n, F_SUM_IN))
+        kprintf("%s: checksums%s are left to the device%s\n", n->nic.name, n->nic.most ? " and segments" : "", has(n, F_CUT_IN) ? ", and it leaves them to us" : "");
     if (mtu < 1500) kprintf("%s: datagrams of more than %u bytes do not get through there, it says, and we may send some\n", n->nic.name, mtu);
     net_attach(&n->nic);
     thread_spawn(virtio_thread, n, n->nic.name, -1);

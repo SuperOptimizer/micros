@@ -1,6 +1,6 @@
 #!/bin/sh
 # virtio.sh MICROEMU BUILD_DIR [MICROC]: the network of a virtual machine. What tests micros on microemu's network card tests it here on QEMU's
-# virtio-net: linux.sh, git.sh (with MICROC) and, from microemu's own checkout, net.sh. They start a program that they take for microemu;
+# virtio-net: linux.sh, git.sh (with MICROC) and, from microemu's own checkout, net.sh; and linux.sh once more over a TAP device, where the card takes over checksums and segments. They start a program that they take for microemu;
 # here that is this very script, which starts QEMU for it with as much of microemu's command line as they use. Root, as for linux.sh.
 here=$(cd "$(dirname "$0")" && pwd)
 if [ "${1#-}" = "$1" ]; then
@@ -13,6 +13,8 @@ if [ "${1#-}" = "$1" ]; then
     unset JIT
     sh "$here/linux.sh" "$t/qemu" "$b" > "$t/linux" 2>&1 & linux=$!
     sh "$net" "$t/qemu" "$t" > "$t/net" 2>&1 & net=$!
+    # with checksums and the cutting into segments left to the other side, each way: only over a TAP device does QEMU offer that
+    LOG=virtio-tap TAP=1 unshare -n sh "$here/linux.sh" "$t/qemu" "$b" > "$t/tap" 2>&1 & tap=$!
     # and by itself, with the network that QEMU makes up: an address by DHCP, and the cable pulled out and put back
     mkfifo "$t/m.in" "$t/m.out"
     cat "$t/m.out" > /dev/null & said=$!
@@ -28,8 +30,10 @@ if [ "${1#-}" = "$1" ]; then
     [ "$status $did" = "0 link up by DHCP answers answers answers answers link down link up " ] || { bad=1; echo "FAIL (status $status; the log: $b/virtio-link.log)"; }
     wait $linux || bad=1
     wait $net || bad=1
+    wait $tap || bad=1
     echo "linux.sh:"; cat "$t/linux"
     echo "net.sh:"; cat "$t/net"
+    echo "linux.sh, with offload:"; cat "$t/tap"
     if [ "$3" ]; then
         echo "git.sh:"
         sh "$here/git.sh" "$t/qemu" "$3" "$b" || bad=1
@@ -55,6 +59,8 @@ while [ $# -gt 1 ]; do
     shift
 done
 b=$(cd "$(dirname "$1")" && pwd) esp=$t/esp
+net="dgram,id=net,local.type=unix,local.path=$wire,remote.type=unix,remote.path=$wire.peer"
+[ "$wire" = tap1 ] && net="tap,id=net,ifname=tap1,script=no,downscript=no"
 if cmp -s "$initrd" "$b/initrd.tar"; then
     esp=$b/esp
 else # files of its own: they are a part of the loader, which is linked again with them, as BUILD does it
@@ -69,7 +75,7 @@ cat "$t/monitor.out" > /dev/null & said=$!
 python3 "$here/../tools/mfs.py" image "$t/vol.img" 64 > /dev/null || exit 1
 SMP=$smp MEM=$mem timeout "${limit:-200}" sh "$here/../tools/qemu.sh" "$esp" "$t" "$t/vol.img" -monitor "pipe:$t/monitor" \
     -fw_cfg name=opt/micros/cmdline,string="$(echo "$words" | sed 's/,/,,/g') " \
-    -netdev "dgram,id=net,local.type=unix,local.path=$wire,remote.type=unix,remote.path=$wire.peer" \
+    -netdev "$net" \
     -device virtio-net-pci,netdev=net,mac=02:00:6d:65:6d:75,speed=5000,romfile= < /dev/null
 status=$?
 [ $((status % 2)) = 1 ] && [ $status -lt 124 ] && status=$((status / 2)) # isa-debug-exit's 2 * code + 1

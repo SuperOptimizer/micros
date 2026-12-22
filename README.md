@@ -109,6 +109,8 @@ real machine" is how to try, and what it will and will not do to the machine.
   what it sends back is typed at the terminal; a panic's report is pushed out before the machine stops, and the last
   lines before the power goes. `ping=ADDRESS` sends four echo requests and logs what came of them. A card whose
   interrupt goes missing is noticed within a tenth of a second and looked at by the clock from then on.
+  **Offload:** a virtual machine's card, where the host can (QEMU over a TAP device can), does TCP's checksums and cuts up to 64 KiB at a time
+  into segments, and hands us as much in one piece; `offload=off` does without. The RTL8126 is asked to only with `offload=on`.
 - **Sockets:** Linux's calls for IPv4 datagrams and streams: socket, bind, listen, accept, connect (waiting or not),
   send and receive in their several forms, shutdown, the names of both ends, poll, and read, write, dup and close as
   for any file. TCP keeps what comes ahead of its turn and says so (selective acknowledgement), sends again just what
@@ -230,7 +232,9 @@ them, not copied) show it to need, and it has only run against microemu's model 
 the same knowledge: the two agree with each other, and neither has met the card. The model keeps the many settings
 the card is given at start and checks none of them. Left out on purpose: the PHY's firmware patches and tuning that
 Linux loads (the card links without them, perhaps not at its best speed on every cable), power saving on the link,
-checksum and segmentation offload, more than one queue. If the driver does not know the card's revision it says so
+more than one queue. Checksums and segments can be left to the card with `offload=on`: how to ask it is known from Linux's driver,
+which does so on this card, but ours has only asked a copy of the model that was taught to answer and is not part of microemu
+(with microemu's own card, `offload=on` means no TCP). If the driver does not know the card's revision it says so
 and leaves it alone. Not run at all: a card with no MSI-X (it would be polled), a link going down and up, a lease
 refused at renewal, a second card. TCP has met three other ends: itself, over loopback (`microbuild test :selftest`: three megabytes
 checked byte by byte, a thousand small exchanges, a reader that waits, the refusals, many threads that make, share and drop connections at once; then again with one segment in
@@ -238,8 +242,8 @@ forty lost and one in forty overtaking the rest); the test script's few lines of
 do no selective acknowledgement; and Linux's, across the same card (`microbuild test //tests:linux`: megabytes both ways at once,
 windows shut from either side, twenty connections at once, on a good line and with one frame in fifty lost and one
 delayed each way). It has not met a real network, with its distances and its queues, nor any other system's. What it
-can do for speed has been measured only in QEMU without KVM, where all is slow, against the Linux underneath: 180 to 190 MB/s either
-way, 10700 questions and answers a second one after the other, 190 MB/s over loopback (80, 6300 and 60 when all of TCP had one lock
+can do for speed has been measured only in QEMU without KVM, where all is slow, against the Linux underneath: 480 to 640 MB/s out and
+280 to 400 in where the card does checksums and segments, 175 to 200 and 130 to 160 where it does not, 10700 questions and answers a second one after the other, 190 MB/s over loopback (80, 6300 and 60 when all of TCP had one lock
 and every segment was copied three times out and acknowledged by itself).
 `make net` in microemu is what has run: an address from the command line and by
 DHCP with two renewals, ARP and echo both ways, a machine beyond the gateway, the terminal typed at over the
@@ -325,8 +329,8 @@ requeue is written and not tested: the C library the tests are linked against do
 The first machine is an AMD Zen 5 desktop: 32 threads, three NVMe drives, a Realtek RTL8126 for the network, NVIDIA
 GPUs, xHCI controllers with no keyboard on them, a serial header. So, in order:
 1. A first start there from the USB stick, and whatever its report and its failures say.
-2. Network, the rest of it: the card on the real machine; TCP at speed, what is left of it (checksums and
-   segmentation by the card, a queue per processor, no copy at all on the way out); TLS 1.3 for our tools.
+2. Network, the rest of it: the card on the real machine, and whether it does checksums and segments well enough to be
+   asked to always; TCP at speed, what is left of it (a queue per processor, no copy at all on the way out); TLS 1.3 for our tools.
 3. Storage at speed, the rest of it: writing past the cache, a host memory
    buffer for drives without memory of their own; TRIM; making and unmounting volumes from within.
 4. GPUs: PCI passthrough of BARs, DMA memory and interrupts to the process that runs nvrm.

@@ -5,7 +5,10 @@
 
    One transmit ring and one receive ring of 256 descriptors, each 16 bytes: two words of flags and length, and the
    address of a buffer. A descriptor belongs to the card while its top bit is set. Frames are copied into the transmit
-   buffers; received ones are handed up where they lie and the buffer goes back to the card when the stack returns. */
+   buffers; received ones are handed up where they lie and the buffer goes back to the card when the stack returns.
+
+   The card can do TCP's checksums and cut up data into segments. It is asked to only with offload=on: how it is asked is known from Linux's
+   driver, but neither the card nor microemu's model, which does not do it, has been asked by this one. */
 #include "k.h"
 
 enum {
@@ -16,6 +19,11 @@ enum {
     RX_OK = 1 << 0, RX_ERR = 1 << 1, TX_OK = 1 << 2, TX_ERR = 1 << 3, LINK_CHG = 1 << 5,
     RXDV_GATE = 1 << 19,
     OWN = 1u << 31, RING_END = 1 << 30, FIRST = 1 << 29, LAST = 1 << 28, RX_BAD = 1 << 21,
+    /* and what is left to the card. On the way out: cut up, with where TCP's header is, and mss in the second word; or, all in the second, IP's and
+       TCP's checksum, and where that header is. On the way in: what it was, and which checksum was wrong */
+    CUT = 1 << 26, CUT_AT = 18, MSS_AT = 18, SUM_IP = 1 << 29, SUM_TCP = 1 << 30, SUM_AT = 18, IS_UDP = 1 << 18, IS_TCP = 1 << 17, SUM_BAD = 7 << 14,
+    SUM_IN = 1 << 5, /* in CPLUS */
+    MOST = 42 * 1460, /* the card takes 64000 bytes and 64 segments */
     /* the PHY's registers: the standard ones at 0xa400 + 2 * their number, then Realtek's own */
     BMCR = 0xa400, BMSR = 0xa402, PHYSR = 0xa434, ADV_FAST = 0xa5d4,
     NDESC = 256,
@@ -172,7 +180,7 @@ static void tx_done(Rtl *n) /* tx_lock held: the descriptors the card has finish
 {
     while (n->tx_tail != n->tx_head && !(atomic_load(&n->tx[n->tx_tail].opts1) & OWN)) n->tx_tail = (n->tx_tail + 1) % NDESC;
 }
-static int rtl_send(Nic *nic, const Piece *p, int np, bool more)
+static int rtl_send(Nic *nic, const Piece *p, int np, const Rest *rest, bool more)
 {
     Rtl *n = nic->dev;
     if (n->stopped) return -1;
@@ -185,15 +193,35 @@ static int rtl_send(Nic *nic, const Piece *p, int np, bool more)
     } else
         spin_acquire(&n->tx_lock);
     tx_done(n);
-    uint32_t i = n->tx_head, next = (i + 1) % NDESC;
+    size_t len = 0;
+    for (int k = 0; k < np; k++) len += p[k].n;
+    uint32_t first = n->tx_head, free = (n->tx_tail + NDESC - 1 - first) % NDESC, one = 0, two = 0, one0 = 0;
     int r = -1;
-    uint8_t *b = n->txbuf + (size_t)i * TX_SIZE;
-    size_t len = next != n->tx_tail ? net_gather(b, 1514, p, np) : 0;
-    if (len) {
-        if (len < 60) memset(b + len, 0, 60 - len), len = 60; /* the least a frame may be, less its check sequence */
-        n->tx[i].addr = V2P(b), n->tx[i].opts2 = 0;
-        atomic_store(&n->tx[i].opts1, OWN | FIRST | LAST | (i == NDESC - 1 ? RING_END : 0) | (uint32_t)len);
-        n->tx_head = next, n->untold = true;
+    if (rest && rest->mss) one = CUT | (uint32_t)rest->at << CUT_AT, two = (uint32_t)rest->mss << MSS_AT;
+    else if (rest) two = SUM_IP | SUM_TCP | (uint32_t)rest->at << SUM_AT;
+    if (len <= (rest && rest->mss ? MOST + 114u : 1514) && (len + TX_SIZE - 1) / TX_SIZE <= free) {
+        size_t all = MAX(len, 60), done = 0; /* the least a frame may be, less its check sequence */
+        size_t at = 0; /* in the piece that is being copied */
+        while (done < all) {
+            uint32_t i = n->tx_head;
+            uint8_t *b = n->txbuf + (size_t)i * TX_SIZE;
+            size_t part = MIN(all - done, TX_SIZE), used = 0;
+            while (used < part && np) {
+                size_t k = MIN(p->n - at, part - used);
+                memcpy(b + used, (const uint8_t *)p->p + at, k);
+                used += k, at += k;
+                if (at == p->n) p++, np--, at = 0;
+            }
+            memset(b + used, 0, part - used);
+            done += part;
+            n->tx[i].addr = V2P(b), n->tx[i].opts2 = two;
+            uint32_t word = one | (i == first ? FIRST : 0) | (done == all ? LAST : 0) | (i == NDESC - 1 ? RING_END : 0) | (uint32_t)part;
+            if (i == first) one0 = word;
+            else atomic_store(&n->tx[i].opts1, OWN | word);
+            n->tx_head = (i + 1) % NDESC;
+        }
+        atomic_store(&n->tx[first].opts1, OWN | one0); /* last: with it the card may start */
+        n->untold = true;
         r = 0;
     }
     if (n->untold && (!more || r)) n->untold = false, w16(n, TXPOLL, 1);
@@ -215,7 +243,8 @@ static int rx_poll(Rtl *n) /* every frame that has arrived, up to the stack; how
         Desc *d = &n->rx[n->rx_at];
         uint32_t s = atomic_load(&d->opts1), len = s & 0x3fff;
         if (s & OWN) break;
-        if (!(s & RX_BAD) && (s & (FIRST | LAST)) == (FIRST | LAST) && len >= 18) net_rx(&n->nic, n->rxbuf[n->rx_at], len - 4); /* less the check sequence */
+        bool good = n->nic.sums && ((s & (IS_TCP | IS_UDP | SUM_BAD)) == IS_TCP || (s & (IS_TCP | IS_UDP | SUM_BAD)) == IS_UDP);
+        if (!(s & RX_BAD) && (s & (FIRST | LAST)) == (FIRST | LAST) && len >= 18) net_rx(&n->nic, n->rxbuf[n->rx_at], len - 4, good); /* less the check sequence */
         d->opts2 = 0;
         atomic_store(&d->opts1, OWN | (s & RING_END) | RX_SIZE);
         n->rx_at = (n->rx_at + 1) % NDESC;
@@ -310,6 +339,8 @@ static bool attach(PciDev *d)
         return false;
     }
     n->cplus = r16(n, CPLUS) & (1 << 13 | 1 << 6 | 1 << 5 | 3);
+    const char *offload = cmdline_get("offload");
+    if (offload && !strcmp(offload, "on")) n->cplus |= SUM_IN, n->nic.sums = true, n->nic.most = MOST;
     take(n);
     uint8_t *mac = n->nic.mac;
     for (unsigned i = 0; i < 6; i++) mac[i] = r8(n, MAC0_BKP + i); /* the one it was made with */
@@ -349,6 +380,7 @@ static bool attach(PciDev *d)
     n->nic.send = rtl_send, n->nic.push = rtl_push, n->nic.stop = rtl_stop, n->nic.dev = n;
     kprintf("%s: RTL8126 (%03x) at %02x:%02x.%u, %02x:%02x:%02x:%02x:%02x:%02x%s\n", n->nic.name, xid, d->bus, d->dev, d->fn, mac[0], mac[1], mac[2],
             mac[3], mac[4], mac[5], n->poll ? ", no MSI-X: looked at 1000 times a second" : "");
+    if (n->nic.sums) kprintf("%s: checksums and segments are left to the card (offload=on)\n", n->nic.name);
     cards[ncards++] = n;
     net_attach(&n->nic);
     thread_spawn(rtl_thread, n, n->nic.name, -1);

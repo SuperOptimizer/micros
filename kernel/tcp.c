@@ -129,27 +129,20 @@ static uint32_t range_within(const Range *r, int n, uint32_t a, uint32_t b) /* h
 
 /* One segment out, with no connection behind it needed: what a reset is. Its data is in two pieces, which may be empty. 0, or -1. */
 static int emit(uint32_t lip, uint32_t rip, uint16_t lport, uint16_t rport, uint32_t seq, uint32_t ack, uint8_t flags, uint32_t wnd, const uint8_t *opt,
-                size_t optlen, const Piece *data, bool more)
+                size_t optlen, const Piece *data, uint32_t mss, bool more)
 {
-    uint8_t h[60], pseudo[12];
-    size_t hl = 20 + optlen, n = data ? data[0].n + data[1].n : 0;
+    uint8_t h[60];
+    size_t hl = 20 + optlen;
     put16(h, lport), put16(h + 2, rport), put32(h + 4, seq), put32(h + 8, ack);
     h[12] = (uint8_t)(hl / 4 << 4), h[13] = flags, put16(h + 14, MIN(wnd, 65535)), put16(h + 16, 0), put16(h + 18, 0);
     memcpy(h + 20, opt, optlen);
-    put32(pseudo, lip), put32(pseudo + 4, rip), put16(pseudo + 8, 6), put16(pseudo + 10, (uint32_t)(hl + n));
-    uint32_t sum = net_sum(h, hl, net_sum(pseudo, 12, 0));
-    if (n) {
-        uint32_t second = net_sum(data[1].p, data[1].n, 0);
-        sum = net_sum(data[0].p, data[0].n, sum) + (data[0].n & 1 ? (second >> 8 | (second & 255) << 8) : second); /* (it starts in the middle of a word) */
-    }
-    put16(h + 16, net_fold(sum));
-    return ip_send(lip, rip, 6, h, hl, data, n ? 2 : 0, more);
+    return ip_send(lip, rip, h, hl, data, data && data[0].n ? 2 : 0, mss, more);
 }
 static void reset(uint32_t lip, uint32_t rip, uint16_t lport, uint16_t rport, uint32_t seq, uint32_t ack, uint8_t flags)
 {
-    emit(lip, rip, lport, rport, seq, ack, flags, 0, nullptr, 0, nullptr, false);
+    emit(lip, rip, lport, rport, seq, ack, flags, 0, nullptr, 0, nullptr, MSS, false);
 }
-/* A segment of a connection: its flags, and n bytes of the send buffer from `off` past snd_una. -1: it could not go. more: others follow, and ip_push(). */
+/* A segment of a connection, or, with more data than one takes, several that the card makes of it: its flags, and n bytes of the send buffer from `off` past snd_una. -1: it could not go. more: others follow, and ip_push(). */
 static int segment(Tcp *c, uint32_t seq, uint8_t flags, uint32_t off, uint32_t n, bool more)
 {
     uint8_t opt[40];
@@ -166,7 +159,7 @@ static int segment(Tcp *c, uint32_t seq, uint8_t flags, uint32_t off, uint32_t n
         for (int i = 0; i < k; i++, ol += 8) put32(opt + ol, c->ahead[i].a), put32(opt + ol + 4, c->ahead[i].b);
     }
     if (emit(c->lip, c->rip, c->lport, c->rport, seq, c->rcv_nxt, flags, syn ? free : free >> c->rcv_ws, opt, ol,
-             (Piece[2]){{c->sbuf + at, n1}, {c->sbuf, n - n1}}, more)) /* (a SYN's window is in bytes) */
+             (Piece[2]){{c->sbuf + at, n1}, {c->sbuf, n - n1}}, c->mss, more)) /* (a SYN's window is in bytes) */
         return -1;
     c->adv = free, c->owed = 0, unset(&c->ack_at);
     if (n) c->answers = c->asked, c->asked = false;
@@ -270,18 +263,22 @@ static void output(Tcp *c, bool force)
 {
     if (c->state != ESTABLISHED && c->state != CLOSE_WAIT && c->state != FIN_WAIT_1 && c->state != CLOSING && c->state != LAST_ACK) return;
     bool sent = false;
+    uint32_t most = MAX(MIN(net_most(c->rip), 64u * c->mss) / c->mss, 1) * c->mss; /* at a time: whole segments */
     for (;; force = false) {
         uint32_t flight = c->snd_nxt - c->snd_una, out = in_flight(c), seq, n;
+        uint32_t some = MIN(most, MAX((c->cwnd > out ? c->cwnd - out : 0) / c->mss, 1) * c->mss); /* ... as the congestion window allows */
         bool fin, again = lost_next(c, &seq, &n);
         if (again) {
             uint32_t off = seq - c->snd_una, stretch = n;
-            n = MIN(MIN(n, c->mss), c->s_len - off), fin = c->fin_sent && n < stretch && off + n == c->s_len;
+            n = MIN(MIN(n, some), c->s_len - off), fin = c->fin_sent && n < stretch && off + n == c->s_len;
             if (out && out + n > c->cwnd && !force) break;
         } else {
             if (c->fin_sent) break;
             uint32_t left = c->s_len - flight, room = c->snd_wnd > flight ? c->snd_wnd - flight : 0;
             if (force && !flight && !room) room = 1;
-            seq = c->snd_nxt, n = MIN(MIN(left, room), c->mss), fin = c->wr_shut && n == left;
+            seq = c->snd_nxt, n = MIN(MIN(left, room), some);
+            if (n > c->mss && n < left) n -= n % c->mss;
+            fin = c->wr_shut && n == left;
             if (!n && !fin) break;
             if (out && out + n > c->cwnd) break;
             if (flight && n < c->mss && n < left) break; /* the window's last crumbs: more of it comes with an acknowledgement */
@@ -290,10 +287,11 @@ static void output(Tcp *c, bool force)
         int bad = segment(c, seq, ACK | (off + n == c->s_len ? PSH : 0) | (fin ? FIN : 0), off, n, true);
         if (!set(&c->resend_at)) timer(&c->resend_at, now_ns() + c->rto);
         if (bad) break; /* the card has no room, or there is no way there: it is as if we had not tried, and an acknowledgement or the clock comes back to it */
-        sent = true, atomic_fetch_add(&n_sent, 1);
+        uint32_t k = n > c->mss ? (n + c->mss - 1) / c->mss : 1;
+        sent = true, atomic_fetch_add(&n_sent, k);
         if (again) {
             c->again = seq + n + fin, c->timed_at = 0; /* (an acknowledgement would not say which of the two it is for) */
-            atomic_fetch_add(&n_again, 1);
+            atomic_fetch_add(&n_again, k);
         } else {
             if (!c->timed_at && c->mode == STEADY) c->timed_at = now_ns(), c->timed_seq = seq + n + fin;
             c->snd_nxt += n + fin, c->fin_sent = fin;
@@ -492,11 +490,11 @@ static void come_in(Tcp *l, uint32_t dst, uint32_t src, uint16_t sport, const ui
     spin_release(&c->lock);
     put(c);
 }
-void tcp_in(uint32_t src, uint32_t dst, const uint8_t *s, size_t len)
+void tcp_in(uint32_t src, uint32_t dst, const uint8_t *s, size_t len, bool good)
 {
     uint8_t pseudo[12];
     put32(pseudo, src), put32(pseudo + 4, dst), put16(pseudo + 8, 6), put16(pseudo + 10, (uint32_t)len);
-    if (len < 20 || net_fold(net_sum(s, len, net_sum(pseudo, 12, 0)))) return;
+    if (len < 20 || (!good && net_fold(net_sum(s, len, net_sum(pseudo, 12, 0))))) return;
     size_t hl = (s[12] >> 4) * 4u;
     if (hl < 20 || hl > len) return;
     uint16_t sport = get16(s), dport = get16(s + 2);
@@ -602,7 +600,7 @@ void tcp_in(uint32_t src, uint32_t dst, const uint8_t *s, size_t len)
         uint32_t take = MIN(n, room > off ? room - off : 0);
         if (take < n) fin = false;
         if (off || take < n || c->nahead) want_ack = true; /* the other side is to know of every hole and of every one that is filled */
-        if (n > c->seg) c->seg = n;
+        if (n > c->seg) c->seg = MIN(n, MSS); /* (what comes may be several segments that the card, or the other side of it, made one of) */
         if (take && !off)
             store(c, 0, data, take), ready(c, take), c->owed += take;
         else if (take && range_add(c->ahead, &c->nahead, seq, seq + take))
