@@ -8,7 +8,7 @@
    buffers; received ones are handed up where they lie and the buffer goes back to the card when the stack returns.
 
    The card can do TCP's checksums and cut up data into segments. It is asked to only with offload=on: how it is asked is known from Linux's
-   driver, but neither the card nor microemu's model, which does not do it, has been asked by this one. */
+   driver, and microemu's model answers as that one expects, but the card has not been asked by this one. */
 #include "k.h"
 
 enum {

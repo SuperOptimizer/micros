@@ -233,8 +233,7 @@ the same knowledge: the two agree with each other, and neither has met the card.
 the card is given at start and checks none of them. Left out on purpose: the PHY's firmware patches and tuning that
 Linux loads (the card links without them, perhaps not at its best speed on every cable), power saving on the link,
 more than one queue. Checksums and segments can be left to the card with `offload=on`: how to ask it is known from Linux's driver,
-which does so on this card, but ours has only asked a copy of the model that was taught to answer and is not part of microemu
-(with microemu's own card, `offload=on` means no TCP). If the driver does not know the card's revision it says so
+which does so on this card, and microemu's model answers as that driver expects (`make net` there), which is as much as is known. If the driver does not know the card's revision it says so
 and leaves it alone. Not run at all: a card with no MSI-X (it would be polled), a link going down and up, a lease
 refused at renewal, a second card. TCP has met three other ends: itself, over loopback (`microbuild test :selftest`: three megabytes
 checked byte by byte, a thousand small exchanges, a reader that waits, the refusals, many threads that make, share and drop connections at once; then again with one segment in
