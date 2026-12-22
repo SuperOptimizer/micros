@@ -346,6 +346,7 @@ void mutex_lock(Mutex *m);
 void mutex_unlock(Mutex *m);
 void rw_lock(RwLock *l, bool write);
 void rw_unlock(RwLock *l);
+void rw_again(RwLock *l); /* whoever holds it as a reader holds it once more, for somebody else to let go of */
 void thread_leave_user(void); /* the running thread is done with its process: a kernel thread again, on the kernel's tables */
 void thread_join(Thread *t); /* waits for it and frees it: every thread is joined exactly once */
 [[noreturn]] void thread_exit(void);
@@ -394,12 +395,19 @@ int pci_msix_enable(PciDev *d);            /* the number of vectors the device h
 void pci_msix_set(PciDev *d, int i, int vec, uint32_t apic_id);
 
 /* nvme.c */
+typedef struct BlkIo { /* a request under way */
+    void (*done)(struct BlkIo *); /* called when it is, once, from an interrupt or with one's locks held: it may not sleep, nor ask a disk for anything */
+    uint32_t left, result;
+    uint16_t status; /* 0: it went well */
+    WaitQ wait;      /* the driver's */
+} BlkIo;
 typedef struct Blk {
     char name[16];
     uint64_t nblocks;
     uint32_t block_size;
     int (*rw)(struct Blk *b, uint64_t lba, uint32_t n, void *buf, bool write); /* buf: direct-map memory; 0 or -1 */
     int (*pages)(struct Blk *b, uint64_t lba, const uint64_t *pa, uint32_t n, bool write); /* n whole pages of memory, wherever each is; the list lies inside one page */
+    bool (*begin)(struct Blk *b, uint64_t lba, const uint64_t *pa, uint32_t n, BlkIo *io); /* the same, to read, without waiting: io->done is told. false: not now, and nothing was begun */
     int (*flush)(struct Blk *b); /* what has been written stays written if the power goes */
     void *dev;
     struct Blk *next;

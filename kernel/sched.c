@@ -400,6 +400,14 @@ void rw_unlock(RwLock *l)
     spin_unlock(&l->lock, f);
 }
 
+void rw_again(RwLock *l)
+{
+    uint64_t f = spin_lock(&l->lock);
+    assert(l->held > 0);
+    l->held++;
+    spin_unlock(&l->lock, f);
+}
+
 static void timer_irq(Frame *, void *)
 {
     Cpu *c = this_cpu();

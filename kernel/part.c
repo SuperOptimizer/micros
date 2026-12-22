@@ -30,6 +30,11 @@ static int pages(Blk *b, uint64_t lba, const uint64_t *pa, uint32_t n, bool writ
     Part *p = b->dev;
     return lba + (uint64_t)n * (PAGE / b->block_size) > b->nblocks ? -1 : p->of->pages(p->of, p->start + lba, pa, n, write);
 }
+static bool begin(Blk *b, uint64_t lba, const uint64_t *pa, uint32_t n, BlkIo *io)
+{
+    Part *p = b->dev;
+    return lba + (uint64_t)n * (PAGE / b->block_size) <= b->nblocks && p->of->begin(p->of, p->start + lba, pa, n, io);
+}
 static int flush(Blk *b)
 {
     Part *p = b->dev;
@@ -39,7 +44,7 @@ static Blk **add(Blk **tail, Blk *of, int index, uint64_t start, uint64_t n) /* 
 {
     Part *p = kzalloc(sizeof *p);
     if (!p) return tail;
-    p->blk = (Blk){.nblocks = n, .block_size = of->block_size, .rw = rw, .pages = pages, .flush = flush, .dev = p}, p->of = of, p->start = start;
+    p->blk = (Blk){.nblocks = n, .block_size = of->block_size, .rw = rw, .pages = pages, .begin = begin, .flush = flush, .dev = p}, p->of = of, p->start = start;
     ksnprintf(p->blk.name, sizeof p->blk.name, index ? "%sp%d" : "%s", of->name, index);
     return *tail = &p->blk, &p->blk.next;
 }

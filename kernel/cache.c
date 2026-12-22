@@ -7,17 +7,22 @@
    line), and kept: taken page by page from the allocator it would leave no large pages for anybody else.
 
    A page is found by its file and place in a hash. `lock` guards all of that, and is held for moments only: whoever uses
-   a page's memory has it pinned. A page being read in is there but not `valid`; whoever wants it waits. */
+   a page's memory has it pinned. A page being read in is there but not `valid`; whoever wants it waits.
+
+   Who reads a file from one end to the other should not wait for the disk at every step, so what comes next is asked for ahead of
+   time. The first page of each such stretch is marked with its length; whoever comes by the mark, and that is when he has all of
+   the stretch before him, asks for the one after it, twice as long, up to 4 MiB. The marks are in the pages, so any number of readers go
+   through one file at once, each at his own place, and a file that is all here costs nothing but the marks. */
 #include "fs.h"
 
 typedef struct {
     Node *n; /* null: nobody's */
     uint64_t at;
     uint32_t hnext, dnext; /* in its hash chain, or among the free; among its file's dirty ones */
-    uint16_t pins;
+    uint16_t pins, mark; /* mark: here begins a stretch of so many pages, and what follows it has not been asked for */
     bool valid, dirty, used /* since the hand last passed */, held /* it has been promised a block */;
 } CPage;
-enum { PER = 512, LIST = 512 }; /* pages in 2 MiB; the most pages in one request to a disk */
+enum { PER = 512, LIST = 512, FEW = 32, FAR = 1024 }; /* pages in 2 MiB; the most in one request to a disk; the shortest and the longest stretch read ahead */
 static Spin lock;
 static CPage *pg; /* from 1: 0 is none */
 static uint32_t cap, made, hand, freed, *hash, nhash;
@@ -90,37 +95,112 @@ void disk_stir(bool now)
     spin_unlock(&writer.lock, f);
 }
 
+/* Pages for up to `want` blocks from `at` on, none of which is there yet: how many, their numbers in ids and their memory in list. */
+static uint32_t claim(Node *n, uint64_t at, uint64_t want, uint32_t *ids, uint64_t *list, bool *there)
+{
+    uint32_t k = 0;
+    uint64_t f = spin_lock(&lock);
+    *there = find(n, at);
+    while (!*there && k < want && !find(n, at + k) && (ids[k] = take(n, at + k))) list[k] = phys(ids[k]), k++;
+    spin_unlock(&lock, f);
+    return k;
+}
+static void came(Node *n, uint64_t at, const uint32_t *ids, const uint64_t *list, uint32_t k, bool well) /* and now they are read, or not */
+{
+    if (at + k > n->size / PAGE) memset((char *)P2V(list[k - 1]) + n->size % PAGE, 0, PAGE - n->size % PAGE); /* what lies past the end is anything */
+    uint64_t f = spin_lock(&lock);
+    for (uint32_t i = 0; i < k; i++) {
+        pg[ids[i]].pins = 0, pg[ids[i]].valid = well;
+        if (!well) discard(ids[i]);
+    }
+    wq_wake(&filled, ALL);
+    spin_unlock(&lock, f);
+}
 /* Up to `want` blocks from `at` on, none of which is there yet, read in with one request: 0, an error, or 1 if there was no page
    to be had. It may be fewer. The file is locked, one way or the other. */
-static long fill(Node *n, uint64_t at, uint64_t want)
+static long fill(Node *n, uint64_t at, uint64_t want, bool mark)
 {
     uint64_t run, disk = map_find(n, at, &run), lpa = page_alloc(0), *list = P2V(lpa);
-    uint32_t ids[LIST], k = 0;
+    uint32_t ids[LIST];
+    bool there;
     if (!lpa) return -ENOMEM;
-    want = MIN(MIN(want, LIST), MIN(run, blocks(n->size) - at));
-    uint64_t f = spin_lock(&lock);
-    bool there = find(n, at);
-    while (!there && k < want && !find(n, at + k) && (ids[k] = take(n, at + k))) list[k] = phys(ids[k]), k++;
-    spin_unlock(&lock, f);
+    uint32_t k = claim(n, at, MIN(MIN(want, LIST), MIN(run, blocks(n->size) - at)), ids, list, &there);
     if (!k) {
         page_free(lpa, 0);
         return there ? 0 : 1;
     }
     long r = 0;
+    if (mark) pg[ids[0]].mark = (uint16_t)k; /* (ours until it is valid) */
     if (!disk)
         for (uint32_t i = 0; i < k; i++) memset(P2V(list[i]), 0, PAGE);
     else if (n->vol->b->pages(n->vol->b, disk * (PAGE / n->vol->b->block_size), list, k, false))
         r = -EIO;
-    if (at + k > n->size / PAGE) memset((char *)P2V(list[k - 1]) + n->size % PAGE, 0, PAGE - n->size % PAGE); /* what lies past the end is anything */
-    f = spin_lock(&lock);
-    for (uint32_t i = 0; i < k; i++) {
-        pg[ids[i]].pins = 0, pg[ids[i]].valid = !r;
-        if (r) discard(ids[i]);
-    }
-    wq_wake(&filled, ALL);
-    spin_unlock(&lock, f);
+    came(n, at, ids, list, k, !r);
     page_free(lpa, 0);
     return r;
+}
+
+/* The same without waiting. The file stays locked for reading until it is done: nothing is cut off it, and none of its blocks
+   given to another, while the disk writes to its pages. */
+typedef struct {
+    BlkIo io;
+    Node *n;
+    uint64_t at, *list;
+    uint32_t k, ids[LIST];
+} Ahead;
+static void ahead_done(BlkIo *io)
+{
+    Ahead *a = (Ahead *)io; /* its first member */
+    Node *n = a->n;
+    came(n, a->at, a->ids, a->list, a->k, !io->status); /* (a failure is for whoever wants the page to find out) */
+    page_free(V2P(a->list), 0);
+    kfree(a);
+    rw_unlock(&n->lock);
+}
+static uint32_t ahead_some(Node *n, uint64_t at, uint64_t want) /* one request: how many blocks it is for */
+{
+    uint64_t run, disk = map_find(n, at, &run), lpa;
+    bool there;
+    if (!disk) return 0; /* a hole: nothing to wait for */
+    Ahead *a = kmalloc(sizeof *a);
+    if (!a || !(lpa = page_alloc(0))) {
+        kfree(a);
+        return 0;
+    }
+    *a = (Ahead){.io.done = ahead_done, .n = n, .at = at, .list = P2V(lpa)};
+    uint32_t k = a->k = claim(n, at, MIN(MIN(want, LIST), run), a->ids, a->list, &there);
+    rw_again(&n->lock);
+    if (k && n->vol->b->begin(n->vol->b, disk * (PAGE / n->vol->b->block_size), a->list, k, &a->io)) return k;
+    if (k) came(n, at, a->ids, a->list, k, false);
+    rw_unlock(&n->lock);
+    page_free(lpa, 0);
+    kfree(a);
+    return 0;
+}
+static void ahead(Node *n, uint64_t at, uint64_t want) /* the next stretch, or what is missing of it; n->lock held for reading */
+{
+    uint64_t end = blocks(n->size), got = 0, f;
+    if (at >= end) return;
+    want = MIN(MIN(want, end - at), MAX(cap / 16, 1));
+    for (bool here = true; here && got < want;) { /* some of it may be here */
+        f = spin_lock(&lock);
+        for (int i = 0; i < 64 && got < want && (here = find(n, at + got)); i++) got++;
+        spin_unlock(&lock, f);
+    }
+    for (uint32_t k, tries = 8; got < want && tries-- && (k = ahead_some(n, at + got, want - got)); got += k) {}
+    f = spin_lock(&lock);
+    uint32_t i = got ? find(n, at) : 0;
+    if (i) pg[i].mark = (uint16_t)got;
+    spin_unlock(&lock, f);
+}
+/* Block `at` is not here. Is somebody going through the file who will want what comes after it? He is if the eight before it are here. */
+static bool onward(Node *n, uint64_t at)
+{
+    bool yes = true;
+    uint64_t f = spin_lock(&lock);
+    for (uint64_t i = 1; yes && i <= 8 && i <= at; i++) yes = find(n, at - i);
+    spin_unlock(&lock, f);
+    return yes;
 }
 
 static long move(uint64_t buf, void *k, uint64_t n, bool write, bool user)
@@ -137,20 +217,22 @@ long file_read(Node *n, uint64_t buf, uint64_t len, uint64_t off, bool user)
     len = off < n->size ? MIN(len, n->size - off) : 0;
     while (!err && done < len) {
         uint64_t at = (off + done) / PAGE, last = (off + len - 1) / PAGE;
-        uint32_t ids[32], k = 0;
-        uint64_t f = spin_lock(&lock);
+        uint32_t ids[32], k = 0, mark = 0;
+        uint64_t next = 0, f = spin_lock(&lock);
         for (uint32_t i; k < countof(ids) && at + k <= last && (i = find(n, at + k));) {
-            if (pg[i].valid)
+            if (pg[i].valid) {
+                if (pg[i].mark) mark = pg[i].mark, next = at + k + mark, pg[i].mark = 0;
                 pg[i].pins++, pg[i].used = true, ids[k++] = i;
-            else if (k)
+            } else if (k)
                 break;
             else
                 wq_sleep(&filled, &lock);
         }
         spin_unlock(&lock, f);
-        if (!k) { /* not here; and if it is where the last read ended, what comes after it is wanted next */
-            bool on = at == n->ra;
-            err = fill(n, at, on ? LIST : last - at + 1);
+        if (mark) ahead(n, next, MIN(MAX(2 * mark, FEW), FAR));
+        if (!k) { /* not here */
+            bool on = onward(n, at);
+            err = fill(n, at, on ? MAX(last - at + 1, FEW) : last - at + 1, on);
             if (err == 1) disk_stir(true), thread_sleep(1000000), err = 0;
             continue;
         }
@@ -161,7 +243,6 @@ long file_read(Node *n, uint64_t buf, uint64_t len, uint64_t off, bool user)
         f = spin_lock(&lock);
         for (uint32_t i = 0; i < k; i++) pg[ids[i]].pins--;
         spin_unlock(&lock, f);
-        n->ra = (off + done) / PAGE + ((off + done) % PAGE != 0);
     }
     rw_unlock(&n->lock);
     return done ? (long)done : err;
@@ -342,7 +423,7 @@ static uint32_t page_of(Node *n, uint64_t at, bool load, bool *fresh, long *err)
             pg[i].valid = *fresh = true;
         }
         if (i) return i;
-        long r = load && at < blocks(n->size) ? fill(n, at, 1) : 1;
+        long r = load && at < blocks(n->size) ? fill(n, at, 1, false) : 1;
         if (r < 0) {
             *err = r;
             return 0;

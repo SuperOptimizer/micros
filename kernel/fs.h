@@ -44,7 +44,6 @@ struct Node {
     uint64_t nmapped, dsize; /* blocks in all of them; the size the disk has been told, which counts only what has been written there */
     uint32_t dirty, ndirty;  /* cache.c: its pages that the disk does not have yet */
     Node *dnext, *dprev;
-    uint64_t ra; /* where a read would go on from the last one */
 };
 
 /* fs.c */

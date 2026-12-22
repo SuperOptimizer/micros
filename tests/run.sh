@@ -3,9 +3,9 @@
 # test disk are in DIR. With `test` it runs its self tests (kernel/test.c), which include the programs of tests/user and
 # tests/glibc, and leaves QEMU through isa-debug-exit, status 1 for "all passed" (the device gives 2 * code + 1). One of those
 # programs reads the terminal: each time it asks, this types at the serial port. With `test=disk`, the second time, it has only the
-# disk tests, which find what they left on the volume the first time; between the two and after them tools/mfs.py, which shares no
-# code with the kernel, looks at the volume and puts more files on it. With `test=panic` the kernel faults on purpose: status 3 and
-# a report with a backtrace are the pass.
+# disk tests, which find what they left on the volume the first time, and little memory for what is on disks, so that they have to
+# be read; between the two and after them tools/mfs.py, which shares no code with the kernel, looks at the volume and puts more
+# files on it. With `test=panic` the kernel faults on purpose: status 3 and a report with a backtrace are the pass.
 esp=$1 b=$2 vol=$2/testvol.img tools=$(dirname "$0")/../tools
 mfs="python3 $tools/mfs.py"
 $mfs image "$vol" 160 --label test > /dev/null && $mfs put "$vol" "$tools/../tests/root/etc" / > /dev/null || exit 1
@@ -48,7 +48,7 @@ if ! $mfs check "$vol" || [ "$($mfs get "$vol" /etc/hostname -)" != micros ] || 
     echo "FAIL: the volume, as the first start left it ($vol)"
     exit 1
 fi
-boot disk "test=disk $TEST_CMDLINE"
+boot disk "test=disk $TEST_CMDLINE cache=16"
 grep -a '^disk: \|volume' "$b/disk.log"
 rm -rf "$b/back"
 if [ "$status" -ne 1 ] || ! grep -aq '^disk: ok, all as it was left' "$b/disk.log" || ! $mfs check "$vol" || ! $mfs get "$vol" / "$b/back" ||

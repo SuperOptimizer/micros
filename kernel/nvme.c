@@ -1,6 +1,7 @@
-/* NVMe. One admin queue and one I/O queue pair a controller so far, completions by MSI-X (polled where there is none,
-   or before threads can sleep), synchronous reads and writes of physically contiguous buffers. Every namespace of a
-   controller is a disk. */
+/* NVMe. An admin queue and an I/O queue pair for every processor a controller, if it has that many; what a processor asks for is
+   done, and said to be, on its own. Completions come by MSI-X (polled where there is none, or before threads can sleep). A
+   request may take several commands, which the disk has all at once; whoever makes it sleeps until they are done, or goes on
+   and is told. Every namespace of a controller is a disk. */
 #include "k.h"
 
 typedef struct {
@@ -21,19 +22,20 @@ typedef struct {
     Cmd *sq;
     Cpl *cq;
     volatile uint32_t *sq_bell, *cq_bell;
-    uint16_t sq_tail, cq_head, phase;
+    uint16_t sq_tail, cq_head, phase, id;
+    uint32_t nbusy;
     struct {
-        bool busy, done, left; /* left: its command timed out; the slot is free again when the controller answers */
-        uint16_t status;
-        uint32_t result;
-        WaitQ wait;
+        bool busy;
+        BlkIo *io; /* whose it is; null: nobody's any more, and the slot is free again when the controller answers after all */
+        uint64_t since;
     } slot[DEPTH]; /* a command's id is its slot */
     WaitQ full;    /* threads waiting for a free slot */
 } Queue;
 typedef struct {
     PciDev *pci;
     volatile uint8_t *regs;
-    Queue admin, io;
+    Queue admin, **io; /* I/O queue i is processor i's, and that of those `nio` further on */
+    uint32_t nio, stride;
     bool cached;     /* it keeps writes in memory that forgets, until told to flush */
     bool poll, lost; /* lost: an interrupt has gone missing before */
     int index;
@@ -48,7 +50,10 @@ static Blk **blks_tail = &blks; /* in the order they are found */
 static Nvme *ctrls[16];
 static int nctrls;
 #define MAX_NS 16
-#define TIMEOUT ((uint64_t)30000000000)
+#define SECOND ((uint64_t)1000000000)
+#define TIMEOUT (30 * SECOND)
+enum { NO_ANSWER = 0xffff };
+static void ended(BlkIo *io);
 
 enum { CAP = 0, CC = 0x14, CSTS = 0x1c, AQA = 0x24, ASQ = 0x28, ACQ = 0x30, BELLS = 0x1000 };
 static uint32_t r32(Nvme *n, unsigned off) { return *(volatile uint32_t *)(n->regs + off); }
@@ -56,84 +61,155 @@ static uint64_t r64(Nvme *n, unsigned off) { return *(volatile uint64_t *)(n->re
 static void w32(Nvme *n, unsigned off, uint32_t v) { *(volatile uint32_t *)(n->regs + off) = v; }
 static void w64(Nvme *n, unsigned off, uint64_t v) { *(volatile uint64_t *)(n->regs + off) = v; }
 
-static void reap(Queue *q) /* q->lock held: every completion that has arrived */
+/* Every completion that has arrived (q->lock held): true if one of them had been there for long, or so it seems. */
+static bool reap(Queue *q)
 {
-    bool any = false;
+    bool any = false, old = false;
     for (Cpl *e; ((e = &q->cq[q->cq_head])->status & 1) == q->phase; any = true) {
-        if (e->cid < DEPTH && q->slot[e->cid].left) {
-            q->slot[e->cid].left = q->slot[e->cid].busy = false;
+        atomic_thread_fence(memory_order_acquire); /* the rest of it is there if the phase is */
+        if (e->cid < DEPTH && q->slot[e->cid].busy) {
+            BlkIo *io = q->slot[e->cid].io;
+            old |= now_ns() - q->slot[e->cid].since > SECOND / 2;
+            q->slot[e->cid].busy = false, q->nbusy--;
             wq_wake(&q->full, 1);
-        } else if (e->cid < DEPTH && q->slot[e->cid].busy) {
-            q->slot[e->cid].status = e->status >> 1, q->slot[e->cid].result = e->result;
-            q->slot[e->cid].done = true;
-            wq_wake(&q->slot[e->cid].wait, 1);
+            if (io) {
+                if (e->status >> 1) io->status = e->status >> 1;
+                io->result = e->result;
+                ended(io);
+            }
         }
         if (++q->cq_head == DEPTH) q->cq_head = 0, q->phase ^= 1;
     }
     if (any) *q->cq_bell = q->cq_head;
+    return old;
 }
-static void nvme_irq(Frame *, void *arg)
+static void ended(BlkIo *io) /* one of its commands; with the last it is done */
+{
+    if (--io->left) return;
+    if (io->done) io->done(io);
+    else wq_wake(&io->wait, 1);
+}
+static void expire(Nvme *n, Queue *q) /* commands the controller has not answered for too long have failed */
+{
+    for (unsigned id = 0; id < DEPTH && q->nbusy; id++) {
+        BlkIo *io = q->slot[id].io;
+        if (!q->slot[id].busy || !io || now_ns() - q->slot[id].since < TIMEOUT) continue;
+        kprintf("nvme%d: a command was not answered in %lu seconds (queue %u)\n", n->index, TIMEOUT / SECOND, q->id);
+        q->slot[id].io = nullptr, io->status = NO_ANSWER;
+        ended(io);
+    }
+}
+static void nvme_irq(Frame *, void *arg) /* one vector a controller, on every processor that has a queue: this one's */
 {
     Nvme *n = arg;
-    for (Queue *q = &n->admin; q; q = q == &n->admin ? &n->io : nullptr) {
-        if (!q->cq) continue;
+    uint32_t cpu = this_cpu()->id;
+    for (Queue *q = cpu ? nullptr : &n->admin, *own = cpu < n->nio ? n->io[cpu] : nullptr; q || own; q = own, own = nullptr) {
+        if (!q) continue;
         spin_acquire(&q->lock);
-        reap(q);
+        if (q->cq) reap(q);
         spin_release(&q->lock);
     }
 }
 
-/* Runs one command to completion: 0, or -1 with the controller's status printed. A thread sleeps meanwhile; anything
-   that cannot (interrupts off, the idle thread, a controller without interrupts) polls. A sleeper looks for itself once
-   a second, so an interrupt that never arrives costs time and not the machine; a command the controller never answers
-   fails after half a minute, and its slot stays taken until it does. */
-static int submit(Nvme *n, Queue *q, Cmd *c, uint32_t *result)
+/* Once a second while anything is under way: an interrupt that never arrives costs time and not the machine, and a command the
+   controller never answers fails after half a minute; its slot stays taken until it does. */
+static struct {
+    Spin lock;
+    WaitQ wait;
+    atomic_bool on;
+} watch;
+static bool look(void) /* is anything under way? */
 {
-    uint64_t f = spin_lock(&q->lock);
-    Cpu *cpu = this_cpu();
-    bool sleep = !n->poll && sched_up && (f & RFLAGS_IF) && cpu->cur != cpu->idle;
-    unsigned id;
-    for (;;) {
-        for (id = 0; id < DEPTH - 1 && q->slot[id].busy; id++) {}
-        if (id < DEPTH - 1) break;
-        if (sleep)
-            wq_sleep(&q->full, &q->lock);
-        else
-            reap(q);
-    }
-    q->slot[id].busy = true, q->slot[id].done = false;
-    c->cid = (uint16_t)id;
-    q->sq[q->sq_tail] = *c;
-    if (++q->sq_tail == DEPTH) q->sq_tail = 0;
-    *q->sq_bell = q->sq_tail;
-    uint64_t deadline = now_ns() + TIMEOUT;
-    while (!q->slot[id].done) {
-        if (sleep) {
-            if (wq_wait(&q->slot[id].wait, &q->lock, now_ns() + 1000000000, 0) != TIMEDOUT || q->slot[id].done) continue;
-            reap(q);
-            if (q->slot[id].done && !n->lost) {
+    bool busy = false;
+    for (int i = 0; i < nctrls; i++) {
+        Nvme *n = ctrls[i];
+        for (uint32_t k = 0; k <= n->nio; k++) {
+            Queue *q = k ? n->io[k - 1] : &n->admin;
+            uint64_t f = spin_lock(&q->lock);
+            if (q->nbusy && reap(q) && !n->poll && !n->lost) {
                 n->lost = true;
                 kprintf("nvme%d: a command was done and no interrupt said so\n", n->index);
             }
-        } else {
-            reap(q);
-            if (!q->slot[id].done) spin_release(&q->lock), cpu_relax(), spin_acquire(&q->lock);
-        }
-        if (!q->slot[id].done && now_ns() > deadline) {
-            q->slot[id].left = true;
+            expire(n, q);
+            for (unsigned id = 0; id < DEPTH; id++) busy |= q->slot[id].busy && q->slot[id].io;
             spin_unlock(&q->lock, f);
-            kprintf("nvme%d: command %x was not answered in %lu seconds\n", n->index, c->opc, TIMEOUT / 1000000000);
-            return -1;
         }
     }
-    uint16_t status = q->slot[id].status;
-    if (result) *result = q->slot[id].result;
-    q->slot[id].busy = false;
-    wq_wake(&q->full, 1);
-    spin_unlock(&q->lock, f);
-    if (status) kprintf("nvme%d: command %x failed, status %x\n", n->index, c->opc, status);
-    return status ? -1 : 0;
+    return busy;
 }
+static void watcher(void *)
+{
+    for (;;) {
+        uint64_t f = spin_lock(&watch.lock);
+        while (!atomic_load(&watch.on)) wq_sleep(&watch.wait, &watch.lock);
+        spin_unlock(&watch.lock, f);
+        do thread_sleep(SECOND);
+        while (look());
+        atomic_store(&watch.on, false);
+        if (look()) atomic_store(&watch.on, true); /* it began just before, and saw us still here */
+    }
+}
+
+/* A command into q (its lock held, and a slot free), not yet told to the controller. */
+static void issue(Queue *q, Cmd *c, BlkIo *io)
+{
+    unsigned id = 0;
+    while (q->slot[id].busy) id++;
+    q->slot[id].busy = true, q->slot[id].io = io, q->slot[id].since = now_ns();
+    q->nbusy++, io->left++;
+    c->cid = (uint16_t)id;
+    q->sq[q->sq_tail] = *c;
+    if (++q->sq_tail == DEPTH) q->sq_tail = 0;
+}
+static void ring(Queue *q)
+{
+    atomic_thread_fence(memory_order_release);
+    *q->sq_bell = q->sq_tail;
+    if (!atomic_load(&watch.on)) {
+        spin_acquire(&watch.lock);
+        atomic_store(&watch.on, true);
+        wq_wake(&watch.wait, 1);
+        spin_release(&watch.lock);
+    }
+}
+/* q's lock held, with f from taking it: may this thread sleep until an interrupt? Not with interrupts off, nor the idle thread. */
+static bool sleepy(Nvme *n, uint64_t f) { return !n->poll && sched_up && (f & RFLAGS_IF) && this_cpu()->cur != this_cpu()->idle; }
+static void pause(Nvme *n, Queue *q) /* for who may not */
+{
+    reap(q), expire(n, q);
+    spin_release(&q->lock), cpu_relax(), spin_acquire(&q->lock);
+}
+static void room(Nvme *n, Queue *q, bool sleep) /* until there is a slot */
+{
+    if (q->nbusy < DEPTH - 1) return;
+    ring(q);
+    while (q->nbusy >= DEPTH - 1)
+        if (sleep) wq_sleep(&q->full, &q->lock);
+        else pause(n, q);
+}
+/* Until all of io's commands are done: 0, or -1 with the controller's status printed. */
+static int await(Nvme *n, Queue *q, BlkIo *io, uint64_t f, const char *what)
+{
+    bool sleep = sleepy(n, f);
+    ring(q);
+    while (io->left)
+        if (sleep) wq_sleep(&io->wait, &q->lock);
+        else pause(n, q);
+    spin_unlock(&q->lock, f);
+    if (io->status && io->status != NO_ANSWER) kprintf("nvme%d: %s failed, status %x\n", n->index, what, io->status);
+    return io->status ? -1 : 0;
+}
+static int submit(Nvme *n, Queue *q, Cmd *c, uint32_t *result, const char *what)
+{
+    BlkIo io = {0};
+    uint64_t f = spin_lock(&q->lock);
+    room(n, q, sleepy(n, f));
+    issue(q, c, &io);
+    int r = await(n, q, &io, f, what);
+    if (result) *result = io.result;
+    return r;
+}
+static Queue *mine(Nvme *n) { return n->io[this_cpu()->id % n->nio]; }
 
 static int rw(Blk *b, uint64_t lba, uint32_t count, void *buf, bool write)
 {
@@ -152,7 +228,7 @@ static int rw(Blk *b, uint64_t lba, uint32_t count, void *buf, bool write)
             for (uint64_t i = 0; first + i * PAGE < len; i++) list[i] = pa + first + i * PAGE;
         } else if (len > first)
             c.prp2 = pa + first;
-        int r = submit(n, &n->io, &c, nullptr);
+        int r = submit(n, mine(n), &c, nullptr, write ? "a write" : "a read");
         if (list) page_free(V2P(list), 0);
         if (r) return -1;
         lba += nb, count -= nb, buf = (char *)buf + len;
@@ -160,26 +236,58 @@ static int rw(Blk *b, uint64_t lba, uint32_t count, void *buf, bool write)
     return 0;
 }
 
-/* Whole pages, each wherever it is. The list of them can be the controller's own: it is in one page, and names no more
-   than a page of PRPs holds. */
+/* Whole pages, each wherever it is: the command for the first of them, and for how many. The list of them can be the controller's
+   own: it is in one page, and names no more than a page of PRPs holds. */
+static uint32_t most(Ns *ns) { return MAX(ns->max_blocks >> (12 - ns->lba_shift), 1); }
+static Cmd pages_cmd(Ns *ns, uint64_t lba, const uint64_t *pa, uint32_t n, bool write)
+{
+    return (Cmd){.opc = write ? 1 : 2, .nsid = ns->nsid, .prp1 = pa[0], .prp2 = n < 2 ? 0 : n == 2 ? pa[1] : V2P(pa + 1),
+                 .cdw10 = (uint32_t)lba, .cdw11 = (uint32_t)(lba >> 32), .cdw12 = (n << (12 - ns->lba_shift)) - 1};
+}
 static int rw_pages(Blk *b, uint64_t lba, const uint64_t *pa, uint32_t npages, bool write)
 {
     Ns *ns = b->dev;
-    uint32_t per = 1u << (12 - ns->lba_shift), most = MAX(ns->max_blocks / per, 1);
-    if (lba + (uint64_t)npages * per > b->nblocks) return -1;
-    for (uint32_t n; npages; npages -= n, pa += n, lba += (uint64_t)n * per) {
-        n = MIN(npages, most);
-        Cmd c = {.opc = write ? 1 : 2, .nsid = ns->nsid, .prp1 = pa[0], .prp2 = n < 2 ? 0 : n == 2 ? pa[1] : V2P(pa + 1),
-                 .cdw10 = (uint32_t)lba, .cdw11 = (uint32_t)(lba >> 32), .cdw12 = n * per - 1};
-        if (submit(ns->n, &ns->n->io, &c, nullptr)) return -1;
+    Nvme *n = ns->n;
+    if (lba + ((uint64_t)npages << (12 - ns->lba_shift)) > b->nblocks) return -1;
+    if (!npages) return 0;
+    Queue *q = mine(n);
+    BlkIo io = {0};
+    uint64_t f = spin_lock(&q->lock);
+    bool sleep = sleepy(n, f);
+    for (uint32_t k; npages; npages -= k, pa += k, lba += (uint64_t)k << (12 - ns->lba_shift)) {
+        k = MIN(npages, most(ns));
+        Cmd c = pages_cmd(ns, lba, pa, k, write);
+        room(n, q, sleep);
+        issue(q, &c, &io);
     }
-    return 0;
+    return await(n, q, &io, f, write ? "a write" : "a read");
+}
+/* The same, reading, and nobody waits. Only if there is room for all of it at once, and half the queue is left for those who do wait. */
+static bool begin(Blk *b, uint64_t lba, const uint64_t *pa, uint32_t npages, BlkIo *io)
+{
+    Ns *ns = b->dev;
+    Nvme *n = ns->n;
+    if (n->poll || !npages || lba + ((uint64_t)npages << (12 - ns->lba_shift)) > b->nblocks) return false;
+    Queue *q = mine(n);
+    uint64_t f = spin_lock(&q->lock);
+    bool fits = q->nbusy + UP(npages, most(ns)) / most(ns) <= DEPTH / 2;
+    if (fits) {
+        io->left = 0, io->status = 0;
+        for (uint32_t k; npages; npages -= k, pa += k, lba += (uint64_t)k << (12 - ns->lba_shift)) {
+            k = MIN(npages, most(ns));
+            Cmd c = pages_cmd(ns, lba, pa, k, false);
+            issue(q, &c, io);
+        }
+        ring(q);
+    }
+    spin_unlock(&q->lock, f);
+    return fits;
 }
 static int flush(Blk *b)
 {
     Ns *ns = b->dev;
     Cmd c = {.nsid = ns->nsid};
-    return ns->n->cached ? submit(ns->n, &ns->n->io, &c, nullptr) : 0;
+    return ns->n->cached ? submit(ns->n, mine(ns->n), &c, nullptr, "a flush") : 0;
 }
 
 static bool wait_ready(Nvme *n, uint32_t want, uint64_t ms)
@@ -190,12 +298,36 @@ static bool wait_ready(Nvme *n, uint32_t want, uint64_t ms)
     }
     return true;
 }
-static void queue_init(Nvme *n, Queue *q, unsigned id, unsigned stride)
+static bool queue_init(Nvme *n, Queue *q, unsigned id)
 {
-    q->sq = P2V(page_zalloc(0)), q->cq = P2V(page_zalloc(0));
-    q->phase = 1;
-    q->sq_bell = (volatile uint32_t *)(n->regs + BELLS + (2 * id) * stride);
-    q->cq_bell = (volatile uint32_t *)(n->regs + BELLS + (2 * id + 1) * stride);
+    uint64_t sq = page_zalloc(0), cq = page_zalloc(0);
+    if (!sq || !cq) return false;
+    q->sq = P2V(sq), q->cq = P2V(cq);
+    q->phase = 1, q->id = (uint16_t)id;
+    q->sq_bell = (volatile uint32_t *)(n->regs + BELLS + (2 * id) * n->stride);
+    q->cq_bell = (volatile uint32_t *)(n->regs + BELLS + (2 * id + 1) * n->stride);
+    return true;
+}
+/* I/O queues for as many processors as it has queues and interrupts for: how many there are. */
+static uint32_t queues_make(Nvme *n, uint32_t want)
+{
+    uint32_t got;
+    Cmd c = {.opc = 9, .cdw10 = 7, .cdw11 = (want - 1) << 16 | (want - 1)}; /* set features: so many of either kind; it says how many we may have */
+    if (submit(n, &n->admin, &c, &got, "asking for queues")) return 0;
+    want = MIN(want, MIN(got & 0xffff, got >> 16) + 1);
+    if (!(n->io = kzalloc(want * sizeof *n->io))) return 0;
+    for (uint32_t i = 0; i < want; i++) {
+        Queue *q = kzalloc(sizeof *q);
+        if (!q || !queue_init(n, q, i + 1)) break;
+        c = (Cmd){.opc = 5, .prp1 = V2P(q->cq), .cdw10 = (DEPTH - 1) << 16 | (i + 1), .cdw11 = n->poll ? 1 : i << 16 | 3}; /* its completion queue, interrupt i */
+        if (submit(n, &n->admin, &c, nullptr, "making a queue")) break;
+        c = (Cmd){.opc = 1, .prp1 = V2P(q->sq), .cdw10 = (DEPTH - 1) << 16 | (i + 1), .cdw11 = (i + 1) << 16 | 1}; /* its submission queue, onto that */
+        if (submit(n, &n->admin, &c, nullptr, "making a queue")) break;
+        n->io[i] = q;
+        atomic_thread_fence(memory_order_release);
+        n->nio = i + 1;
+    }
+    return n->nio;
 }
 static void trim(char *s, const uint8_t *src, int n)
 {
@@ -209,7 +341,7 @@ static void namespace(Nvme *n, uint32_t nsid, uint64_t max_bytes, uint8_t *id, c
 {
     Cmd c = {.opc = 6, .nsid = nsid, .prp1 = V2P(id)}; /* identify: the namespace */
     memset(id, 0, PAGE);
-    if (submit(n, &n->admin, &c, nullptr)) return;
+    if (submit(n, &n->admin, &c, nullptr, "looking at a namespace")) return;
     uint64_t nblocks;
     memcpy(&nblocks, id, 8);
     const uint8_t *fmt = id + 128 + 4 * (id[26] & 0xf); /* the format in use: metadata bytes (16 bits), block size as a power of two */
@@ -224,21 +356,22 @@ static void namespace(Nvme *n, uint32_t nsid, uint64_t max_bytes, uint8_t *id, c
     ns->n = n, ns->nsid = nsid, ns->lba_shift = shift;
     ns->max_blocks = (uint32_t)(MIN(max_bytes, 512 * PAGE) >> shift); /* 512 pages: what one PRP list page holds */
     ksnprintf(ns->blk.name, sizeof ns->blk.name, "nvme%dn%u", n->index, nsid);
-    ns->blk.nblocks = nblocks, ns->blk.block_size = 1u << shift, ns->blk.rw = rw, ns->blk.pages = rw_pages, ns->blk.flush = flush, ns->blk.dev = ns;
+    ns->blk.nblocks = nblocks, ns->blk.block_size = 1u << shift, ns->blk.rw = rw, ns->blk.pages = rw_pages, ns->blk.begin = begin,
+    ns->blk.flush = flush, ns->blk.dev = ns;
     *blks_tail = &ns->blk, blks_tail = &ns->blk.next;
-    kprintf("%s: %s (%s), %lu MiB, %u-byte blocks, %s\n", ns->blk.name, model, serial, nblocks << shift >> 20, ns->blk.block_size,
-            n->poll ? "polled" : "MSI-X");
+    kprintf("%s: %s (%s), %lu MiB, %u-byte blocks, %u queue%s, %s\n", ns->blk.name, model, serial, nblocks << shift >> 20, ns->blk.block_size,
+            n->nio, n->nio == 1 ? "" : "s", n->poll ? "polled" : "MSI-X");
 }
 
 static void attach(PciDev *d, int index)
 {
     Nvme *n = kzalloc(sizeof *n);
-    if (!n || !d->bar[0].size) return;
+    if (!n || !d->bar[0].size || nctrls == countof(ctrls)) return;
     n->pci = d, n->index = index;
     pci_enable(d);
     n->regs = vm_map_mmio(d->bar[0].base, d->bar[0].size, PTE_UC);
     uint64_t cap = r64(n, CAP), ms = ((cap >> 24 & 0xff) + 1) * 500;
-    unsigned stride = 4u << (cap >> 32 & 0xf);
+    n->stride = 4u << (cap >> 32 & 0xf);
     if (cap == ~0ull || (cap >> 48 & 0xf) || (cap & 0xffff) + 1 < DEPTH) { /* gone; pages larger than ours only; short queues */
         kprintf("nvme%d: not a controller we can drive (capabilities %lx)\n", index, cap);
         return;
@@ -249,12 +382,15 @@ static void attach(PciDev *d, int index)
         return;
     }
     /* Interrupts before the controller is enabled: it decides how to signal a queue when the queue is made. */
-    int vec = pci_msix_enable(d) > 0 ? irq_alloc(nvme_irq, n) : -1;
-    if (vec >= 0)
-        pci_msix_set(d, 0, vec, this_cpu()->apic_id);
-    else
-        n->poll = true;
-    queue_init(n, &n->admin, 0, stride);
+    uint32_t want = 1; /* the first queue and the admin queue share the first interrupt, on this processor: the first */
+    int nvec = pci_msix_enable(d), vec = nvec > 0 ? irq_alloc(nvme_irq, n) : -1;
+    if (vec < 0) n->poll = true;
+    else {
+        pci_msix_set(d, 0, vec, cpus[0]->apic_id);
+        for (; want < (uint32_t)MIN(nvec, ncpu) && atomic_load(&cpus[want]->online) && cpus[want]->apic_id < 255; want++)
+            pci_msix_set(d, (int)want, vec, cpus[want]->apic_id);
+    }
+    if (!queue_init(n, &n->admin, 0)) return;
     w32(n, AQA, (DEPTH - 1) << 16 | (DEPTH - 1));
     w64(n, ASQ, V2P(n->admin.sq)), w64(n, ACQ, V2P(n->admin.cq));
     w32(n, CC, 4 << 20 | 6 << 16 | 1); /* 16-byte completions, 64-byte commands, 4 KiB pages, go */
@@ -263,25 +399,19 @@ static void attach(PciDev *d, int index)
         return;
     }
 
-    if (nctrls < (int)countof(ctrls)) ctrls[nctrls++] = n;
+    ctrls[nctrls++] = n; /* (the watcher sees it from here on) */
     uint8_t *id = P2V(page_zalloc(0));
     char model[41], serial[21];
     Cmd c = {.opc = 6, .prp1 = V2P(id), .cdw10 = 1}; /* identify: the controller */
-    if (submit(n, &n->admin, &c, nullptr)) return;
+    if (submit(n, &n->admin, &c, nullptr, "looking at the controller")) return;
     trim(model, id + 24, 40), trim(serial, id + 4, 20);
     n->cached = id[525] & 1;
     uint64_t max_bytes = id[77] ? PAGE << ((cap >> 48 & 0xf) + id[77]) : ~0ull;
-    queue_init(n, &n->io, 1, stride);
-    c = (Cmd){.opc = 9, .cdw10 = 7}; /* set features: one I/O queue pair */
-    if (submit(n, &n->admin, &c, nullptr)) return;
-    c = (Cmd){.opc = 5, .prp1 = V2P(n->io.cq), .cdw10 = (DEPTH - 1) << 16 | 1, .cdw11 = n->poll ? 1 : 3}; /* completion queue 1, interrupt 0 */
-    if (submit(n, &n->admin, &c, nullptr)) return;
-    c = (Cmd){.opc = 1, .prp1 = V2P(n->io.sq), .cdw10 = (DEPTH - 1) << 16 | 1, .cdw11 = 1 << 16 | 1}; /* submission queue 1, onto it */
-    if (submit(n, &n->admin, &c, nullptr)) return;
+    if (!queues_make(n, want)) return;
 
     uint32_t *list = P2V(page_zalloc(0)), nsids[MAX_NS], nns = 0;
     c = (Cmd){.opc = 6, .prp1 = V2P(list), .cdw10 = 2}; /* identify: the namespaces in use, lowest first */
-    if (!submit(n, &n->admin, &c, nullptr))
+    if (!submit(n, &n->admin, &c, nullptr, "listing the namespaces"))
         while (nns < MAX_NS && list[nns]) nsids[nns] = list[nns], nns++;
     page_free(V2P(list), 0);
     for (uint32_t i = 0; i < nns; i++) namespace(n, nsids[i], max_bytes, id, model, serial);
@@ -305,5 +435,6 @@ void nvme_shutdown(void)
 void nvme_init(void)
 {
     int i = 0;
+    if (pci_find_class(1, 8, 2, nullptr)) thread_spawn(watcher, nullptr, "nvme", 0);
     for (PciDev *d = nullptr; (d = pci_find_class(1, 8, 2, d));) attach(d, i++);
 }

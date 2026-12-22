@@ -287,7 +287,9 @@ void vol_node(Vol *v, Node *n)
 void vol_node_gone(Node *n)
 {
     Vol *v = n->vol;
+    rw_lock(&n->lock, true); /* nobody has it open, but what was read ahead may still be on its way */
     file_drop(n);
+    rw_unlock(&n->lock);
     mutex_lock(&v->lock);
     for (uint32_t i = 0; i < n->next; i++) give_up(v, n->ext[i].disk, n->ext[i].count);
     if ((*n->vprev = n->vnext)) n->vnext->vprev = n->vprev;

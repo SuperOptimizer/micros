@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -227,6 +228,70 @@ static void *writer(void *arg)
     return NULL;
 }
 
+/* Readers that go through a file, each at a place and with a stride of its own, while it is cut in half and written again. What is there is always
+   right: a read may be short, never wrong. (It says something only where the memory for the disks is smaller than FLOW: tests/run.sh's second start.) */
+enum { FLOW = 24 << 20, STREAMS = 5, STRIDE = 200000 };
+static atomic_int flowing;
+static void *stream(void *arg)
+{
+    int me = (int)(intptr_t)arg, fd = open("flow", O_RDONLY);
+    unsigned char *b = malloc(STRIDE);
+    uint64_t off = (uint64_t)me * (FLOW / STREAMS), got = 0;
+    size_t n = (size_t[]){4096, 1000, 65536, STRIDE, 30000}[me];
+    CHECK(fd >= 0 && b);
+    while (b && (flowing || got < FLOW / 2) && failed < 20) {
+        ssize_t r = pread(fd, b, n, (off_t)off);
+        CHECK(r >= 0 && same(b, off, (size_t)r, 5));
+        off += (uint64_t)r, got += (uint64_t)r;
+        if (r <= 0) off = 0, got++;
+    }
+    CHECK(!close(fd));
+    free(b);
+    return NULL;
+}
+static void flow(void)
+{
+    pthread_t t[STREAMS];
+    int fd = open("flow", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(fd >= 0);
+    flowing = 1;
+    for (int round = 0; round < 3; round++) {
+        for (uint64_t off = round ? FLOW / 2 : 0; off < FLOW; off += BUF) fill(buf, off, BUF, 5), CHECK(pwrite(fd, buf, BUF, (off_t)off) == BUF);
+        CHECK(!fsync(fd));
+        for (int i = 0; i < STREAMS && !round; i++) CHECK(!pthread_create(&t[i], NULL, stream, (void *)(intptr_t)i));
+        if (round < 2) CHECK(!ftruncate(fd, FLOW / 2));
+    }
+    flowing = 0;
+    for (int i = 0; i < STREAMS; i++) CHECK(!pthread_join(t[i], NULL));
+    for (uint64_t off = 0; off < FLOW; off += BUF) CHECK(pread(fd, buf, BUF, (off_t)off) == BUF && same(buf, off, BUF, 5));
+    CHECK(!close(fd) && !unlink("flow"));
+}
+
+/* Files begun to be read and removed at once, with what was read ahead of them still on its way: what is written next, which gets their
+   memory and their room, must not be touched by it. */
+static void gone(void)
+{
+    enum { FILES = 24 };
+    static unsigned char new[BUF];
+    char name[16];
+    for (int i = 0; i < FILES; i++) {
+        sprintf(name, "gone%d", i), fill(buf, 0, BUF, (uint32_t)(100 + i));
+        int fd = open(name, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        CHECK(fd >= 0 && write(fd, buf, BUF) == BUF && !fsync(fd) && !close(fd));
+    }
+    int next = open("next", O_RDWR | O_CREAT | O_EXCL, 0600);
+    CHECK(next >= 0);
+    for (int i = 0; i < FILES; i++) {
+        sprintf(name, "gone%d", i);
+        int fd = open(name, O_RDONLY);
+        fill(new, 0, BUF, (uint32_t)i);
+        CHECK(fd >= 0 && read(fd, buf, 200000) == 200000 && !unlink(name) && !close(fd) && pwrite(next, new, BUF, i % 4 * BUF) == BUF);
+        CHECK(same(buf, 0, 200000, (uint32_t)(100 + i)));
+        for (int k = 0; k < 4 && i % 4 == 3; k++) CHECK(pread(next, buf, BUF, k * BUF) == BUF && same(buf, 0, BUF, (uint32_t)(i - 3 + k)));
+    }
+    CHECK(!close(next) && !unlink("next"));
+}
+
 static uint64_t space(void) /* free, in KiB */
 {
     struct statvfs s;
@@ -279,6 +344,7 @@ int main(int argc, char **argv)
             CHECK((fd = open(name, O_RDONLY)) >= 0 && read(fd, buf, BUF) == (ssize_t)n && same(buf, 0, n, ROUNDS - 1) && !close(fd) && !unlink(name));
         }
         CHECK(!unlink("big") && !unlink("sparse") && !unlink("mess") && !unlink("kept"));
+        flow(), gone();
         sync();
         if (!failed) printf("disk: ok, all as it was left (%d MiB read in %.0f ms)\n", BIG >> 20, (t2 - t1) * 1000);
         return failed ? 1 : 0;
@@ -294,7 +360,7 @@ int main(int argc, char **argv)
     pthread_t t[WRITERS];
     for (int i = 0; i < WRITERS; i++) CHECK(!pthread_create(&t[i], NULL, writer, (void *)(intptr_t)i));
     for (int i = 0; i < WRITERS; i++) CHECK(!pthread_join(t[i], NULL));
-    full();
+    flow(), gone(), full();
     big_check(), mess_check(size), small_check(0);
     CHECK(rename("big", "/tmp/big") == -1 && errno == EXDEV && link("big", "/tmp/big") == -1 && errno == EXDEV);
     CHECK((fd = open("kept", O_WRONLY | O_CREAT, 0600)) >= 0 && !fsync(fd) && !close(fd));

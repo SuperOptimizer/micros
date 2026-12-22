@@ -54,9 +54,9 @@ real machine" is how to try, and what it will and will not do to the machine.
 - **Threads:** kernel threads on per-processor run queues, preemptive, with sleep, join and wait queues; no timer tick
   while a processor has at most one runnable thread.
 - **PCI Express:** every function, from ACPI's MCFG; BARs, capabilities, MSI-X.
-- **NVMe:** every namespace of every controller; reads and writes by interrupt, any number of blocks. A command that
-  is never answered fails after half a minute, a lost interrupt costs a second, and the drives are told before the
-  power goes.
+- **NVMe:** every namespace of every controller; reads and writes by interrupt, any number of blocks, a large
+  request as many commands at once. Each processor has a queue of its own, where the drive has enough. A command
+  that is never answered fails after half a minute, a lost interrupt costs a second, and the drives are told before the power goes.
 - **Power:** off and restart through ACPI's registers (`poweroff` and `restart` on the command line, the `reboot`
   system call), and the power button, which turns the machine off cleanly. I/O memory management units that firmware left on are turned
   off, so that devices reach the memory they are given.
@@ -81,7 +81,8 @@ real machine" is how to try, and what it will and will not do to the machine.
   After a power cut a volume is as it was at some moment, never in between: nothing to repair, no check to run. What
   `fsync`, `fdatasync`, `sync` or `syncfs` returned from is there; the rest follows within some five seconds, and
   before the kernel turns the machine off. What has been read or waits to be written is kept in up to an eighth of
-  memory (`cache=MiB`). A disk that fails to write is not written to again, and programs get `EIO`. `tools/mfs.py` makes volumes
+  memory (`cache=MiB`). What a program will want next of a file it goes through is read ahead
+  of it, up to 4 MiB, for any number of readers of one file at once. A disk that fails to write is not written to again, and programs get `EIO`. `tools/mfs.py` makes volumes
   on Linux, checks them and copies files in and out.
 - **Files in memory:** a tree filled from the initrd (a tar archive inside the loader, read in place until a file is
   written): directories, symbolic and hard links, rename, truncate, stat, the `*at` calls; descriptors with dup, fcntl
@@ -239,7 +240,9 @@ which shares no code with the kernel, must find there exactly what the finished 
 its flushes taken out, or that gives freed blocks out too early, fails it.) That believes a drive that says it has flushed, and that
 a drive's sectors are old or new. Damage to a volume's log is noticed by checksum, and the volume is then left alone, except that a
 bad block at the log's very end cannot be told from a power cut; one of the two super blocks can be lost. Files' data has
-no checksum. How fast it is has not been measured where it would mean something, nor has it run with more than 160 MiB,
+no checksum. How fast it is has not been measured where it would mean something: only in QEMU without KVM, on a disk made to take
+2 ms for every request, where reading ahead and many commands at once made one reader six times as fast (45 to 282 MiB/s) and one
+writer too (41 to 271). `speed /VOLUME` (`tests/glibc/speed.c`, in the initrd) measures it on any machine. Nor has it run with more than 160 MiB,
 or many thousands of files: all names and extents are in memory, and read at boot.
 
 QEMU here is 8.2 without KVM, whose emulated processor has neither x2APIC nor a TSC-deadline timer. Those two paths
@@ -298,7 +301,8 @@ requeue is written and not tested: the C library the tests are linked against do
 - **Linux's system calls.** Our tools are static Linux executables already; the same files should run on both.
 - **Pinned threads, no tick.** A thread lives on one processor: a process's threads are dealt round the processors as
   they are made, and stay. A processor running one thread takes no timer interrupts.
-- **Devices by MSI-X, queues per processor** (NVMe has one queue pair so far).
+- **Devices by MSI-X, queues per processor.** A thread stays where it is, so what it asks a drive for
+  is asked, answered and noticed on one processor.
 - **Plain C23.** Everything a compiler has to be special for is in `x86.h`, two `.S` files and the loader. clang and
   mcc both build the kernel, and microbuild is all that runs them: there is no Makefile.
 
@@ -308,7 +312,7 @@ GPUs, xHCI controllers with no keyboard on them, a serial header. So, in order:
 1. A first start there from the USB stick, and whatever its report and its failures say.
 2. Network, the rest of it: the card on the real machine; TCP at speed (delayed acknowledgements, buffers handed up
    and down without a copy, a lock per connection, a queue per processor); TLS 1.3 for our tools.
-3. Storage at speed: reading ahead without waiting, reading straight into a program's memory past the cache, NVMe queues
-   per processor, a host memory buffer for drives without memory of their own; TRIM; making and unmounting volumes from within.
+3. Storage at speed, the rest of it: reading straight into a program's memory past the cache, a cache with more than one lock,
+   a host memory buffer for drives without memory of their own; TRIM; making and unmounting volumes from within.
 4. GPUs: PCI passthrough of BARs, DMA memory and interrupts to the process that runs nvrm.
 5. xHCI and a keyboard; the power button by interrupt.
