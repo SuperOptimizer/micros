@@ -280,6 +280,20 @@ uint64_t uvm_flags(uint64_t root, uint64_t va)
     spin_unlock(&lock, f);
     return flags;
 }
+uint32_t uvm_pages(uint64_t root, uint64_t va, uint32_t n, uint64_t *pa)
+{
+    uint32_t k = 0;
+    uint64_t f = spin_lock(&lock);
+    while (k < n && va < USER_END) {
+        int level;
+        uint64_t *e = leaf(P2V(root), va, &level);
+        if (!e || (*e & (PTE_U | PTE_W | PTE_SHARED)) != (PTE_U | PTE_W)) break;
+        uint64_t base = *e & PTE_ADDR & ~(SIZE(level) - 1), end = NEXT(va, level);
+        for (; k < n && va < end; va += PAGE) pa[k++] = base + (va & (SIZE(level) - 1));
+    }
+    spin_unlock(&lock, f);
+    return k;
+}
 int uvm_move(uint64_t root, uint64_t from, uint64_t to, uint64_t len)
 {
     uint64_t *r = P2V(root), f = spin_lock(&lock), off = 0;

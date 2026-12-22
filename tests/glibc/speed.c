@@ -1,17 +1,23 @@
-/* How fast a volume is: `speed DIR [MiB]` writes a file of that size there (256), reads it by one reader from start to end, by eight that
-   each have a part of it, and by as many that want 4 KiB here and there, and removes it. What is read has to come from the
-   disk, so the file should be larger than the memory for the disks' contents: cache=16 on the command line, say. */
+/* How fast a volume is: `speed DIR [MiB]` writes a file of that size there (256), reads it by one reader from start to end, by one
+   that wants it straight in its memory (O_DIRECT), by eight that each have a part of it, and by as many that want 4 KiB here and
+   there, and removes it. What is read has to come from the disk, so the file should be larger than the memory for the disks'
+   contents: cache=16 on the command line, say. */
+#define _GNU_SOURCE
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#ifndef O_DIRECT
+#define O_DIRECT 040000
+#endif
 
 enum { READERS = 8, BUF = 1 << 20, PAGE = 4096, WANTED = 500 };
-static int fd, scattered;
+static int fd, dfd, scattered;
 static uint64_t size;
 static uint64_t word(uint64_t at) { return at * 0x9e3779b97f4a7c15u ^ at >> 7; }
 static double now(void)
@@ -20,7 +26,7 @@ static double now(void)
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
 }
-static uint64_t part(unsigned char *b, uint64_t from, uint64_t to) /* what was wrong */
+static uint64_t part(int fd, unsigned char *b, uint64_t from, uint64_t to) /* what was wrong */
 {
     uint64_t bad = 0;
     for (uint64_t n; from < to; from += n) {
@@ -35,7 +41,7 @@ static void *reader(void *arg)
     uint64_t me = (uint64_t)(uintptr_t)arg, bad = 0, x = me * 977 + 1;
     unsigned char *b = malloc(BUF);
     if (!b) return (void *)1;
-    if (!scattered) bad = part(b, size / READERS * me, size / READERS * (me + 1));
+    if (!scattered) bad = part(fd, b, size / READERS * me, size / READERS * (me + 1));
     for (int i = 0; scattered && i < WANTED; i++) {
         uint64_t at = (x = x * 6364136223846793005u + 1442695040888963407u) % (size / PAGE) * PAGE;
         bad += pread(fd, b, PAGE, (off_t)at) != PAGE || *(uint64_t *)b != word(at);
@@ -59,13 +65,13 @@ static uint64_t together(void)
 
 int main(int argc, char **argv)
 {
-    unsigned char *b = malloc(BUF);
-    if (argc < 2 || !b || chdir(argv[1]) || (fd = open("speed.tmp", O_RDWR | O_CREAT | O_TRUNC, 0600)) < 0) {
+    unsigned char *b = mmap(NULL, BUF, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); /* (at the start of a page) */
+    if (argc < 2 || b == MAP_FAILED || chdir(argv[1]) || (fd = open("speed.tmp", O_RDWR | O_CREAT | O_TRUNC, 0600)) < 0) {
         printf("speed: no directory to work in\n");
         return 2;
     }
     size = (uint64_t)(argc > 2 ? atoi(argv[2]) : 256) << 20;
-    double mib = (double)(size >> 20), t[5];
+    double mib = (double)(size >> 20), t[6];
     uint64_t bad = 0;
     memset(b, 7, BUF);
     t[0] = now();
@@ -75,15 +81,17 @@ int main(int argc, char **argv)
     }
     bad += fsync(fd) != 0;
     t[1] = now();
-    bad += part(b, 0, size);
+    bad += part(fd, b, 0, size);
     t[2] = now();
-    bad += together();
+    bad += (dfd = open("speed.tmp", O_RDONLY | O_DIRECT)) < 0 || part(dfd, b, 0, size);
     t[3] = now();
-    scattered = 1, bad += together();
+    bad += together();
     t[4] = now();
+    scattered = 1, bad += together();
+    t[5] = now();
     unlink("speed.tmp");
-    printf("speed: MiB/s: %.0f written, %.0f read, %.0f read by %d; %.0f times 4 KiB a second by %d\n", mib / (t[1] - t[0]), mib / (t[2] - t[1]), mib / (t[3] - t[2]),
-           READERS, READERS * WANTED / (t[4] - t[3]), READERS);
+    printf("speed: MiB/s: %.0f written, %.0f read, %.0f straight, %.0f read by %d; %.0f times 4 KiB a second by %d\n", mib / (t[1] - t[0]), mib / (t[2] - t[1]), mib / (t[3] - t[2]), mib / (t[4] - t[3]),
+           READERS, READERS * WANTED / (t[5] - t[4]), READERS);
     if (bad) printf("speed: FAILED: %lu mistakes\n", (unsigned long)bad);
     return bad != 0;
 }

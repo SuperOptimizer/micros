@@ -196,6 +196,7 @@ void uvm_zero(uint64_t root, uint64_t va, uint64_t len);
 int uvm_write(uint64_t root, uint64_t va, const void *src, uint64_t n); /* into a space that need not be the current one */
 uint64_t uvm_resolve(uint64_t root, uint64_t va);
 int uvm_move(uint64_t root, uint64_t from, uint64_t to, uint64_t len); /* pages to addresses where there are none; 0, or -1 and nothing moved */
+uint32_t uvm_pages(uint64_t root, uint64_t va, uint32_t n, uint64_t *pa); /* where up to n pages from va on are, as far as the program may write to them: how many */
 uint64_t uvm_flags(uint64_t root, uint64_t va);                         /* what the page at va may be used for, or 0: there is none */
 int uvm_share(uint64_t to, uint64_t from); /* an image's pages, mapped in `to` as well, shared; 0 or -1 */
 int uvm_copy(uint64_t to, uint64_t from); /* everything in the caller's space `from`, again in the empty `to`; 0 or -1 */
@@ -563,6 +564,7 @@ typedef struct { /* an address space and what is where in it: shared by a proces
     uint64_t brk0, brk; /* the heap after the image: where it began, where it ends */
     Vma *vmas;          /* the ranges mmap gave out, highest first, neighbours merged */
     Image *image;       /* the pages it shares with others that run the same program, or null */
+    RwLock lent;        /* held for reading while a disk writes straight into its pages: none is given back meanwhile (after `lock`, and after a file's) */
     _Atomic uint64_t stack_lo; /* the lowest address of the stack that has memory */
 } Space;
 typedef struct { /* what a process does about a signal: sigaction(2)'s structure, as the kernel gets it */

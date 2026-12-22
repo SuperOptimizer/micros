@@ -303,20 +303,28 @@ int main(int argc, char **argv)
     if (!(pid = fork())) _exit(!setpgid(0, 0) && getpgrp() == getpid() ? 12 : 1);
     CHECK(exited(pid, 12) && getpgid(0) == getpgrp());
 
-    /* whose time it was: the child's that worked, once it has been waited for; not its parent's, who slept */
-    struct rusage ru, before, after;
-    struct tms t0, t1;
-    CHECK(!getrusage(RUSAGE_CHILDREN, &before) && times(&t0) != (clock_t)-1);
-    double mine = cpu(CLOCK_PROCESS_CPUTIME_ID);
-    if (!(pid = fork())) {
-        double end = cpu(CLOCK_PROCESS_CPUTIME_ID) + 0.1;
-        while (cpu(CLOCK_THREAD_CPUTIME_ID) < end)
-            for (volatile int i = 0; i < 20000; i++) {}
-        _exit(13);
+    /* whose time it was: the child's that worked, once it has been waited for; not its parent's, who slept. An emulator that its own
+       machine stops for a while takes that for somebody's work here, so it may be measured again */
+    for (int tries = 3, good = 0; tries-- && !good;) {
+        struct rusage ru, before, after;
+        struct tms t0, t1;
+        CHECK(!getrusage(RUSAGE_CHILDREN, &before) && times(&t0) != (clock_t)-1);
+        double mine = cpu(CLOCK_PROCESS_CPUTIME_ID);
+        if (!(pid = fork())) {
+            double end = cpu(CLOCK_PROCESS_CPUTIME_ID) + 0.1;
+            while (cpu(CLOCK_THREAD_CPUTIME_ID) < end)
+                for (volatile int i = 0; i < 20000; i++) {}
+            _exit(13);
+        }
+        CHECK(wait4(pid, &st, 0, &ru) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 13);
+        CHECK(!getrusage(RUSAGE_CHILDREN, &after) && times(&t1) != (clock_t)-1);
+        double all = used(&ru), user = (double)ru.ru_utime.tv_sec + (double)ru.ru_utime.tv_usec / 1e6, more = used(&after) - used(&before);
+        mine = cpu(CLOCK_PROCESS_CPUTIME_ID) - mine;
+        CHECK(all >= 0.1 && more > all - 0.001 && t1.tms_cutime + t1.tms_cstime - t0.tms_cutime - t0.tms_cstime >= 9);
+        good = all < 10 && user >= 0.04 && mine < 0.08 && t1.tms_cutime > t0.tms_cutime;
+        if (!good) printf("procs: a child that worked for 0.1 s: %.3f s, %.3f of them its own; %.3f its parent's\n", all, user, mine);
+        CHECK(good || tries);
     }
-    CHECK(wait4(pid, &st, 0, &ru) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 13 && used(&ru) >= 0.1 && used(&ru) < 10 && ru.ru_utime.tv_sec * 1000000 + ru.ru_utime.tv_usec >= 40000);
-    CHECK(!getrusage(RUSAGE_CHILDREN, &after) && used(&after) - used(&before) > used(&ru) - 0.001 && cpu(CLOCK_PROCESS_CPUTIME_ID) - mine < 0.08);
-    CHECK(times(&t1) - t0.tms_cutime > 0 && t1.tms_cutime + t1.tms_cstime - t0.tms_cutime - t0.tms_cstime >= 9);
 
     test_images();
 

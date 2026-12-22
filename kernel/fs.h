@@ -58,12 +58,13 @@ const char *fs_mount(const char *name, const char *other, Node *root); /* a volu
 /* image.c */
 void image_stale(Node *n); /* its contents have just changed, or it is going */
 
-/* cache.c: files on volumes. All but the last four: n->lock held for writing. */
+/* cache.c: files on volumes. The first three: n->lock held for writing. */
 void cache_init(void);
 long file_flush(Node *n, bool attrs); /* what the disk does not have yet is written there; attrs: also what stat says, if that is all */
 long file_truncate(Node *n, uint64_t size);
 void file_drop(Node *n); /* n is going: so do its pages */
 long file_read(Node *n, uint64_t buf, uint64_t len, uint64_t off, bool user);
+long file_direct(Node *n, uint64_t buf, uint64_t len, uint64_t off); /* the same into the running program's memory, and not into the cache */
 long file_write(Node *n, uint64_t buf, uint64_t len, uint64_t off, bool user);
 uint64_t cache_bytes(void); /* the memory it has taken */
 void disks_sync(void); /* everything on every volume, for good */

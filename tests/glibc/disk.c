@@ -11,10 +11,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#ifndef O_DIRECT
+#define O_DIRECT 040000
+#endif
 
 static int failed;
 #define CHECK(x) ((x) ? (void)0 : bad(#x, __LINE__))
@@ -292,6 +297,98 @@ static void gone(void)
     CHECK(!close(next) && !unlink("next"));
 }
 
+/* O_DIRECT: from the disk to where the program wants it, and still never anything but what the file holds. (Elsewhere a read that is not
+   aligned may be refused.) */
+enum { AREA = 6 << 20 };
+static unsigned char *area_new(void)
+{
+    unsigned char *p = mmap(NULL, AREA, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(p != MAP_FAILED);
+    return p == MAP_FAILED ? NULL : p;
+}
+static void direct(void)
+{
+    unsigned char *a = area_new();
+    int fd = open("big", O_RDONLY | O_DIRECT), plain = open("big", O_RDONLY);
+    if (!a || (fd < 0 && errno == EINVAL)) return; /* a file system that has no such thing */
+    CHECK(fd >= 0 && plain >= 0);
+#ifdef SYS_statx
+    uint32_t sx[64] = {0}; /* statx(2) says what the alignment has to be */
+    CHECK(!syscall(SYS_statx, fd, "", AT_EMPTY_PATH, 0x2000, sx) && (!(sx[0] & 0x2000) || (sx[38] && sx[38] <= 4096 && sx[39] && sx[39] <= 4096)));
+#endif
+    for (uint64_t off = 0; off < BIG; off += 5 << 20) { /* large ones; the program's memory past the end of each is left alone */
+        memset(a, 0xee, AREA);
+        CHECK(pread(fd, a + 4096, 5 << 20, (off_t)off) == 5 << 20 && same(a + 4096, off, 5 << 20, 7) && a[4095] == 0xee && a[4096 + (5 << 20)] == 0xee);
+    }
+    seed = 5;
+    for (int i = 0; i < 400; i++) { /* anywhere, and some of it in memory already */
+        uint64_t off = rnd(BIG / 4096) * 4096ull, n = (1 + rnd(rnd(4) ? 8 : 400)) * 4096ull, at = rnd(8) * 4096;
+        int odd = i % 5 == 0;
+        if (odd) off += rnd(4096), n -= rnd(4096), at += rnd(4096);
+        if (n > BIG - off) n = BIG - off;
+        if (i % 3 == 0) CHECK(pread(plain, buf, 9000, (off_t)(off + n / 2 < BIG - 9000 ? off + n / 2 : 0)) == 9000);
+        ssize_t r = pread(fd, a + at, n, (off_t)off);
+        CHECK((r == (ssize_t)n && same(a + at, off, n, 7)) || (odd && r == -1 && errno == EINVAL));
+    }
+    CHECK(pread(fd, a, 8192, BIG - 4096) == 4096 && same(a, BIG - 4096, 4096, 7) && pread(fd, a, 4096, BIG) == 0);
+    CHECK(!close(fd) && !close(plain));
+
+    CHECK((fd = open("sparse", O_RDONLY | O_DIRECT)) >= 0); /* a hole, a word, and a hole */
+    memset(a, 0xee, 1 << 20);
+    CHECK(pread(fd, a, 1 << 20, (300 << 20) - 65536) == 1 << 20 && zeroes(a, 65536) && !memcmp(a + 65536, "word", 4) && zeroes(a + 65540, (1 << 20) - 65540));
+    CHECK(!close(fd));
+
+    /* what has been written and is not on the disk yet; a last block that is not whole; memory that may not be written to, or is not there */
+    CHECK((fd = open("fresh", O_RDWR | O_CREAT | O_TRUNC, 0600)) >= 0);
+    fill(buf, 0, 300001, 3);
+    CHECK(write(fd, buf, 300001) == 300001 && !fsync(fd));
+    fill(buf, 50000, 10000, 4);
+    CHECK(pwrite(fd, buf, 10000, 50000) == 10000);
+    int d = open("fresh", O_RDONLY | O_DIRECT);
+    memset(a, 0xee, 1 << 20);
+    CHECK(d >= 0 && read(d, a, 1 << 20) == 300001 && same(a, 0, 50000, 3) && same(a + 50000, 50000, 10000, 4) && same(a + 60000, 60000, 240001, 3) && a[1 << 19] == 0xee);
+    CHECK(read(d, a, 1 << 20) == 0);
+    CHECK(!mprotect(a + 32768, 4096, PROT_READ) && pread(d, a, 65536, 0) == 32768 && same(a, 0, 32768, 3));
+    CHECK(pread(d, a + 32768, 4096, 0) == -1 && errno == EFAULT && !munmap(a + 32768, 4096));
+    CHECK(pread(d, a + 32768, 4096, 0) == -1 && errno == EFAULT);
+    CHECK(!close(d) && !close(fd) && !unlink("fresh") && !munmap(a, 32768) && !munmap(a + 36864, AREA - 36864));
+}
+/* The memory that a disk is writing to is given back by another thread, which takes some again at once: nothing may appear in that. */
+static unsigned char *volatile lent;
+static void *lender(void *arg)
+{
+    int fd = open("big", O_RDONLY | O_DIRECT);
+    (void)arg;
+    for (int i = 0; fd >= 0 && flowing; i++) {
+        unsigned char *p = lent;
+        if (p && pread(fd, p, 4 << 20, (off_t)(i % 9) << 22) == 0) break; /* (it may well fail) */
+    }
+    if (fd >= 0) close(fd);
+    return NULL;
+}
+static void taken(void)
+{
+    pthread_t t[2];
+    flowing = 1;
+    for (int i = 0; i < 2; i++) CHECK(!pthread_create(&t[i], NULL, lender, NULL));
+    for (int i = 0; i < 60 && failed < 20; i++) {
+        unsigned char *p = area_new(), *q;
+        if (!p) break;
+        lent = p;
+        struct timespec ts = {0, 300000 + i % 7 * 400000};
+        nanosleep(&ts, NULL);
+        lent = NULL;
+        CHECK(mmap(p, AREA, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == p); /* gone, and the address is nobody else's */
+        if ((q = area_new())) {
+            nanosleep(&ts, NULL);
+            CHECK(zeroes(q, AREA) && !munmap(q, AREA));
+        }
+        CHECK(!munmap(p, AREA));
+    }
+    flowing = 0;
+    for (int i = 0; i < 2; i++) CHECK(!pthread_join(t[i], NULL));
+}
+
 static uint64_t space(void) /* free, in KiB */
 {
     struct statvfs s;
@@ -336,6 +433,7 @@ int main(int argc, char **argv)
         double t1 = now();
         big_check();
         double t2 = now();
+        direct(), taken();
         sparse(0), mess_check(mess(-1)), small_check(1);
         for (int i = 0; i < WRITERS; i++) {
             char name[32];
@@ -351,7 +449,7 @@ int main(int argc, char **argv)
     }
     big_write();
     double t1 = now();
-    big_check(), sparse(1);
+    big_check(), sparse(1), direct();
     CHECK((fd = open("mess", O_RDWR | O_CREAT | O_EXCL, 0600)) >= 0);
     uint64_t size = mess(fd);
     CHECK(!close(fd));

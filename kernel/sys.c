@@ -75,6 +75,12 @@ static uint64_t prot_flags(uint64_t prot) /* PROT_READ 1, WRITE 2, EXEC 4; none:
 }
 /* A file can be mapped privately, or shared if it will only be read: either way the mapping is the file's contents
    copied, now, into memory of the process's own. What is written to such memory never reaches the file. */
+static void give_back(Space *s, uint64_t addr, uint64_t len) /* memory, but not from under a disk that is writing to it (cache.c) */
+{
+    rw_lock(&s->lent, true);
+    uvm_free(s->root, addr, len);
+    rw_unlock(&s->lent);
+}
 static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64_t flags, uint64_t fd, uint64_t off)
 {
     enum { SHARED = 1, FIXED = 0x10, ANON = 0x20, NOREPLACE = 0x100000 };
@@ -103,13 +109,13 @@ static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64
         else if (!vma_remove(s, addr, addr + len))
             r = -ENOMEM;
         else
-            uvm_free(s->root, addr, len);
+            give_back(s, addr, len);
     } else if (addr < MMAP_BASE || addr >= MMAP_TOP || len > MMAP_TOP - addr || vma_overlap(s, addr, addr + len)) /* no hint we can follow */
         r = (addr = vma_gap(s, len)) ? 0 : -ENOMEM;
     if (!r && !vma_add(s, addr, addr + len)) r = -ENOMEM;
     if (!r && mem) {
         if (uvm_alloc(s->root, addr, len, prot_flags(file ? prot | 3 : prot)) || (file && file->ops->read(file, addr, len, off) < 0)) {
-            uvm_free(s->root, addr, len);
+            give_back(s, addr, len);
             vma_remove(s, addr, addr + len); /* if even that fails, the range stays reserved and empty */
             r = -ENOMEM;
         } else if (file && (prot & 3) != 3)
@@ -125,7 +131,7 @@ static long sys_munmap(Space *s, uint64_t addr, uint64_t len)
     len = UP(len, PAGE);
     mutex_lock(&s->lock);
     bool ok = vma_remove(s, addr, addr + len);
-    if (ok) uvm_free(s->root, addr, len);
+    if (ok) give_back(s, addr, len);
     mutex_unlock(&s->lock);
     return ok ? 0 : -ENOMEM;
 }
@@ -177,7 +183,7 @@ static long sys_mremap(Space *s, uint64_t addr, uint64_t old, uint64_t len, uint
     else if (!(flags & FIXED))
         r = (to = vma_gap(s, len)) ? 0 : -ENOMEM;
     else if (vma_remove(s, to, to + len))
-        uvm_free(s->root, to, len);
+        give_back(s, to, len);
     else
         r = -ENOMEM;
     if (r) goto out;
@@ -187,14 +193,14 @@ static long sys_mremap(Space *s, uint64_t addr, uint64_t old, uint64_t len, uint
         goto out;
     }
     if ((len > old && prot && uvm_alloc(s->root, to + old, len - old, prot)) || (to != addr && uvm_move(s->root, addr, to, keep))) {
-        if (len > old) uvm_free(s->root, to + old, len - old);
+        if (len > old) give_back(s, to + old, len - old);
         vma_remove(s, to != addr ? to : addr + old, to + len);
         r = -ENOMEM;
         goto out;
     }
     if (to != addr || len < old) {
         uint64_t from = to != addr ? addr : addr + len;
-        if (vma_remove(s, from, addr + old)) uvm_free(s->root, from, addr + old - from);
+        if (vma_remove(s, from, addr + old)) give_back(s, from, addr + old - from);
         else if (to == addr) r = -ENOMEM; /* as it was; a range that has moved is left reserved and empty but for what was cut off */
     }
     if (!r) r = (long)to;
@@ -209,9 +215,9 @@ static long sys_brk(Space *s, uint64_t addr)
     if (addr < s->brk0 || addr > MMAP_BASE)
         addr = s->brk;
     else if (new > old && uvm_alloc(s->root, old, new - old, PTE_U | PTE_W | PTE_NX))
-        uvm_free(s->root, old, new - old), addr = s->brk;
+        give_back(s, old, new - old), addr = s->brk;
     else if (new < old)
-        uvm_free(s->root, new, old - new);
+        give_back(s, new, old - new);
     s->brk = addr;
     mutex_unlock(&s->lock);
     return (long)addr;

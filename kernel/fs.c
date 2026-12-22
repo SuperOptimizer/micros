@@ -7,7 +7,7 @@
 #include "fs.h"
 
 enum {
-    O_ACCMODE = 3, O_RDONLY = 0, O_WRONLY = 1, O_CREAT = 0x40, O_EXCL = 0x80, O_TRUNC = 0x200, O_APPEND = 0x400, O_NONBLOCK = 0x800,
+    O_ACCMODE = 3, O_RDONLY = 0, O_WRONLY = 1, O_CREAT = 0x40, O_EXCL = 0x80, O_TRUNC = 0x200, O_APPEND = 0x400, O_NONBLOCK = 0x800, O_DIRECT = 0x4000,
     O_DIRECTORY = 0x10000, O_NOFOLLOW = 0x20000, O_CLOEXEC = 0x80000,
     AT_FDCWD = -100, AT_SYMLINK_NOFOLLOW = 0x100, AT_REMOVEDIR = 0x200, AT_EMPTY_PATH = 0x1000,
     NFD = 256, PIPE_SIZE = 65536,
@@ -370,7 +370,10 @@ void fs_sync(void)
 
 /* ---- what can be open ---- */
 
-static long reg_read(File *f, uint64_t buf, uint64_t n, uint64_t off) { return node_rw(f->node, buf, n, off, false, true); }
+static long reg_read(File *f, uint64_t buf, uint64_t n, uint64_t off)
+{
+    return (f->flags & O_DIRECT) && f->node->vol ? file_direct(f->node, buf, n, off) : node_rw(f->node, buf, n, off, false, true);
+}
 static long reg_write(File *f, uint64_t buf, uint64_t n, uint64_t off) { return node_rw(f->node, buf, n, off, true, true); }
 static long made_read(File *f, uint64_t buf, uint64_t n, uint64_t off)
 {
@@ -833,7 +836,9 @@ static long sys_statx(Proc *p, uint64_t dirfd, uint64_t upath, uint64_t flags, u
             uint32_t nsec, pad;
         } atime, btime, ctime, mtime;
         uint32_t rdev_major, rdev_minor, dev_major, dev_minor;
-        uint64_t spare[14];
+        uint64_t mount;
+        uint32_t direct_memory, direct_offset;
+        uint64_t spare[12];
     } x = {.mask = 0x7ff, .blksize = PAGE};
     static_assert(sizeof x == 256);
     Stat s;
@@ -844,6 +849,7 @@ static long sys_statx(Proc *p, uint64_t dirfd, uint64_t upath, uint64_t flags, u
     if (f) file_put(f);
     if (!n) return err ? err : -EBADF;
     stat_node(&s, n);
+    if (n->vol && TYPE(n) == S_IFREG) x.mask |= 0x2000, x.direct_memory = x.direct_offset = PAGE; /* what O_DIRECT reads have to be aligned to, to be that */
     node_put(n);
     x.nlink = (uint32_t)s.nlink, x.mode = (uint16_t)s.mode, x.ino = s.ino, x.size = s.size, x.blocks = s.blocks;
     x.atime.sec = x.btime.sec = x.ctime.sec = x.mtime.sec = (int64_t)s.times[0];
@@ -1089,7 +1095,7 @@ static long sys_fcntl(Proc *p, uint64_t fd, uint64_t cmd, uint64_t arg)
         spin_unlock(&fs->lock, fl);
         break;
     case 3: r = f->flags; break; /* F_GETFL */
-    case 4: f->flags = (f->flags & ~(uint32_t)(O_APPEND | O_NONBLOCK)) | (arg & (O_APPEND | O_NONBLOCK)); break;
+    case 4: f->flags = (f->flags & ~(uint32_t)(O_APPEND | O_NONBLOCK | O_DIRECT)) | (arg & (O_APPEND | O_NONBLOCK | O_DIRECT)); break;
     case 5: case 6: case 7: break; /* locks: one at a time is all there is to lock against */
     case 1032: r = f->ops == &pipe_ops ? PIPE_SIZE : -EBADF; break;
     default: r = -EINVAL;
