@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -28,7 +29,7 @@ static void bad(const char *what, int line)
     if (failed++ < 6) printf("disk: FAILED %s (line %d, errno %d)\n", what, line, errno);
 }
 enum { BIG = 40 << 20, SHADOW = 6 << 20, SMALL = 2000, BUF = 1 << 20, WRITERS = 4, ROUNDS = 40 };
-static unsigned char buf[BUF], *shadow;
+static _Alignas(4096) unsigned char buf[BUF], *shadow;
 static uint64_t seed;
 static uint32_t rnd(uint32_t n) { return (uint32_t)((seed = seed * 6364136223846793005ull + 1442695040888963407ull) >> 33) % n; }
 static unsigned char pat(uint64_t off, uint32_t salt) { return (unsigned char)((off + salt) * 2654435761u >> 13 ^ off >> 12); }
@@ -297,6 +298,95 @@ static void gone(void)
     CHECK(!close(next) && !unlink("next"));
 }
 
+/* Many want the same blocks, which are not in memory, at the same moment; then one of them writes to these, and all look again, at once
+   and much later. Meanwhile others go through a large file, so that everything has to leave its place in memory all the time, and make and
+   remove small ones. A block that is there twice, or a place that two have been given, shows as something old or somebody else's. */
+enum { CROWD = 4, PLACES = 4096, SOME = 40 };
+static atomic_int waiting, turn;
+static atomic_uint version[PLACES], first; /* of each block; the first of those that are wanted now (atomic, or gcc reads them before it calls meet) */
+static void meet(void)
+{
+    int now = turn;
+    if (atomic_fetch_add(&waiting, 1) == CROWD - 1) {
+        waiting = 0;
+        turn = now + 1;
+    }
+    while (turn == now) sched_yield();
+}
+static int right(const uint64_t *p, uint32_t at, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++)
+        for (int k = 0; k < 512; k += 73)
+            if (p[i * 512 + (uint32_t)k] != ((uint64_t)version[at + i] << 32 | (at + i))) return 0;
+    return 1;
+}
+static void put_right(uint64_t *p, uint32_t at, uint32_t n)
+{
+    for (uint32_t i = 0; i < n * 512; i++) p[i] = (uint64_t)version[at + i / 512] << 32 | (at + i / 512);
+}
+static void *wanting(void *arg)
+{
+    int me = (int)(intptr_t)arg, fd = open("crowd", O_RDWR);
+    uint64_t *p = malloc(SOME * 4096), x = (uint64_t)me + 1;
+    CHECK(fd >= 0 && p);
+    for (int i = 0; fd >= 0 && p; i++) {
+        meet();
+        if (!me) first = flowing ? rnd(PLACES - SOME) : PLACES;
+        meet();
+        if (first == PLACES) break;
+        CHECK(pread(fd, p, SOME * 4096, first * 4096ll) == SOME * 4096 && right(p, first, SOME));
+        meet();
+        if (!me) {
+            for (uint32_t k = 0; k < SOME; k++) version[first + k]++;
+            put_right(p, first, SOME);
+            CHECK(pwrite(fd, p, SOME * 4096, first * 4096ll) == SOME * 4096 && (i % 8 || !fdatasync(fd)));
+        }
+        meet();
+        CHECK(pread(fd, p, SOME * 4096, first * 4096ll) == SOME * 4096 && right(p, first, SOME));
+        for (int k = 0; k < 6; k++) { /* and what was written long ago */
+            uint32_t at = (uint32_t)((x = x * 6364136223846793005ull + 1442695040888963407ull) >> 33) % PLACES;
+            CHECK(pread(fd, p, 4096, at * 4096ll) == 4096 && right(p, at, 1));
+        }
+    }
+    free(p), close(fd);
+    return NULL;
+}
+static void *pushing(void *arg)
+{
+    int me = (int)(intptr_t)arg, fd = open("big", O_RDONLY);
+    unsigned char *p = malloc(BUF);
+    char name[16];
+    CHECK(fd >= 0 && p);
+    sprintf(name, "push%d", me);
+    for (int i = me * 13; p && flowing; i++) {
+        off_t at = (off_t)(i % (BIG / BUF)) * BUF;
+        CHECK(pread(fd, p, BUF, at) == BUF && same(p + 70000, (uint64_t)at + 70000, 100, 7));
+        memset(p, i, 200000);
+        int f = open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+        CHECK(f >= 0 && write(f, p, 200000) == 200000 && (i % 2 || !fsync(f)) && !unlink(name));
+        CHECK(pread(f, p, 200000, 0) == 200000 && p[0] == (i & 255) && p[199999] == (i & 255) && !memcmp(p, p + 1, 199999) && !close(f));
+    }
+    free(p), close(fd);
+    return NULL;
+}
+static void crowd(void)
+{
+    pthread_t t[CROWD + 2];
+    int fd = open("crowd", O_RDWR | O_CREAT | O_EXCL, 0600);
+    CHECK(fd >= 0);
+    for (int i = 0; i < PLACES; i++) version[i] = 0;
+    for (uint32_t at = 0; at < PLACES; at += 256) put_right((uint64_t *)(void *)buf, at, 256), CHECK(write(fd, buf, BUF) == BUF);
+    CHECK(!fsync(fd));
+    flowing = 1;
+    for (int i = 0; i < CROWD + 2; i++) CHECK(!pthread_create(&t[i], NULL, i < CROWD ? wanting : pushing, (void *)(intptr_t)i));
+    struct timespec ts = {2, 0};
+    nanosleep(&ts, NULL);
+    flowing = 0;
+    for (int i = 0; i < CROWD + 2; i++) CHECK(!pthread_join(t[i], NULL));
+    for (uint32_t at = 0; at < PLACES; at += 256) CHECK(pread(fd, buf, BUF, at * 4096ll) == BUF && right((uint64_t *)(void *)buf, at, 256));
+    CHECK(!close(fd) && !unlink("crowd"));
+}
+
 /* O_DIRECT: from the disk to where the program wants it, and still never anything but what the file holds. (Elsewhere a read that is not
    aligned may be refused.) */
 enum { AREA = 6 << 20 };
@@ -419,6 +509,37 @@ static void full(void) /* until there is no more; what is there stays right, and
     CHECK(space() + 20480 > before);
 }
 
+/* The disk is nearly full, and a file that needs most of what is left is made and removed again and again: there is always room for the next
+   one, also when what the last one had is just being given back, by a thread that does nothing but sync. */
+static void *syncing(void *arg)
+{
+    (void)arg;
+    while (flowing) sync();
+    return NULL;
+}
+static void room(void)
+{
+    enum { ROOM = 12 << 20, ONE = 8 << 20 };
+    int most = open("most", O_RDWR | O_CREAT | O_EXCL, 0600);
+    uint64_t size = 0;
+    ssize_t r;
+    pthread_t t;
+    CHECK(most >= 0);
+    while ((r = write(most, buf, BUF)) > 0) size += (uint64_t)r;
+    CHECK(r == -1 && errno == ENOSPC && size > ROOM && !ftruncate(most, (off_t)size - ROOM));
+    sync();
+    flowing = 1;
+    CHECK(!pthread_create(&t, NULL, syncing, NULL));
+    for (int i = 0; i < 40 && !failed; i++) {
+        int fd = open("one", O_WRONLY | O_CREAT | O_EXCL, 0600);
+        for (uint64_t at = 0; at < ONE; at += BUF) CHECK(write(fd, buf, BUF) == BUF);
+        CHECK(fd >= 0 && !close(fd) && !unlink("one"));
+    }
+    flowing = 0;
+    CHECK(!pthread_join(t, NULL) && !close(most) && !unlink("most"));
+    sync();
+}
+
 int main(int argc, char **argv)
 {
     struct stat st;
@@ -433,7 +554,7 @@ int main(int argc, char **argv)
         double t1 = now();
         big_check();
         double t2 = now();
-        direct(), taken();
+        direct(), taken(), crowd();
         sparse(0), mess_check(mess(-1)), small_check(1);
         for (int i = 0; i < WRITERS; i++) {
             char name[32];
@@ -449,7 +570,7 @@ int main(int argc, char **argv)
     }
     big_write();
     double t1 = now();
-    big_check(), sparse(1), direct();
+    big_check(), sparse(1), direct(), crowd();
     CHECK((fd = open("mess", O_RDWR | O_CREAT | O_EXCL, 0600)) >= 0);
     uint64_t size = mess(fd);
     CHECK(!close(fd));
@@ -458,7 +579,7 @@ int main(int argc, char **argv)
     pthread_t t[WRITERS];
     for (int i = 0; i < WRITERS; i++) CHECK(!pthread_create(&t[i], NULL, writer, (void *)(intptr_t)i));
     for (int i = 0; i < WRITERS; i++) CHECK(!pthread_join(t[i], NULL));
-    flow(), gone(), full();
+    flow(), gone(), full(), room();
     big_check(), mess_check(size), small_check(0);
     CHECK(rename("big", "/tmp/big") == -1 && errno == EXDEV && link("big", "/tmp/big") == -1 && errno == EXDEV);
     CHECK((fd = open("kept", O_WRONLY | O_CREAT, 0600)) >= 0 && !fsync(fd) && !close(fd));

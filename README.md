@@ -245,7 +245,9 @@ a drive's sectors are old or new. Damage to a volume's log is noticed by checksu
 bad block at the log's very end cannot be told from a power cut; one of the two super blocks can be lost. Files' data has
 no checksum. How fast it is has not been measured where it would mean something: only in QEMU without KVM, on a disk made to take
 2 ms for every request, where reading ahead and many commands at once made one reader six times as fast (45 to 282 MiB/s) and one
-writer too (41 to 271); `O_DIRECT` was 1.2 to 1.7 times as fast again as reading through the cache. `speed /VOLUME` (`tests/glibc/speed.c`, in the initrd) measures it on any machine. Nor has it run with more than 160 MiB,
+writer too (41 to 271); `O_DIRECT` was 1.2 to 1.7 times as fast again as reading through the cache.
+The cache has 64 locks: with one, four processors running `speed` found it taken 15 times in 100, now 4 in 1000. That is no faster
+in QEMU, where the rest of a read takes so much longer; what it is worth on 32 threads only the machine can tell. `speed /VOLUME` (`tests/glibc/speed.c`, in the initrd) measures it on any machine. Nor has it run with more than 160 MiB,
 or many thousands of files: all names and extents are in memory, and read at boot.
 
 QEMU here is 8.2 without KVM, whose emulated processor has neither x2APIC nor a TSC-deadline timer. Those two paths
@@ -315,7 +317,7 @@ GPUs, xHCI controllers with no keyboard on them, a serial header. So, in order:
 1. A first start there from the USB stick, and whatever its report and its failures say.
 2. Network, the rest of it: the card on the real machine; TCP at speed (delayed acknowledgements, buffers handed up
    and down without a copy, a lock per connection, a queue per processor); TLS 1.3 for our tools.
-3. Storage at speed, the rest of it: a cache with more than one lock, writing past it, a host memory
+3. Storage at speed, the rest of it: writing past the cache, a host memory
    buffer for drives without memory of their own; TRIM; making and unmounting volumes from within.
 4. GPUs: PCI passthrough of BARs, DMA memory and interrupts to the process that runs nvrm.
 5. xHCI and a keyboard; the power button by interrupt.

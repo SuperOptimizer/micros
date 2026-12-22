@@ -38,6 +38,7 @@ typedef struct VolPrivate {
     uint8_t *pend;
     size_t npend, cpend;
     Runs frees; /* blocks given up by what is in pend */
+    bool freeing; /* and there are some that a vol_commit under way is about to free */
     Group *g;
     uint64_t cursor;
 } VolPrivate;
@@ -154,7 +155,7 @@ static void give_up(Vol *v, uint64_t at, uint64_t count) /* free once what is in
 bool vol_frees(Vol *v)
 {
     mutex_lock(&v->lock);
-    bool r = v->p->frees.n;
+    bool r = v->p->frees.n || v->p->freeing;
     mutex_unlock(&v->lock);
     return r;
 }
@@ -407,7 +408,7 @@ long vol_commit(Vol *v)
         all = p->pend, nall = p->npend;
     }
     Runs frees = p->frees;
-    p->pend = nullptr, p->npend = p->cpend = 0, p->frees = (Runs){};
+    p->pend = nullptr, p->npend = p->cpend = 0, p->frees = (Runs){}, p->freeing = frees.n;
     mutex_unlock(&v->lock);
     mutex_unlock(&tree);
     long r = atomic_load(&v->failed) ? -EIO : 0;
@@ -425,6 +426,7 @@ long vol_commit(Vol *v)
         mutex_lock(&v->lock);
         for (uint32_t i = 0; i < frees.n; i++)
             if (!mark(v, frees.a[i].start, frees.a[i].count, false)) failed(v, "blocks were freed twice");
+        p->freeing = false;
         mutex_unlock(&v->lock);
     }
     kfree(frees.a), kfree(recs), kfree(all);
