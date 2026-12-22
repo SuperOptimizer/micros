@@ -30,6 +30,7 @@ struct Node {
     uint64_t *pages, npages; /* ours otherwise: a physical page each, 0 where nothing has been written */
     char *link;              /* a symbolic link: where it points, `size` bytes */
     uint8_t made;            /* PROC_*: made up when it is asked for */
+    struct Pipe *pipe;       /* a pipe with a name: what flows through it, while somebody has it open */
     /* a directory (tree) */
     Node *parent; /* the one it is in */
     Ent *ents, *last, **hash; /* in the order they came; and, once there are many, by name */

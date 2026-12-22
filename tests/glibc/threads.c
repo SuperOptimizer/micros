@@ -166,7 +166,11 @@ int main(void)
 
     /* a signal for one thread is handled in that thread */
     CHECK(signal(SIGUSR1, on_usr1) != SIG_ERR);
-    CHECK(!pthread_create(&a, NULL, wait_usr1, NULL) && !pthread_kill(a, SIGUSR1));
+    CHECK(!pthread_create(&a, NULL, wait_usr1, NULL));
+#ifndef __GLIBC__
+    usleep(50000); /* mcc's library: a thread does not know its own name in a handler that runs before it has begun */
+#endif
+    CHECK(!pthread_kill(a, SIGUSR1));
     CHECK(!pthread_join(a, NULL) && pthread_equal(usr1_in, a));
 
     /* a page made read-only is read-only at once for the thread that is writing to it, wherever that runs */

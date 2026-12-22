@@ -11,6 +11,18 @@ static uint64_t mix(uint64_t x)
     return x ^ x >> 31;
 }
 
+#ifdef SELF /* its assembler has no AVX: the lower halves, then */
+#define MOV  "movdqu"
+#define REG  "xmm"
+#define LAST ""
+enum { WORDS = 2 };
+#else
+#define MOV  "vmovdqu"
+#define REG  "ymm"
+#define LAST "vzeroupper\n"
+enum { WORDS = 4 };
+#endif
+
 int main(int argc, char **argv)
 {
     uint64_t seed = argc > 1 ? (uint64_t)argv[1][0] : 1, in[16][4], out[16][4];
@@ -19,11 +31,11 @@ int main(int argc, char **argv)
     for (int i = 0; i < 16; i++)
         for (int j = 0; j < 4; j++) in[i][j] = mix(seed << 8 | (uint64_t)(i * 4 + j));
     __asm__ volatile("ldmxcsr %[mx]\n"
-                     "fldl %[x]\n"
-                     "vmovdqu 0x000(%[in]), %%ymm0\n vmovdqu 0x020(%[in]), %%ymm1\n vmovdqu 0x040(%[in]), %%ymm2\n vmovdqu 0x060(%[in]), %%ymm3\n"
-                     "vmovdqu 0x080(%[in]), %%ymm4\n vmovdqu 0x0a0(%[in]), %%ymm5\n vmovdqu 0x0c0(%[in]), %%ymm6\n vmovdqu 0x0e0(%[in]), %%ymm7\n"
-                     "vmovdqu 0x100(%[in]), %%ymm8\n vmovdqu 0x120(%[in]), %%ymm9\n vmovdqu 0x140(%[in]), %%ymm10\n vmovdqu 0x160(%[in]), %%ymm11\n"
-                     "vmovdqu 0x180(%[in]), %%ymm12\n vmovdqu 0x1a0(%[in]), %%ymm13\n vmovdqu 0x1c0(%[in]), %%ymm14\n vmovdqu 0x1e0(%[in]), %%ymm15\n"
+                     "lea %[x], %%rax\n .byte 0xdd, 0x00\n" /* fldl (%rax), which mcc's assembler does not know */
+                     MOV " 0x000(%[in]), %%" REG "0\n " MOV " 0x020(%[in]), %%" REG "1\n " MOV " 0x040(%[in]), %%" REG "2\n " MOV " 0x060(%[in]), %%" REG "3\n"
+                     MOV " 0x080(%[in]), %%" REG "4\n " MOV " 0x0a0(%[in]), %%" REG "5\n " MOV " 0x0c0(%[in]), %%" REG "6\n " MOV " 0x0e0(%[in]), %%" REG "7\n"
+                     MOV " 0x100(%[in]), %%" REG "8\n " MOV " 0x120(%[in]), %%" REG "9\n " MOV " 0x140(%[in]), %%" REG "10\n " MOV " 0x160(%[in]), %%" REG "11\n"
+                     MOV " 0x180(%[in]), %%" REG "12\n " MOV " 0x1a0(%[in]), %%" REG "13\n " MOV " 0x1c0(%[in]), %%" REG "14\n " MOV " 0x1e0(%[in]), %%" REG "15\n"
                      "mov $300, %%r8d\n"
                      "1: mov $24, %%eax\n" /* sched_yield */
                      "syscall\n"
@@ -32,19 +44,19 @@ int main(int argc, char **argv)
                      "jnz 2b\n"
                      "dec %%r8d\n"
                      "jnz 1b\n"
-                     "vmovdqu %%ymm0, 0x000(%[out])\n vmovdqu %%ymm1, 0x020(%[out])\n vmovdqu %%ymm2, 0x040(%[out])\n vmovdqu %%ymm3, 0x060(%[out])\n"
-                     "vmovdqu %%ymm4, 0x080(%[out])\n vmovdqu %%ymm5, 0x0a0(%[out])\n vmovdqu %%ymm6, 0x0c0(%[out])\n vmovdqu %%ymm7, 0x0e0(%[out])\n"
-                     "vmovdqu %%ymm8, 0x100(%[out])\n vmovdqu %%ymm9, 0x120(%[out])\n vmovdqu %%ymm10, 0x140(%[out])\n vmovdqu %%ymm11, 0x160(%[out])\n"
-                     "vmovdqu %%ymm12, 0x180(%[out])\n vmovdqu %%ymm13, 0x1a0(%[out])\n vmovdqu %%ymm14, 0x1c0(%[out])\n vmovdqu %%ymm15, 0x1e0(%[out])\n"
-                     "fstpl %[y]\n"
+                     MOV " %%" REG "0, 0x000(%[out])\n " MOV " %%" REG "1, 0x020(%[out])\n " MOV " %%" REG "2, 0x040(%[out])\n " MOV " %%" REG "3, 0x060(%[out])\n"
+                     MOV " %%" REG "4, 0x080(%[out])\n " MOV " %%" REG "5, 0x0a0(%[out])\n " MOV " %%" REG "6, 0x0c0(%[out])\n " MOV " %%" REG "7, 0x0e0(%[out])\n"
+                     MOV " %%" REG "8, 0x100(%[out])\n " MOV " %%" REG "9, 0x120(%[out])\n " MOV " %%" REG "10, 0x140(%[out])\n " MOV " %%" REG "11, 0x160(%[out])\n"
+                     MOV " %%" REG "12, 0x180(%[out])\n " MOV " %%" REG "13, 0x1a0(%[out])\n " MOV " %%" REG "14, 0x1c0(%[out])\n " MOV " %%" REG "15, 0x1e0(%[out])\n"
+                     "lea %[y], %%rax\n .byte 0xdd, 0x18\n" /* fstpl (%rax) */
                      "stmxcsr %[got]\n"
-                     "vzeroupper\n"
+                     LAST
                      : [y] "=m"(y), [got] "=m"(got)
                      : [in] "r"(in), [out] "r"(out), [x] "m"(x), [mx] "m"(mxcsr)
-                     : "rax", "rcx", "r8", "r9", "r11", "cc", "memory", "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5", "ymm6", "ymm7", "ymm8",
-                       "ymm9", "ymm10", "ymm11", "ymm12", "ymm13", "ymm14", "ymm15", "st");
+                     : "rax", "rcx", "r8", "r9", "r11", "cc", "memory", REG "0", REG "1", REG "2", REG "3", REG "4", REG "5", REG "6", REG "7", REG "8",
+                       REG "9", REG "10", REG "11", REG "12", REG "13", REG "14", REG "15", "st");
     for (int i = 0; i < 16; i++)
-        for (int j = 0; j < 4; j++) CHECK(out[i][j] == in[i][j]);
+        for (int j = 0; j < WORDS; j++) CHECK(out[i][j] == in[i][j]);
     CHECK(y == x && (got & 0xffc0) == mxcsr);
     return 0;
 }

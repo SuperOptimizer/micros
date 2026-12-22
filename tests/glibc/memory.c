@@ -9,6 +9,7 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "lacks.h"
 
 static int failed;
 #define CHECK(x) \

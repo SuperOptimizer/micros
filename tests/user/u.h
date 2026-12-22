@@ -18,7 +18,7 @@ static inline long sys6(long n, long a, long b, long c, long d, long e, long f)
     return r;
 }
 #define SYS_(n, a, b, c, d, e, f, ...) sys6(n, (long)(a), (long)(b), (long)(c), (long)(d), (long)(e), (long)(f))
-#define sys(n, ...) SYS_(n __VA_OPT__(, ) __VA_ARGS__, 0, 0, 0, 0, 0, 0)
+#define sys(...) SYS_(__VA_ARGS__, 0, 0, 0, 0, 0, 0, 0)
 
 /* the compiler calls these on its own */
 void *memset(void *d, int c, size_t n)

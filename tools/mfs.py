@@ -398,6 +398,8 @@ def get(v, f, out):
             get(v, c, os.path.join(out, os.fsdecode(n)))
     elif f.target is not None:
         os.symlink(f.target, out)
+    elif stat.S_ISFIFO(f.mode):
+        os.mkfifo(out, stat.S_IMODE(f.mode))
     else:
         with sys.stdout.buffer if out == "-" else open(out, "wb") as o:
             for b in v.contents(f):

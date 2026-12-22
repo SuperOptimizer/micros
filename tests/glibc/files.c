@@ -5,6 +5,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -164,6 +166,40 @@ int main(int argc, char **argv)
     CHECK(errno == EAGAIN && in >= 4096 && !fstat(p[0], &st) && S_ISFIFO(st.st_mode));
     for (ssize_t r; (r = read(p[0], buf, 777)) > 0; out += (uint64_t)r) CHECK(same(buf, out, (size_t)r));
     CHECK(out == in && errno == EAGAIN && !close(p[1]) && read(p[0], buf, 1) == 0 && !close(p[0]));
+
+    /* a pipe with a name: each end waits for the other, two processes meet in it, and what is in it goes with the last that has it open */
+    struct pollfd pl = {.events = POLLIN};
+    CHECK(!mkfifo("pipe", 0644) && mkfifo("pipe", 0644) == -1 && errno == EEXIST && !stat("pipe", &st) && st.st_mode == (S_IFIFO | 0644) && !st.st_size);
+    CHECK(open("pipe", O_WRONLY | O_NONBLOCK) == -1 && errno == ENXIO && (p[0] = open("pipe", O_RDONLY | O_NONBLOCK)) >= 0);
+    pl.fd = p[0];
+    CHECK(read(p[0], buf, 9) == 0 && poll(&pl, 1, 0) == 0 && (p[1] = open("pipe", O_WRONLY)) >= 0 && read(p[0], buf, 9) == -1 && errno == EAGAIN);
+    CHECK(write(p[1], "abc", 3) == 3 && poll(&pl, 1, 0) == 1 && pl.revents == POLLIN && lseek(p[0], 0, SEEK_CUR) == -1 && errno == ESPIPE);
+    CHECK(!close(p[1]) && poll(&pl, 1, 0) == 1 && pl.revents == (POLLIN | POLLHUP) && read(p[0], buf, 9) == 3 && !memcmp(buf, "abc", 3) && read(p[0], buf, 9) == 0);
+    CHECK((p[1] = open("pipe", O_WRONLY)) >= 0 && write(p[1], "lost", 4) == 4 && !close(p[0]) && !close(p[1]));
+    CHECK((fd = open("pipe", O_RDWR | O_NONBLOCK)) >= 0 && read(fd, buf, 9) == -1 && errno == EAGAIN && write(fd, "x", 1) == 1 && read(fd, buf, 9) == 1 && !close(fd));
+    fflush(stdout);
+    for (int way = 0; way < 2; way++) { /* the reader first, then the writer */
+        pid_t pid = fork();
+        if (!pid) {
+            if (way) usleep(20000);
+            if ((fd = open("pipe", O_WRONLY)) < 0) _exit(1);
+            for (int i = 0; i < 100000; i++) buf[i % 1000] = pat((uint64_t)i), i % 1000 == 999 && write(fd, buf, 1000) != 1000 ? _exit(2) : (void)0;
+            _exit(3);
+        }
+        if (!way) usleep(20000);
+        CHECK((fd = open("pipe", O_RDONLY)) >= 0);
+        out = 0;
+        for (ssize_t r; (r = read(fd, buf, 777)) > 0; out += (uint64_t)r) CHECK(same(buf, out, (size_t)r));
+        int status;
+        CHECK(out == 100000 && !close(fd) && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 3);
+    }
+    pid_t stuck = fork(); /* one that waits for ever can still be ended */
+    if (!stuck) _exit(open("pipe", O_RDONLY) < 0);
+    int status;
+    usleep(20000);
+    CHECK(!kill(stuck, SIGTERM) && waitpid(stuck, &status, 0) == stuck && WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
+    CHECK(open("pipe", O_WRONLY | O_NONBLOCK) == -1 && errno == ENXIO && !rename("pipe", "pipe2") && !unlink("pipe2"));
+    CHECK(!mknod("plain", S_IFREG | 0600, 0) && !stat("plain", &st) && S_ISREG(st.st_mode) && !unlink("plain"));
 
     /* devices */
     CHECK((fd = open("/dev/null", O_RDWR)) >= 0 && write(fd, buf, 1000) == 1000 && read(fd, buf, 10) == 0 && !close(fd));

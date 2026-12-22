@@ -1,5 +1,5 @@
-/* The part of UEFI 2.x the loader uses, written from the specification. The target is x86_64-unknown-windows, so the
-   default calling convention is already UEFI's (the Microsoft x64 one). */
+/* The part of UEFI 2.x the loader uses, written from the specification. The firmware's functions have the Microsoft x64
+   calling convention and we are compiled for the System V one, so none is called directly: EFI(function, arguments). */
 #ifndef EFI_H
 #define EFI_H
 #include <stddef.h>
@@ -8,6 +8,13 @@
 typedef uint64_t EFI_STATUS;
 typedef void *EFI_HANDLE;
 typedef uint16_t CHAR16;
+
+/* EFI() lets the compiler check a call against the prototype, then makes it through efi_call (head.S), every argument
+   as 64 bits. One to five of them. */
+EFI_STATUS efi_call(const void *f, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e);
+#define EFI(f, ...) ((void)sizeof((f)(__VA_ARGS__)), EFI_5(f, __VA_ARGS__, 0, 0, 0, 0, 0))
+#define EFI_5(f, a, b, c, d, e, ...) \
+    efi_call((const void *)(f), (uint64_t)(a), (uint64_t)(b), (uint64_t)(c), (uint64_t)(d), (uint64_t)(e))
 #define EFI_ERR(n)           (0x8000000000000000ull | (n))
 #define EFI_LOAD_ERROR       EFI_ERR(1)
 #define EFI_BUFFER_TOO_SMALL EFI_ERR(5)

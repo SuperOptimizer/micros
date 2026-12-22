@@ -1,10 +1,12 @@
 /* micros' UEFI loader. The kernel's ELF is linked into this image (blob.S), so one file, \EFI\BOOT\BOOTX64.EFI, boots a
    machine. It loads the kernel, builds the page tables and the BootInfo of include/bootinfo.h, leaves boot services and
-   enters the kernel. It is the only code of ours that ever talks to firmware. */
+   enters the kernel. It is the only code of ours that ever talks to firmware.
+   The firmware enters through head.S. The image is not relocated wherever it is put, so nothing here may hold an address
+   from the start: no initialized pointers (the Makefile looks). */
 #include "efi.h"
 #include "../include/bootinfo.h"
 
-extern const uint8_t kernel_elf[], kernel_elf_end[], initrd[], initrd_end[];
+[[gnu::visibility("hidden")]] extern const uint8_t kernel_elf[], kernel_elf_end[], initrd[], initrd_end[];
 
 typedef struct {
     uint8_t ident[16];
@@ -62,12 +64,12 @@ static void print(const char *s)
         b[n++] = (CHAR16)*s;
         if (n >= 125) {
             b[n] = 0;
-            ST->con_out->output_string(ST->con_out, b);
+            EFI(ST->con_out->output_string, ST->con_out, b);
             n = 0;
         }
     }
     b[n] = 0;
-    ST->con_out->output_string(ST->con_out, b);
+    EFI(ST->con_out->output_string, ST->con_out, b);
 }
 static void printx(uint64_t v)
 {
@@ -88,8 +90,8 @@ static void printx(uint64_t v)
     print("micros loader: ");
     print(msg);
     print("\n");
-    BS->stall(5000000); /* long enough to read on a screen */
-    BS->exit(IMG, EFI_LOAD_ERROR, 0, NULL);
+    EFI(BS->stall, 5000000); /* long enough to read on a screen */
+    EFI(BS->exit, IMG, EFI_LOAD_ERROR, 0, NULL);
     for (;;) __asm__ volatile("hlt");
 }
 
@@ -117,7 +119,7 @@ static void check_cpu(void)
 static uint64_t alloc_pages(uint64_t n, uint64_t max_addr)
 {
     uint64_t a = max_addr;
-    if (BS->allocate_pages(max_addr ? AllocateMaxAddress : AllocateAnyPages, EfiLoaderData, n, &a)) die("out of memory");
+    if (EFI(BS->allocate_pages, max_addr ? AllocateMaxAddress : AllocateAnyPages, EfiLoaderData, n, &a)) die("out of memory");
     memset((void *)a, 0, n * PAGE);
     return a;
 }
@@ -147,12 +149,12 @@ static void get_map(void)
     uint32_t ver;
     for (;;) {
         mmap_size = mmap_cap;
-        EFI_STATUS s = BS->get_memory_map(&mmap_size, mmap, &mmap_key, &desc_size, &ver);
+        EFI_STATUS s = EFI(BS->get_memory_map, &mmap_size, mmap, &mmap_key, &desc_size, &ver);
         if (!s) return;
         if (s != EFI_BUFFER_TOO_SMALL) die("GetMemoryMap failed");
-        if (mmap) BS->free_pool(mmap);
+        if (mmap) EFI(BS->free_pool, mmap);
         mmap_cap = mmap_size + 8192; /* the allocation below can split a region or two */
-        if (BS->allocate_pool(EfiLoaderData, mmap_cap, (void **)&mmap)) die("out of memory");
+        if (EFI(BS->allocate_pool, EfiLoaderData, mmap_cap, (void **)&mmap)) die("out of memory");
     }
 }
 
@@ -217,11 +219,11 @@ static uint64_t read_cmdline(EFI_LOADED_IMAGE *li)
     uint64_t n = 0, max = PAGE - 2;
     EFI_SIMPLE_FS *fs;
     EFI_FILE *root, *f;
-    if (li->device && !BS->handle_protocol(li->device, &g_fs, (void **)&fs) && !fs->open_volume(fs, &root)) {
-        if (!root->open(root, &f, L"\\cmdline.txt", EFI_FILE_MODE_READ, 0)) {
+    if (li->device && !EFI(BS->handle_protocol, li->device, &g_fs, (void **)&fs) && !EFI(fs->open_volume, fs, &root)) {
+        if (!EFI(root->open, root, &f, u"\\cmdline.txt", EFI_FILE_MODE_READ, 0)) {
             uint64_t got = max;
-            if (!f->read(f, &got, c) && got <= max) n = got;
-            f->close(f);
+            if (!EFI(f->read, f, &got, c) && got <= max) n = got;
+            EFI(f->close, f);
             int comment = 0;
             for (uint64_t i = 0; i < n; i++) {
                 if (c[i] == '\n' || c[i] == '\r') comment = 0;
@@ -229,7 +231,7 @@ static uint64_t read_cmdline(EFI_LOADED_IMAGE *li)
                 if (comment || c[i] < 32 || c[i] > 126) c[i] = ' ';
             }
         }
-        root->close(root);
+        EFI(root->close, root);
     }
     const CHAR16 *o = li->load_options;
     uint64_t on = o ? li->load_options_size / 2 : 0, text = on > 0;
@@ -256,11 +258,11 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
 {
     static const EFI_GUID g_gop = GUID_GOP, g_li = GUID_LOADED_IMAGE, g_acpi = GUID_ACPI20, g_smbios = GUID_SMBIOS3;
     ST = st, BS = st->boot, IMG = image;
-    BS->set_watchdog_timer(0, 0, 0, NULL);
+    EFI(BS->set_watchdog_timer, 0, 0, 0, NULL);
     print("micros loader\n");
     check_cpu();
     EFI_LOADED_IMAGE *li;
-    if (BS->handle_protocol(image, &g_li, (void **)&li)) die("no loaded-image protocol");
+    if (EFI(BS->handle_protocol, image, &g_li, (void **)&li)) die("no loaded-image protocol");
 
     /* the kernel: its PT_LOAD segments into one run of pages */
     const Ehdr *eh = (const Ehdr *)kernel_elf;
@@ -316,7 +318,7 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
         memcpy((void *)bi->initrd, initrd, bi->initrd_size);
     }
     EFI_GOP *gop;
-    if (!BS->locate_protocol(&g_gop, NULL, (void **)&gop) && gop->mode && gop->mode->info &&
+    if (!EFI(BS->locate_protocol, &g_gop, NULL, (void **)&gop) && gop->mode && gop->mode->info &&
         (gop->mode->info->format == PixelBGRX || gop->mode->info->format == PixelRGBX)) {
         EFI_GOP_MODE_INFO *in = gop->mode->info;
         bi->fb_phys = gop->mode->fb_base, bi->fb_size = gop->mode->fb_size;
@@ -328,9 +330,9 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     print("kernel at "), printx(kphys), print(", "), printx(ksize), print(" bytes; direct map "), printx(top), print("\n");
 
     get_map();
-    if (BS->exit_boot_services(image, mmap_key)) {
+    if (EFI(BS->exit_boot_services, image, mmap_key)) {
         get_map();
-        if (BS->exit_boot_services(image, mmap_key)) die("ExitBootServices failed");
+        if (EFI(BS->exit_boot_services, image, mmap_key)) die("ExitBootServices failed");
     }
     __asm__ volatile("cli");
     convert_map(bi);

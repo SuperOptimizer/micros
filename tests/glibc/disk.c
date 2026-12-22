@@ -162,8 +162,7 @@ static void small_make(void)
     }
     CHECK(!symlink("7/nowhere/at all", "small/sym") && !link("big", "small/again") && !mkdir("small/6/in", 0755) && !rename("small/6/in", "small/0/out"));
     struct timespec t[2] = {{1000000000, 0}, {1234567890, 987654321}};
-    CHECK(!mkfifo("small/pipe", 0600) || errno);
-    unlink("small/pipe");
+    CHECK(!mkfifo("small/pipe", 0640));
     CHECK(!utimensat(AT_FDCWD, "small/1", t, 0) && !chmod("small/2", 0711));
 }
 static void small_check(int clear)
@@ -196,10 +195,11 @@ static void small_check(int clear)
     ino_t ino = st.st_ino;
     CHECK(!stat("small/again", &st) && st.st_ino == ino && !stat("small/1", &st) && st.st_mtim.tv_sec == 1234567890 && st.st_mtim.tv_nsec == 987654321);
     CHECK(!stat("small/0/out", &st) && S_ISDIR(st.st_mode));
+    CHECK(!stat("small/pipe", &st) && st.st_mode == (S_IFIFO | 0640) && !st.st_size);
     if (!clear) return;
     for (int i = 0; i < SMALL; i++)
         if (i % 3) small_name(a, i, i % 5 == 0), CHECK(!unlink(a));
-    CHECK(!rmdir("small/0/out") && !unlink("small/sym") && !unlink("small/again"));
+    CHECK(!rmdir("small/0/out") && !unlink("small/sym") && !unlink("small/pipe") && !unlink("small/again"));
     for (int i = 0; i < 7; i++) sprintf(a, "small/%d", i), CHECK(!rmdir(a));
     CHECK(!rmdir("small"));
 }

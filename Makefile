@@ -1,8 +1,9 @@
-# micros. The kernel is freestanding C23 with a little assembly. clang and lld build it, or with MCC=path/to/mcc our own
-# compiler, for every target below (in build/mcc then); the loader is clang's either way.
+# micros. The kernel and its loader are freestanding C23 with a little assembly. clang and lld build them, or with
+# MCC=path/to/mcc our own compiler, for every target below (in build/mcc then).
 #   make            build/esp/EFI/BOOT/BOOTX64.EFI: the loader with the kernel inside, the one file a machine boots
 #   make run        boot it in QEMU (serial on stdio; CMDLINE="..." for the kernel's command line)
 #   make test       boot it with `test`: the kernel's self tests, then QEMU exits with their result
+#   make SELF=1     with mcc and nothing else: micros on micros (needs sh, make, tar, grep, readelf besides)
 #   make crashtest  a disk as the power going at any moment could leave it, again and again (tests/crash.py)
 #   make toolstest MICROC=dir MICROBUILD=dir   mcc, microbuild and git at work on micros, against what they do on Linux
 #   make gittest MICROEMU=... MICROC=dir       git on micros, a clone from and a push to Linux
@@ -17,27 +18,33 @@ CPU ?= max
 OVMF ?= /usr/share/OVMF
 CMDLINE ?=
 
-# The kernel by our own compiler, assembler and linker: MCC= where mcc is. The loader, a Windows executable, stays clang's.
-# What it builds has a place of its own, so that the two never mix.
-MCC ?=
+# All of it by our own compiler, assembler and linker: MCC= where mcc is. What it builds has a place of its own, so that the
+# two never mix. The test programs stay clang's and HOSTCC's, unless mcc is the only compiler, as it is on micros: SELF=1.
+SELF ?=
+MCC ?= $(if $(SELF),mcc)
+UCC := $(CC) --target=x86_64-unknown-none-elf -Wall -Wextra -Werror
 ifneq ($(MCC),)
 B       := build/mcc
 KCC     := $(MCC)
 KLD     := $(MCC) elf ld
+OBJCOPY := $(MCC) elf objcopy
 KTARGET := --target=x86_64-linux-gnu -mno-glibc
 else
 KCC     := $(CC)
 KLD     := $(LD)
+OBJCOPY := llvm-objcopy
 KTARGET := --target=x86_64-unknown-none-elf -Wall -Wextra -Werror
+endif
+ifneq ($(SELF),)
+UCC    := $(MCC) $(KTARGET) -DSELF
+LD     := $(KLD)
+HOSTCC := $(MCC)
 endif
 KCFLAGS := $(KTARGET) -march=x86-64-v3 -mgeneral-regs-only -mno-red-zone -mcmodel=kernel \
            -std=c23 -ffreestanding -fno-pic -fno-stack-protector -fno-omit-frame-pointer -fno-strict-aliasing \
            -O2 -g -MMD -Iinclude -Ikernel
-BCFLAGS := --target=x86_64-unknown-windows -std=c23 -ffreestanding -fshort-wchar -fno-stack-protector -mno-red-zone \
-           -mgeneral-regs-only -mno-stack-arg-probe -O2 -Wall -Wextra -Werror -MMD -Iinclude
-
-UCFLAGS := --target=x86_64-unknown-none-elf -march=x86-64-v3 -std=c23 -ffreestanding -fno-pic -fno-stack-protector \
-           -O2 -Wall -Wextra -Werror
+BCFLAGS := $(KTARGET) -mgeneral-regs-only -mno-red-zone -std=c23 -ffreestanding -fpie -fno-stack-protector -O2 -MMD -Iinclude
+UCFLAGS := -march=x86-64-v3 -std=c23 -ffreestanding -fno-pic -fno-stack-protector -O2
 
 KSRC := $(sort $(wildcard kernel/*.c kernel/*.S))
 KOBJ := $(patsubst kernel/%,$(B)/kernel/%.o,$(KSRC))
@@ -54,15 +61,23 @@ $(B)/kernel/%.S.o: kernel/%.S
 $(B)/kernel.elf: $(KOBJ) kernel/kernel.ld
 	$(KLD) -T kernel/kernel.ld -z max-page-size=4096 --gc-sections -o $@ $(KOBJ)
 
+# The loader: linked like any program, then only its bytes, which begin with the headers that firmware wants (boot/head.S).
 $(B)/boot/loader.o: boot/loader.c
 	@mkdir -p $(@D)
-	$(CC) $(BCFLAGS) -c $< -o $@
+	$(KCC) $(BCFLAGS) -c $< -o $@
+$(B)/boot/head.o: boot/head.S
+	@mkdir -p $(@D)
+	$(KCC) $(BCFLAGS) -c $< -o $@
 $(B)/boot/blob.o: boot/blob.S $(B)/kernel.elf $(B)/initrd.tar
 	@mkdir -p $(@D)
-	$(CC) $(BCFLAGS) -DKERNEL_ELF='"$(B)/kernel.elf"' -DINITRD='"$(B)/initrd.tar"' -c $< -o $@
-$(EFI): $(B)/boot/loader.o $(B)/boot/blob.o
+	$(KCC) $(BCFLAGS) -DKERNEL_ELF='"$(B)/kernel.elf"' -DINITRD='"$(B)/initrd.tar"' -c $< -o $@
+# Nobody relocates it, so an address in its code or data would be wrong: there may be none.
+$(B)/loader.elf: $(B)/boot/head.o $(B)/boot/loader.o $(B)/boot/blob.o boot/loader.ld
+	@if readelf -r $(B)/boot/loader.o | grep 'R_X86_64_[36G]'; then echo "boot/loader.c: an absolute address"; exit 1; fi
+	$(KLD) -T boot/loader.ld -o $@ $(filter %.o,$^)
+$(EFI): $(B)/loader.elf
 	@mkdir -p $(@D)
-	lld-link -subsystem:efi_application -entry:efi_main -nodefaultlib -out:$@ $^
+	$(OBJCOPY) -O binary $< $@
 
 # The first files, a tar archive inside the loader: what the kernel's file system starts with. For now they are the
 # test programs in /bin: tests/user with no C library at all, tests/glibc linked statically against the build machine's
@@ -72,16 +87,16 @@ UPROGS := $(patsubst tests/user/%.c,$(B)/root/bin/%,$(sort $(wildcard tests/user
           $(patsubst tests/glibc/%.c,$(B)/root/bin/%,$(sort $(wildcard tests/glibc/*.c)))
 $(B)/obj/%.o: tests/user/%.c tests/user/u.h
 	@mkdir -p $(@D)
-	$(CC) $(UCFLAGS) -c $< -o $@
+	$(UCC) $(UCFLAGS) -c $< -o $@
 $(B)/root/bin/%: $(B)/obj/%.o
 	@mkdir -p $(@D)
 	$(LD) -static -e _start -o $@ $<
-$(B)/root/bin/%: tests/glibc/%.c
+$(B)/root/bin/%: tests/glibc/%.c tests/glibc/lacks.h
 	@mkdir -p $(@D)
 	$(HOSTCC) -static -O2 -Wall -Wextra -o $@ $< -lm -pthread
 $(B)/initrd.tar: $(UPROGS) tests/root $(wildcard tests/root/* tests/root/*/*) $(ROOT)
 	cp -a --remove-destination tests/root/. $(if $(ROOT),$(ROOT)/.) $(B)/root/
-	tar --format=ustar --owner=0 --group=0 -C $(B)/root -cf $@ .
+	cd $(B)/root && tar --format=ustar --owner=0 --group=0 --mtime=@0 --no-recursion -cf ../initrd.tar $$(find . | LC_ALL=C sort)
 .SECONDARY:
 
 # QEMU: a q35 machine with UEFI firmware, the ESP as a directory, an NVMe disk.

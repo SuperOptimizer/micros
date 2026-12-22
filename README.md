@@ -6,7 +6,7 @@ Express, NVMe with a file system on it, the network card of the first machine wi
 that nwc and mega need.
 
     make            # build/esp/EFI/BOOT/BOOTX64.EFI: the loader with the kernel inside, the one file a machine boots
-    make MCC=../microc/build/stage0/mcc         # the kernel by our own compiler, in build/mcc; goes with every target below
+    make MCC=../microc/build/stage0/mcc         # all of it by our own compiler, in build/mcc; goes with every target below
     make run        # boot it in QEMU; CMDLINE="memmap" etc. for the kernel's command line; SMP=8 MEM=6G CPU=...
     make run CMDLINE="init=glibc"         # ... and run a program from the initrd once it is up
     make run CMDLINE="init=/init.sh" ROOT=dir   # ... with the files under dir added to the initrd
@@ -136,17 +136,21 @@ Linux over TCP and pushes back to it, on a good line and a bad one. By address a
 wants name lookup here and curl in that build, `ssh` an ssh client. Without git in that file system `toolstest` leaves it out, and
 five of microbuild's tests fail on both systems for want of it.
 
-mcc also builds this kernel: its C, its assembly and the link by `kernel.ld`, with nothing of clang or lld (`make
-MCC=../microc/build/stage0/mcc`). That kernel passes every test here that clang's does, and `make toolstest` builds it on
-micros as well: the same bytes as on Linux, and, debug information aside, the same as the kernel it then runs on. Its code is
-about a third larger than clang's; how fast it is has not been measured. The loader is a Windows executable, which
-mcc does not make: clang and lld-link still build that, and with it the image that a machine starts from.
+**micros builds micros.** `make SELF=1`, there, makes the whole image that a machine starts from in 3.4 s, in QEMU without
+KVM and on four processors: the kernel, the first files with their test programs, and the loader, all by mcc with the `make`, `sh` and
+`tar` of that root file system. `make toolstest` has it do so, wants the bytes that the same tools make on Linux, then starts a
+machine from the result and puts it through all of `make test`. (Not quite as on Linux with clang: mcc's assembler has no AVX, so
+one test there looks at the lower halves of the vector registers only; and `tests/glibc/lacks.h` stands in for what mcc's C library has not.)
+
+On Linux `make MCC=../microc/build/stage0/mcc` uses mcc for the kernel and the loader, and passes every test here that clang's
+do. The code is about a third larger than clang's; how fast it is has not been measured. No linker for Windows executables is needed,
+though firmware wants one of those: the loader is linked like any other program, and its first bytes are the headers, by hand (`boot/head.S`).
 
 Not there yet: stopping and continuing a process (^Z does nothing), moving a thread to another processor
 (`sched_setaffinity` is accepted and ignored), futexes between processes that do not share an address space, an epoll inside an epoll,
 IPv6, sockets within the machine (`AF_UNIX`), name lookup (there is no resolver configuration), the rest of `/proc` (so `ps`
 and `df` have nothing to show), `flock`, executables that need a dynamic linker, a keyboard; shared mappings of
-files, locks on them, special files or pipes with a name on a volume, unmounting one, making one from within. What is not under a volume's name is gone at reboot.
+files, locks on them, devices on a volume, unmounting one, making one from within. What is not under a volume's name is gone at reboot.
 System calls return through `iretq`; the `sysretq` fast path is not written.
 
 ## On a real machine
@@ -239,7 +243,8 @@ requeue is written and not tested: the C library the tests are linked against do
 
 ## Layout
     include/bootinfo.h   the boot protocol, shared with loaders and emulators; mfs.h: the disk format
-    boot/                the UEFI loader: efi.h (the part of UEFI it uses), loader.c, blob.S (the kernel inside it);
+    boot/                the UEFI loader: efi.h (the part of UEFI it uses), loader.c, blob.S (the kernel inside it); head.S and loader.ld,
+                         which make it an executable that firmware takes;
                          cmdline.txt, the command line a USB stick starts with
     kernel/k.h           one header for the kernel; x86.h: all the inline assembly
     kernel/entry.S       kernel entry, interrupt stubs, context switch; tramp.S: where the other processors start
@@ -296,8 +301,7 @@ GPUs, xHCI controllers with no keyboard on them, a serial header. So, in order:
    lookup, TLS, HTTP).
 3. Storage at speed: reading ahead without waiting, reading straight into a program's memory past the cache, NVMe queues
    per processor, a host memory buffer for drives without memory of their own; TRIM; making and unmounting volumes from within.
-4. The rest of micros built on micros: mcc does the kernel there; the loader wants a linker for Windows executables, the first
-   files a `tar`, and microbuild is to replace the Makefile. Then git by name and
+4. microbuild in place of the Makefile. Then git by name and
    over `https` (see 2).
 5. GPUs: PCI passthrough of BARs, DMA memory and interrupts to the process that runs nvrm.
 6. xHCI and a keyboard; the power button by interrupt.

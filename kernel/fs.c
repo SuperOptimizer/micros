@@ -7,7 +7,7 @@
 #include "fs.h"
 
 enum {
-    O_ACCMODE = 3, O_WRONLY = 1, O_CREAT = 0x40, O_EXCL = 0x80, O_TRUNC = 0x200, O_APPEND = 0x400, O_NONBLOCK = 0x800,
+    O_ACCMODE = 3, O_RDONLY = 0, O_WRONLY = 1, O_CREAT = 0x40, O_EXCL = 0x80, O_TRUNC = 0x200, O_APPEND = 0x400, O_NONBLOCK = 0x800,
     O_DIRECTORY = 0x10000, O_NOFOLLOW = 0x20000, O_CLOEXEC = 0x80000,
     AT_FDCWD = -100, AT_SYMLINK_NOFOLLOW = 0x100, AT_REMOVEDIR = 0x200, AT_EMPTY_PATH = 0x1000,
     NFD = 256, PIPE_SIZE = 65536,
@@ -410,11 +410,13 @@ static const struct {
 } devs[] = {{"null", 0x103, &null_ops},     {"zero", 0x105, &zero_ops}, {"random", 0x108, &random_ops}, {"urandom", 0x109, &random_ops},
             {"tty", 0x500, &tty_ops},       {"console", 0x501, &tty_ops}};
 
-typedef struct {
+typedef struct Pipe {
     Spin lock;
     char *buf;
     uint32_t head, len;
+    int files;            /* that have it (pipes_lock); the last takes it along */
     int readers, writers; /* open ends */
+    uint32_t reads, writes; /* times each kind of end has been opened */
     uint32_t came, full; /* for poll's stamp */
     WaitQ rwait, wwait;
 } Pipe;
@@ -508,22 +510,80 @@ static uint32_t pipe_poll(File *f, uint32_t *stamp)
     Pipe *p = f->priv;
     uint64_t fl = spin_lock(&p->lock);
     uint32_t m = (f->flags & O_ACCMODE) == O_WRONLY ? (PIPE_SIZE - p->len >= PAGE ? POLLOUT : 0) | (p->readers ? 0 : POLLERR)
-                                                    : (p->len ? POLLIN : 0) | (p->writers ? 0 : POLLHUP);
+                                                    : (p->len ? POLLIN : 0) | (p->writers || p->writes == f->off ? 0 : POLLHUP);
+    if ((f->flags & O_ACCMODE) == 2 && PIPE_SIZE - p->len >= PAGE) m |= POLLOUT; /* (one with a name, open for both) */
     stamp[0] = p->came, stamp[1] = p->full;
     spin_unlock(&p->lock, fl);
     return m;
 }
+static Spin pipes_lock; /* every Node's pipe, every Pipe's files */
+static Pipe *pipe_new(int files)
+{
+    Pipe *p = kzalloc(sizeof *p);
+    uint64_t pa = p ? page_alloc(4) : 0; /* PIPE_SIZE */
+    if (!pa) return kfree(p), nullptr;
+    p->buf = P2V(pa), p->files = files;
+    return p;
+}
+static void pipe_free(Pipe *p)
+{
+    if (p) page_free(V2P(p->buf), 4), kfree(p);
+}
+static void pipe_put(File *f)
+{
+    Pipe *p = f->priv;
+    uint64_t fl = spin_lock(&pipes_lock);
+    bool last = !--p->files;
+    if (last && f->node) f->node->pipe = nullptr;
+    spin_unlock(&pipes_lock, fl);
+    f->priv = nullptr;
+    if (last) pipe_free(p);
+}
 static void pipe_close(File *f)
 {
     Pipe *p = f->priv;
+    if (!p) return; /* it never came to be open */
+    uint32_t acc = f->flags & O_ACCMODE;
     uint64_t fl = spin_lock(&p->lock);
-    bool last = !((f->flags & O_ACCMODE) == O_WRONLY ? --p->writers + p->readers : --p->readers + p->writers);
+    p->readers -= acc != O_WRONLY, p->writers -= acc != O_RDONLY;
     wq_wake(&p->rwait, ALL), wq_wake(&p->wwait, ALL);
     spin_unlock(&p->lock, fl);
     poll_notify();
-    if (last) page_free(V2P(p->buf), 4), kfree(p);
+    pipe_put(f);
 }
 static const FileOps pipe_ops = {.read = pipe_read, .write = pipe_write, .close = pipe_close, .poll = pipe_poll};
+/* A pipe with a name, being opened: each kind of end waits until there is the other, even if that has gone again by the time we
+   look. With O_NONBLOCK reading goes ahead and writing is refused. On an error the caller lets go of f, which undoes the rest. */
+static long pipe_open(File *f)
+{
+    uint32_t acc = f->flags & O_ACCMODE;
+    long r = 0;
+    Pipe *mine = pipe_new(0), *p;
+    if (!mine) return -ENOMEM;
+    uint64_t fl = spin_lock(&pipes_lock);
+    if (!f->node->pipe) f->node->pipe = mine, mine = nullptr;
+    p = f->priv = f->node->pipe, p->files++;
+    spin_unlock(&pipes_lock, fl);
+    pipe_free(mine);
+    fl = spin_lock(&p->lock);
+    if (acc == O_WRONLY && (f->flags & O_NONBLOCK) && !p->readers) {
+        spin_unlock(&p->lock, fl);
+        pipe_put(f);
+        return -ENXIO;
+    }
+    if (acc != O_WRONLY) p->readers++, p->reads++, wq_wake(&p->wwait, ALL);
+    if (acc != O_RDONLY) p->writers++, p->writes++, wq_wake(&p->rwait, ALL);
+    if (acc == O_RDONLY && !p->writers) {
+        uint32_t seen = p->writes;
+        if (f->flags & O_NONBLOCK) f->off = seen; /* nobody has hung up on it yet (pipe_poll) */
+        else
+            while (!r && p->writes == seen) r = wq_wait(&p->rwait, &p->lock, 0, ATT_SIG | ATT_KILL) == INTERRUPTED ? -ERESTART : 0;
+    } else if (acc == O_WRONLY && !p->readers)
+        for (uint32_t seen = p->reads; !r && p->reads == seen;) r = wq_wait(&p->wwait, &p->lock, 0, ATT_SIG | ATT_KILL) == INTERRUPTED ? -ERESTART : 0;
+    spin_unlock(&p->lock, fl);
+    poll_notify();
+    return r;
+}
 
 File *file_new(const FileOps *ops, uint32_t flags, Node *n /* its reference becomes the file's */)
 {
@@ -626,7 +686,7 @@ void files_exec(Files *fs)
 static long open_node(Proc *p, Node *n /* its reference is taken */, uint64_t flags)
 {
     uint32_t acc = flags & O_ACCMODE;
-    const FileOps *ops = TYPE(n) == S_IFREG ? (n->made ? &made_ops : &reg_ops) : TYPE(n) == S_IFDIR ? &dir_ops : nullptr;
+    const FileOps *ops = TYPE(n) == S_IFREG ? (n->made ? &made_ops : &reg_ops) : TYPE(n) == S_IFDIR ? &dir_ops : TYPE(n) == S_IFIFO ? &pipe_ops : nullptr;
     for (unsigned i = 0; TYPE(n) == S_IFCHR && i < countof(devs); i++)
         if (devs[i].rdev == n->rdev) ops = devs[i].ops;
     long r = TYPE(n) == S_IFLNK ? -ELOOP : (flags & O_DIRECTORY) && TYPE(n) != S_IFDIR ? -ENOTDIR : TYPE(n) == S_IFDIR && acc ? -EISDIR : !ops ? -ENODEV : 0;
@@ -636,7 +696,8 @@ static long open_node(Proc *p, Node *n /* its reference is taken */, uint64_t fl
         node_put(n);
         return r ? r : -ENOMEM;
     }
-    if ((r = fd_put(p->files, f, 0, -1, flags & O_CLOEXEC)) < 0) file_put(f);
+    if (ops == &pipe_ops) r = pipe_open(f);
+    if (r || (r = fd_put(p->files, f, 0, -1, flags & O_CLOEXEC)) < 0) file_put(f);
     return r;
 }
 static long sys_open(Proc *p, uint64_t dirfd, uint64_t upath, uint64_t flags, uint64_t mode)
@@ -841,7 +902,7 @@ static long sys_getdents(Proc *p, uint64_t fd, uint64_t ubuf, uint64_t cap)
     return r ? r : (long)pos;
 }
 
-/* A new name in the tree for a new directory, a symbolic link (target non-null) or an existing node (hard link). */
+/* A new name in the tree for a new directory, pipe or empty file, a symbolic link (target non-null) or an existing node (hard link). */
 static long sys_make(Proc *p, uint64_t dirfd, uint64_t upath, uint32_t mode, char *target, Node *existing)
 {
     char leaf[NAME_MAX + 1];
@@ -869,6 +930,12 @@ static long sys_make(Proc *p, uint64_t dirfd, uint64_t upath, uint32_t mode, cha
     if (n) node_put(n);
     node_put(dir);
     return err;
+}
+static long sys_mknod(Proc *p, uint64_t dirfd, uint64_t upath, uint32_t mode) /* a pipe, or an empty file; there are no devices but /dev's */
+{
+    if (!(mode & S_IFMT)) mode |= S_IFREG;
+    if ((mode & S_IFMT) != S_IFREG && (mode & S_IFMT) != S_IFIFO) return -EPERM;
+    return sys_make(p, dirfd, upath, (mode & S_IFMT) | (mode & 07777 & ~p->umask), nullptr, nullptr);
 }
 static long sys_symlink(Proc *p, uint64_t utarget, uint64_t dirfd, uint64_t upath)
 {
@@ -1041,15 +1108,13 @@ static long sys_dup(Proc *p, uint64_t old, uint64_t new, uint64_t flags, bool du
 }
 static long sys_pipe(Proc *p, uint64_t ufds, uint64_t flags)
 {
-    Pipe *pi = kzalloc(sizeof *pi);
-    uint64_t pa = pi ? page_alloc(4) : 0; /* PIPE_SIZE */
-    File *r = pa ? file_new(&pipe_ops, flags & O_NONBLOCK, nullptr) : nullptr, *w = r ? file_new(&pipe_ops, O_WRONLY | (flags & O_NONBLOCK), nullptr) : nullptr;
+    Pipe *pi = pipe_new(2);
+    File *r = pi ? file_new(&pipe_ops, flags & O_NONBLOCK, nullptr) : nullptr, *w = r ? file_new(&pipe_ops, O_WRONLY | (flags & O_NONBLOCK), nullptr) : nullptr;
     if (!w) {
-        if (pa) page_free(pa, 4);
-        kfree(r), kfree(pi);
+        pipe_free(pi), kfree(r);
         return -ENOMEM;
     }
-    pi->buf = P2V(pa), pi->readers = pi->writers = 1;
+    pi->readers = pi->writers = pi->reads = pi->writes = 1;
     r->priv = w->priv = pi;
     int fds[2];
     long a = fd_put(p->files, r, 0, -1, flags & O_CLOEXEC), b = a < 0 ? a : fd_put(p->files, w, 0, -1, flags & O_CLOEXEC);
@@ -1251,6 +1316,7 @@ bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
     case 92: case 94: *r = sys_attr(p, 0, cwd, a[0], nr == 92, nullptr, 0, false); break;                /* chown, lchown */
     case 93: *r = sys_attr(p, a[0], 0, 0, true, nullptr, 0, false); break;                               /* fchown */
     case 95: *r = p->umask, p->umask = a[0] & 0777; break;
+    case 133: *r = sys_mknod(p, cwd, a[0], (uint32_t)a[1]); break;
     case 137: *r = (n = resolve(p, cwd, a[0], true, nullptr, &err)) ? sys_statfs(n, a[1]) : err; break;
     case 138: /* fstatfs */
         n = (f = fd_get(p, a[0])) && f->node ? node_ref(f->node) : nullptr;
@@ -1260,6 +1326,7 @@ bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
     case 217: *r = sys_getdents(p, a[0], a[1], a[2]); break;
     case 257: *r = sys_open(p, a[0], a[1], a[2], a[3]); break;
     case 258: *r = sys_make(p, a[0], a[1], S_IFDIR | (a[2] & 07777 & ~p->umask), nullptr, nullptr); break; /* mkdirat */
+    case 259: *r = sys_mknod(p, a[0], a[1], (uint32_t)a[2]); break;                                      /* mknodat */
     case 260: *r = sys_attr(p, 0, a[0], a[1], !(a[4] & AT_SYMLINK_NOFOLLOW), nullptr, 0, false); break;  /* fchownat */
     case 262: *r = sys_stat(p, a[0], a[1], a[2], a[3]); break;                                           /* newfstatat */
     case 263: *r = sys_unlink(p, a[0], a[1], a[2]); break;

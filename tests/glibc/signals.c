@@ -17,6 +17,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "lacks.h"
 
 static int failed;
 #define CHECK(x) ((x) ? (void)0 : (void)(failed++, printf("signals: FAILED %s (line %d, errno %d)\n", #x, __LINE__, errno)))
