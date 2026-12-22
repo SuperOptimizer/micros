@@ -94,6 +94,18 @@ real machine" is how to try, and what it will and will not do to the machine.
   machine off. `trim=SECONDS` is another time, `trim=off` never; `fstrim`'s call (`FITRIM`) tells it of everything that is free, as after
   many starts, or on a volume made on Linux. `tools/mfs.py` makes volumes
   on Linux, checks them and copies files in and out.
+- **Volumes from within:** every disk and partition is a file in `/dev` (`/dev/nvme0n1p4`; `/proc/partitions` lists them), read and
+  written as on Linux, any bytes at any place. `mount` and `umount` are Linux's calls: a volume goes to `/LABEL`, or in place of
+  any directory in memory, and `/proc/mounts` says which are where. One that somebody has a file of open, or is in, stays (`EBUSY`); when it
+  goes, all of it is on the disk. What is mounted nobody can write to by its device, nor mount what somebody has open to write. `vol` does
+  all of it (`user/vol.c`):
+
+      vol                                 # every disk and partition, and what is on it
+      vol make nvme0n1p4 work             # an empty volume; if there is something already it refuses, and --force is how to insist
+      vol mount nvme0n1p4                 # at /work
+      vol unmount /work
+
+  A disk that fails while a volume on it is unmounted: that says so (`EIO`), and the volume is still there to be read; asked again it goes as it is.
 - **Files in memory:** a tree filled from the initrd (a tar archive inside the loader, read in place until a file is
   written): directories, symbolic and hard links, rename, truncate, stat, the `*at` calls; descriptors with dup, fcntl
   and close-on-exec; pipes; `/dev/null`, `zero`, `random`, `tty`; poll, select and epoll (level, edge, one-shot), eventfd. Mapping a file gives a private copy
@@ -130,7 +142,8 @@ The clock knows the date, from the machine's real-time clock at boot (taken to b
 
 `microbuild test :selftest` checks all of that on 1 to 32 processors and 512 MiB to 6 GiB in QEMU; the programs in `tests/glibc` give
 the same answers on Linux. The disk tests read every disk and write only to one that holds `tools/mkdisk.py`'s
-pattern in the very blocks to be written; the file system's write only to a volume labelled `test`. `microbuild test :usbtest` runs them beside a disk of noise and checks that not a bit
+pattern in the very blocks to be written; the file system's write only to a volume labelled `test`, and a disk or partition with one labelled `again` is
+made anew many times over. `microbuild test :usbtest` runs them beside a disk of noise and checks that not a bit
 of it changed. Beyond the tests, a static busybox is a usable shell here, typed at or from scripts:
 pipelines, substitutions, redirections, background jobs, traps, ^C (`ROOT=` puts it in the initrd, `init=/bin/sh`
 starts it).
@@ -174,8 +187,9 @@ though firmware wants one of those: the loader is linked like any other program,
 Not there yet: stopping and continuing a process (^Z does nothing), moving a thread to another processor
 (`sched_setaffinity` is accepted and ignored), an epoll inside an epoll,
 IPv6, sockets within the machine (`AF_UNIX`), the rest of `/proc` (so `ps`
-and `df` have nothing to show), `flock`, executables that need a dynamic linker, a keyboard; shared mappings of
-files, locks on them, devices on a volume, unmounting one, making one from within. What is not under a volume's name is gone at reboot.
+has nothing to show), `flock`, executables that need a dynamic linker, a keyboard; shared mappings of
+files, locks on them, devices on a volume, a volume mounted on a directory of another or only for reading, making partitions from within
+(a table that a program writes counts from the next start). What is not under a volume's name is gone at reboot.
 System calls return through `iretq`; the `sysretq` fast path is not written.
 
 ## On a real machine
@@ -195,10 +209,11 @@ addresses into source lines, with the same build). A short press of the power bu
 it down does so regardless.
 
 What it does to the machine: nothing that lasts. It writes to no disk that has not been given to it (see below; the
-tests only read one that is not their own image), sets no firmware variable and leaves the firmware's settings alone; it does reset each NVMe controller,
+tests only read one that is not their own image), unless a program there is told to: there is one user, and who writes to `/dev/nvme0n1`
+writes to the disk. It sets no firmware variable and leaves the firmware's settings alone; it does reset each NVMe controller,
 as any system does when it starts. With the stick out, the machine starts what it started before.
 
-For files that stay, give it a partition, from Linux, on that machine or with the drive in another. All that is on
+For files that stay, give it a partition, there (`vol make`, above) or from Linux, on that machine or with the drive in another. All that is on
 that partition goes; if something is there already the first line refuses, and `--force` is how to insist:
 
     tools/mfs.py mkfs /dev/nvme0n1p4 --label work           # micros will have it as /work
@@ -295,7 +310,8 @@ requeue is written and not tested: the C library the tests are linked against do
                          sys.c: system calls, and memory's; procfs.c: what is in /proc
     kernel/sig.c         signals and alarms; futex.c: what the C library's locks sleep on
     kernel/fs.c          the file tree, descriptors, pipes and the file system calls; initrd.c: the archive it starts as
-    kernel/mfs.c         volumes: the log, free blocks, mounting; cache.c: files' contents on them; part.c: partitions
+    kernel/mfs.c         volumes: the log, free blocks, mounting; cache.c: files' contents on them; part.c: disks and partitions, also as files in /dev
+    user/vol.c           volumes from within, for people; tests/glibc/mount.c: what they are put through
     kernel/epoll.c       epoll and eventfd; tty.c: the terminal
     kernel/test.c        the self tests; tests/run.sh runs them; tools/mkdisk.py makes their disk
     tools/mfs.py         volumes from Linux; tests/crash.py: the power cuts (tests/glibc/crash.c is what is interrupted)
@@ -339,6 +355,6 @@ GPUs, xHCI controllers with no keyboard on them, a serial header. So, in order:
 2. Network, the rest of it: the card on the real machine, and whether it does checksums and segments well enough to be
    asked to always; TCP at speed, what is left of it (a queue per processor, no copy at all on the way out); TLS 1.3 for our tools.
 3. Storage at speed, the rest of it: a host memory
-   buffer for drives without memory of their own; making and unmounting volumes from within.
+   buffer for drives without memory of their own; making partitions from within.
 4. GPUs: PCI passthrough of BARs, DMA memory and interrupts to the process that runs nvrm.
 5. xHCI and a keyboard; the power button by interrupt.

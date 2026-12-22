@@ -326,7 +326,9 @@ def mkfs(f, off, size, label):
     if v.nblocks < 1024:
         raise Bad("too small: 4 MiB at least")
     v.files = {1: File(1, stat.S_IFDIR | 0o755, 0, time.time_ns())}
-    v.write(0, bytes(2 * BLOCK))  # so that nothing old counts
+    v.write(0, bytes(2 * BLOCK))  # so that nothing old counts, nor the copy of a partition table that is a disk's last block
+    f.seek(off + size - BLOCK)
+    f.write(bytes(BLOCK))
     v.writing()
     v.commit()
 

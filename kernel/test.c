@@ -397,6 +397,28 @@ static void test_user(void)
             (unsigned)countof(faults), rounds);
 }
 
+/* A disk whose volume calls itself "again" is unmounted, made anew and mounted by the program mount (tests/glibc), over and over. */
+static void test_mount(void)
+{
+    char dev[24];
+    Blk *b = nullptr;
+    for (Vol *v = vols; v; v = v->next)
+        if (!strcmp(v->label, "again")) b = v->b;
+    if (!b) return;
+    ksnprintf(dev, sizeof dev, "/dev/%s", b->name);
+    uint64_t before = 0;
+    bool settled = false;
+    int rounds = 0;
+    for (; rounds < 5 && !settled && !failed; rounds++) {
+        CHECK(run("mount", dev) == 0);
+        disks_sync(), thread_sleep(50000000);
+        uint64_t now = pmm_free_bytes();
+        settled = rounds && now >= before;
+        before = now;
+    }
+    CHECK(settled);
+    kprintf("test: %s ok (mounted, unmounted and made anew; no memory kept after %d rounds)\n", b->name, rounds);
+}
 /* The file system on a disk, on a volume that calls itself "test" and on no other. The program disk (tests/glibc) leaves things
    there on its first run, and on its next, which is after a restart, finds them again and clears them away. test=disk: only this. */
 static void test_volumes(void)
@@ -420,6 +442,7 @@ void run_tests(void)
     if (!strcmp(cmdline_get("test"), "disk")) {
         CHECK(vols);
         test_volumes();
+        test_mount();
         goto end;
     }
     uint64_t before = pmm_free_bytes();
@@ -434,6 +457,7 @@ void run_tests(void)
     test_net();
     kprintf("test: %lu KiB kept by the heap's classes and the stack cache\n", (before - pmm_free_bytes()) / KiB);
     test_volumes();
+    test_mount();
 end:
     kprintf(failed ? "tests: %d FAILED\n" : "tests: all passed\n", failed);
     if (!cmdline_get("poweroff")) emu_exit(failed ? 1 : 0); /* with it the machine is to go on and turn itself off, as a real one would */

@@ -3,9 +3,10 @@
 #define FS_H
 #include "k.h"
 
-enum { S_IFMT = 0170000, S_IFIFO = 0010000, S_IFCHR = 0020000, S_IFDIR = 0040000, S_IFREG = 0100000, S_IFLNK = 0120000, NAME_MAX = 255 };
+enum { S_IFMT = 0170000, S_IFIFO = 0010000, S_IFCHR = 0020000, S_IFDIR = 0040000, S_IFBLK = 0060000, S_IFREG = 0100000, S_IFLNK = 0120000, NAME_MAX = 255 };
 #define FILE_MAX (1ull << 40)
 #define TYPE(n) ((n)->mode & S_IFMT)
+#define DEV(major, minor) ((uint64_t)(major) << 8 | ((minor) & 0xff) | ((uint64_t)(minor) & ~0xffull) << 12) /* as stat(2) has it */
 
 typedef struct Vol Vol;
 typedef struct Ent {
@@ -54,13 +55,21 @@ Ent *ent_new(const char *name, size_t len);
 Ent *ent_find(Node *dir, const char *name, size_t len);
 void ent_attach(Node *dir, Ent *e, Node *n);
 void ent_remove(Node *dir, Ent *e);
-const char *fs_mount(const char *name, const char *other, Node *root); /* a volume's root into "/", under the first of the names that is free: which */
+bool fs_mount(Vol *v, const char *name, const char *other); /* a volume into "/", under the first of the names that is free. It gets a reference to its root */
+long fs_mount_at(Vol *v, Node *over); /* or in the place of a directory, which is there again once the volume has gone */
+void fs_unmount(Vol *v);              /* (tree) nobody is in it */
+size_t fs_mounts(char *t, size_t cap); /* what is mounted where, for /proc */
+
+/* part.c: a disk or a partition as a file */
+extern const FileOps blk_ops;
+long blk_open(File *f);
+long blk_sync(const Node *n);
 
 /* image.c */
 void image_stale(Node *n); /* its contents have just changed, or it is going */
 
 /* cache.c: files on volumes. The first three: n->lock held for writing. */
-void cache_init(void);
+bool cache_init(void); /* false: no memory for it */
 long file_flush(Node *n, bool attrs); /* what the disk does not have yet is written there; attrs: also what stat says, if that is all */
 long file_truncate(Node *n, uint64_t size);
 void file_drop(Node *n); /* n is going: so do its pages */
@@ -70,20 +79,23 @@ long file_direct_write(Node *n, uint64_t buf, uint64_t len, uint64_t off); /* an
 long file_write(Node *n, uint64_t buf, uint64_t len, uint64_t off, bool user);
 uint64_t cache_bytes(void); /* the memory it has taken */
 void disks_sync(void); /* everything on every volume, for good */
+void disks_hold(bool on); /* on: from now until off nobody writes a file back, or has a reference to one for that */
 void disk_stir(bool now); /* there is something to write: in a few seconds, or now */
 
 /* procfs.c */
-enum { PROC_CPUINFO = 1, PROC_MEMINFO, PROC_PNP, PROC_EXE /* a link; the others are text */ };
+enum { PROC_CPUINFO = 1, PROC_MEMINFO, PROC_PNP, PROC_MOUNTS, PROC_PARTITIONS, PROC_EXE /* a link; the others are text */ };
 char *proc_text(int which, size_t *len);
 
 /* mfs.c */
 struct Vol {
     Vol *next;
     Blk *b;
-    char name[48], label[NAME_MAX + 1]; /* its disk's; and what it is called in "/" */
+    char name[48], label[NAME_MAX + 1]; /* its disk's; and what the directory is called that it is */
+    Ent *at;       /* that directory's name (tree) */
+    Node *covered; /* and what had it before, or null */
     uint64_t dev, nblocks;
     Node *root;
-    bool loading;
+    bool loading; /* or going: nothing that happens to it is a change */
     atomic_bool failed; /* the disk did not do as it was told: nothing more is written */
     atomic_bool wrote;  /* data has gone to the disk since it was last told to make everything last */
     atomic_long nfree, promised; /* blocks nobody has; of them, those that pages waiting to be written will need */
@@ -95,7 +107,10 @@ struct Vol {
     uint64_t next_ino;
 };
 extern Vol *vols;
+extern RwLock vols_lock; /* the list: before all of a volume's locks, and `tree` */
 void vols_mount(void);
+long vol_mount(Blk *b, Node *over);
+long vol_unmount(Node *root); /* the reference is taken */
 long vol_commit(Vol *v); /* all that was logged is on the disk when it returns, with the data it speaks of */
 bool vol_check(Vol *v);  /* everything written; does what is free add up to all that is nobody's? */
 void vols_trim(void);     /* the disks are told now of what has become free */

@@ -36,7 +36,7 @@ c_binary(
 )
 
 # The first files, a tar archive inside the loader: what the kernel's file system starts with. They are tests/root and, in /bin,
-# the test programs: tests/user with no C library at all, tests/glibc linked statically against the build machine's, so HOSTCC is
+# our tools (user/, built like the test programs in C) and the test programs: tests/user with no C library at all, tests/glibc linked statically against the build machine's, so HOSTCC is
 # a C compiler that has a static one. These stay clang's and HOSTCC's with MCC= too; only with SELF=1 are they mcc's.
 # ROOT=dir: the files under dir as well. Nobody looks what those are, so with it the archive is made anew each time.
 HOSTCC = MCC if SELF else env("HOSTCC", "cc")
@@ -59,10 +59,18 @@ c_binaries(
     copts = ["-static", "-O2", "-Wall", "-Wextra"],
     linkopts = ["-lm", "-pthread"],
 )
+c_binaries(
+    name = "tools",
+    cc = HOSTCC,
+    srcs = glob(["user/*.c"]),
+    inputs = ["include/mfs.h"],
+    out_dir = P + "programs",
+    copts = ["-static", "-O2", "-Wall", "-Wextra"],
+)
 ROOT_COPY = "cp -a %s/. $r/ && " % ROOT if ROOT else ""
 gen(
     name = "initrd",
-    srcs = [":bare_programs", ":programs"] + glob(["tests/root/**"]),
+    srcs = [":bare_programs", ":programs", ":tools"] + glob(["tests/root/**"]),
     outs = [P + "initrd.tar"],
     out_dirs = [P + "root"],
     cache = False if ROOT else True,

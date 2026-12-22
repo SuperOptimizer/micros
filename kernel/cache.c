@@ -587,6 +587,7 @@ static bool flush_one(void) /* the file that has waited longest; false: there is
     if (n && !refs) thread_sleep(100000); /* it is just going */
     return n;
 }
+void disks_hold(bool on) { on ? rw_lock(&flushing, true) : rw_unlock(&flushing); }
 void disks_sync(void)
 {
     uint32_t count = 0;
@@ -594,7 +595,9 @@ void disks_sync(void)
     for (Node *n = todo.first; n; n = n->dnext) count++;
     spin_unlock(&todo.lock, f);
     while (count-- && flush_one()) {}
+    rw_lock(&vols_lock, false);
     for (Vol *v = vols; v; v = v->next) vol_commit(v);
+    rw_unlock(&vols_lock);
 }
 static void write_back(void *)
 {
@@ -866,8 +869,9 @@ long file_truncate(Node *n, uint64_t size)
     return 0;
 }
 
-void cache_init(void)
+bool cache_init(void)
 {
+    if (cap) return true;
     const char *s = cmdline_get("cache");
     uint64_t mib = 0;
     for (; s && *s >= '0' && *s <= '9'; s++) mib = mib * 10 + (uint64_t)(*s - '0');
@@ -876,8 +880,13 @@ void cache_init(void)
     while (nhash * PARTS < want) nhash *= 2;
     uint32_t *hash = kzalloc((uint64_t)nhash * PARTS * sizeof *hash);
     pg = kzalloc((want + 1) * sizeof *pg), chunk = kzalloc(want / PER * sizeof *chunk);
-    if (!pg || !hash || !chunk) panic("no memory for the disk cache (cache=MiB asks for less)");
+    if (!pg || !hash || !chunk) {
+        kfree(pg), kfree(hash), kfree(chunk);
+        kprintf("fs: no memory for the disk cache (cache=MiB asks for less)\n");
+        return false;
+    }
     for (int i = 0; i < PARTS; i++) parts[i].hash = hash + (uint64_t)i * nhash;
     cap = (uint32_t)want;
     thread_spawn(write_back, nullptr, "disks", -1);
+    return true;
 }

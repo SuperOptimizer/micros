@@ -13,7 +13,7 @@ mkdir -p "$b/work/microc/rootfs" "$b/work/microc/sass" "$b/linux/dev" "$b/linux/
 cp "$here/work.sh" "$b/work/" && chmod +x "$b/work/work.sh"
 cp -a "$1/src" "$1/libc" "$b/work/microc/"
 cp -a "$1"/sass/*.[ch] "$b/work/microc/sass/"
-mkdir "$b/work/micros" && (cd "$here/../.." && cp -a BUILD boot include kernel tests tools "$b/work/micros/")
+mkdir "$b/work/micros" && (cd "$here/../.." && cp -a BUILD boot include kernel tests tools user "$b/work/micros/")
 mkdir "$b/work/microbuild"
 (cd "$2" && tar cf - --exclude=./build --exclude=./.git .) | tar xf - -C "$b/work/microbuild"
 # The script that builds the C library takes any x86-64 Linux to have glibc's headers. This one has none, there or here.

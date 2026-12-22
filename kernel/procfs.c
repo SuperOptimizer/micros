@@ -68,7 +68,12 @@ char *proc_text(int which, size_t *len) /* the caller's to free; null: no memory
 {
     enum { CPU = 4096 }; /* room for one processor: all the names above are under 2 KiB */
     size_t cap = which == PROC_CPUINFO ? (size_t)(ncpu + 1) * CPU : CPU, n = 0;
+    if (which == PROC_MOUNTS) rw_lock(&vols_lock, false);
+    for (Vol *v = which == PROC_MOUNTS ? vols : nullptr; v; v = v->next) cap += 4 * PATH_MAX + 128;
+    for (Blk *b = which == PROC_PARTITIONS ? drives : nullptr; b; b = b->next) cap += 64;
     char *t = kmalloc(cap);
+    if (which == PROC_MOUNTS && t) n = fs_mounts(t, cap);
+    if (which == PROC_MOUNTS) rw_unlock(&vols_lock);
     if (!t) return nullptr;
     if (which == PROC_CPUINFO) {
         char *one = t + (size_t)ncpu * CPU; /* the last of it */
@@ -77,6 +82,11 @@ char *proc_text(int which, size_t *len) /* the caller's to free; null: no memory
             if (cpus[i] && atomic_load(&cpus[i]->online)) n += (size_t)ksnprintf(t + n, 32, "processor\t: %d\n", i), memmove(t + n, one, l), n += l;
     } else if (which == PROC_PNP) {
         n = net_names(t, cap);
+    } else if (which == PROC_PARTITIONS) {
+        unsigned i = 0;
+        n = (size_t)ksnprintf(t, cap, "major minor  #blocks  name\n\n");
+        for (Blk *b = drives; b; b = b->next) n += (size_t)ksnprintf(t + n, cap - n, "%4d %8u %10lu %s\n", BLK_MAJOR, i++, b->nblocks * b->block_size / KiB, b->name);
+    } else if (which == PROC_MOUNTS) {
     } else {
         uint64_t total = pmm_total_bytes() / KiB, left = pmm_free_bytes() / KiB; /* the cache keeps what it has: it is not available */
         n = (size_t)ksnprintf(t, cap, "MemTotal:       %8lu kB\nMemFree:        %8lu kB\nMemAvailable:   %8lu kB\nBuffers:        %8u kB\nCached:         %8lu kB\n"

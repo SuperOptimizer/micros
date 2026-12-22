@@ -423,7 +423,14 @@ typedef struct Blk {
     struct Blk *next;
 } Blk;
 extern Blk *blks;
-Blk *parts_find(void); /* part.c: the partitions of every disk that has a table (GPT), and the disks that have none, as a list of their own */
+/* part.c: every disk, each followed by its partitions if it has a table of them (GPT), as a list of their own; they are what /dev has */
+extern Blk *drives;
+void parts_find(void);
+bool part_parted(const Blk *b); /* a disk that has a table */
+bool part_take(Blk *b, bool mount); /* for a volume to be mounted from, or for a program to write to as it likes. false: something else has a part of it */
+void part_leave(Blk *b, bool mount);
+enum { BLK_MAJOR = 259 }; /* Linux's for such disks; the minor number is the place in the list */
+Blk *part_of_dev(uint64_t rdev);
 void nvme_init(void);
 void nvme_shutdown(void); /* the controllers told that the power is about to go */
 
@@ -518,7 +525,7 @@ bool initrd_next(uint64_t *pos, InitrdFile *f); /* the file at *pos (0 at first)
 /* What Linux's system calls answer when they fail, negated. ERESTART is ours alone and never reaches a program: a call
    that a signal interrupted before it did anything, to be made again or to fail with EINTR (sig.c). */
 enum { EPERM = 1, ENOENT = 2, ESRCH = 3, EINTR = 4, EIO = 5, ENXIO = 6, E2BIG = 7, ENOEXEC = 8, EBADF = 9, ECHILD = 10, EAGAIN = 11, ENOMEM = 12,
-       EACCES = 13, EFAULT = 14, EBUSY = 16, EEXIST = 17, EXDEV = 18, ENODEV = 19, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ENFILE = 23,
+       EACCES = 13, EFAULT = 14, ENOTBLK = 15, EBUSY = 16, EEXIST = 17, EXDEV = 18, ENODEV = 19, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ENFILE = 23,
        EMFILE = 24, ENOTTY = 25, EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EPIPE = 32, ERANGE = 34, ENAMETOOLONG = 36, ENOSYS = 38,
        ENOTEMPTY = 39, ELOOP = 40, ENOTSOCK = 88, EDESTADDRREQ = 89, EMSGSIZE = 90, EPROTONOSUPPORT = 93, EOPNOTSUPP = 95,
        EAFNOSUPPORT = 97, EADDRINUSE = 98, EADDRNOTAVAIL = 99, ENETUNREACH = 101, ECONNABORTED = 103, ECONNRESET = 104, ENOBUFS = 105,

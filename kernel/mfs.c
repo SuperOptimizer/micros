@@ -7,8 +7,9 @@
    crash the volume is as some commit left it. The order that makes this true: data is on the disk before the records
    that name it are written, and blocks that were given up are given out again only once the records that say so are on the disk.
 
-   Volumes are found on every partition and on disks without partitions, by their own mark, and put at /LABEL; nothing
-   else on a disk is touched, and mounting writes nothing. mount=off on the command line leaves them alone.
+   At the start volumes are found on every partition and on disks without partitions, by their own mark, and put at /LABEL; nothing
+   else on a disk is touched, and mounting writes nothing. mount=off on the command line leaves them alone. Later they come and go by mount(2)
+   and umount2(2). A volume goes only when nobody has anything of it open or is in it, and then all of it is on the disk first.
    trim=SECONDS is how long blocks have been free when the disk is told, trim=off that it is not;
    trim=SECONDS:MS, for the tests, makes every disk take at least that long for a trim. */
 #include "fs.h"
@@ -47,6 +48,8 @@ typedef struct VolPrivate {
     Mutex trimming; /* held as long as there are any; before `lock` */
 } VolPrivate;
 Vol *vols;
+RwLock vols_lock;
+static Mutex mounting; /* one volume comes or goes at a time; before all other locks */
 static struct {
     Spin lock;
     WaitQ wait;
@@ -263,8 +266,10 @@ static long trim(Vol *v, uint64_t from, uint64_t to, uint64_t least, bool all)
 }
 void vols_trim(void)
 {
+    rw_lock(&vols_lock, false);
     for (Vol *v = vols; v; v = v->next)
         if (v->p->tell) trim(v, 0, v->nblocks, 1, false);
+    rw_unlock(&vols_lock);
 }
 static void trims(void *)
 {
@@ -743,36 +748,56 @@ static bool super_ok(MfsSuper *s, Blk *b)
     }
     return ok && s->nblocks >= 16 && s->nblocks <= b->nblocks / (PAGE / b->block_size);
 }
-static void mount(Blk *b, uint64_t dev)
+/* All its memory. It is in no list and in nobody's hands, so the nodes' references are what we say they are. */
+static void vol_free(Vol *v)
 {
-    static Vol **tail = &vols;
-    uint64_t t0 = now_ns(), io;
-    if (b->nblocks < 16 * PAGE / b->block_size || !(io = page_alloc(8))) return;
+    VolPrivate *p = v->p;
+    v->loading = true;
+    for (Node *n = v->nodes; n; n = n->vnext) atomic_store(&n->refs, 1 << 30); /* none goes before all names have */
+    for (Node *n = v->nodes; n; n = n->vnext)
+        while (n->ents) ent_remove(n, n->ents);
+    for (Node *n; (n = v->nodes);) atomic_store(&n->refs, 1), node_put(n);
+    for (uint64_t i = 0; p->g && i < (v->nblocks + GROUP - 1) / GROUP; i++) {
+        if (p->g[i].bits) page_free(V2P(p->g[i].bits), 0);
+        if (p->g[i].stale) page_free(V2P(p->g[i].stale), 0);
+    }
+    page_free(V2P(p->io), 8);
+    kfree(p->g), kfree(p->log.runs.a), kfree(p->frees.a), kfree(p->pend), kfree(p), kfree(v);
+}
+/* The volume on b, whole in memory and in no list yet; or null and why not. b is taken. */
+static Vol *load(Blk *b, uint64_t *files, uint64_t *dirs, long *err)
+{
+    static uint64_t dev = 2;
+    uint64_t io;
+    *err = -EINVAL;
+    if (b->nblocks < 16 * PAGE / b->block_size) return nullptr;
+    *err = -ENOMEM;
+    if (!(io = page_alloc(8))) return nullptr;
     MfsSuper *s = P2V(io), *best = nullptr;
     static_assert(MFS_CHUNK_BLOCKS == 1 << 8);
-    if (!b->rw(b, 0, (uint32_t)(2 * PAGE / b->block_size), s, false))
+    *err = b->rw(b, 0, (uint32_t)(2 * PAGE / b->block_size), s, false) ? -EIO : -EINVAL;
+    if (*err != -EIO)
         for (int i = 0; i < 2; i++)
             if (super_ok(&s[i], b) && (!best || s[i].gen > best->gen)) best = &s[i];
-    static bool cache;
-    if (best && !cache) cache = true, cache_init();
-    Vol *v = best ? kzalloc(sizeof *v) : nullptr;
+    if (best) *err = -ENOMEM;
+    Vol *v = best && cache_init() ? kzalloc(sizeof *v) : nullptr;
     VolPrivate *p = v ? kzalloc(sizeof *p) : nullptr;
     if (!p) {
         kfree(v), page_free(io, 8);
-        return;
+        return nullptr;
     }
-    v->p = p, v->b = b, v->dev = dev, v->loading = true, v->next_ino = 2;
+    v->p = p, v->b = b, v->dev = ++dev, v->loading = true, v->next_ino = 2;
     p->slot = (int)(best - s), p->super = *best, p->super.label[31] = 0, p->io = P2V(io), v->nblocks = p->super.nblocks;
     strlcpy(v->name, b->name, sizeof v->name);
     Load l = {.v = v};
     const char *bad = replay(&l);
     v->root = by_ino(&l, 1);
     if (!bad && (!v->root || TYPE(v->root) != S_IFDIR)) bad = "it has no root directory";
-    uint64_t files = 0, dirs = 0;
+    *files = *dirs = 0;
     for (uint32_t i = 0; i < l.cap && !bad; i++) {
         Node *n = l.by_ino[i];
         if (!n || n == v->root) continue;
-        if (n->nlink) TYPE(n) == S_IFDIR ? dirs++ : files++;
+        if (n->nlink) TYPE(n) == S_IFDIR ? ++*dirs : ++*files;
         node_put(n); /* the names' references stay; what has no name goes */
     }
     kfree(l.by_ino);
@@ -787,9 +812,11 @@ static void mount(Blk *b, uint64_t dev)
             for (uint32_t i = 0; i < n->next && ok; i++) ok = mark(v, n->ext[i].disk, n->ext[i].count, true);
         if (!ok) bad = "blocks that belong to two files";
     }
-    if (bad) { /* (the memory it took stays taken: this is not a thing that happens) */
+    if (bad) {
         kprintf("%s: a volume, \"%s\", that does not add up: %s. It is left alone.\n", b->name, p->super.label, bad);
-        return;
+        vol_free(v);
+        *err = -EIO;
+        return nullptr;
     }
     v->margin = MIN(v->nblocks / 16, 16384);
     p->unit = MIN(MAX((uint32_t)((uint64_t)b->trim_unit * b->block_size / PAGE), 1), GROUP);
@@ -805,29 +832,113 @@ static void mount(Blk *b, uint64_t dev)
         if (!on) on = true, thread_spawn(trims, nullptr, "trim", -1);
     }
     v->loading = false;
+    return v;
+}
+static void enlist(Vol *v) /* (vols_lock) at the end: the first found is the first */
+{
+    Vol **t = &vols;
+    while (*t) t = &(*t)->next;
+    *t = v;
+}
+/* The volume on b into the tree: in place of the directory `over`, or, if that is null, at /LABEL. */
+static long mount(Blk *b, Node *over)
+{
+    uint64_t t0 = now_ns(), files, dirs;
+    long err;
+    if (!part_take(b, true)) return -EBUSY;
+    Vol *v = load(b, &files, &dirs, &err);
+    if (!v) {
+        part_leave(b, true);
+        return err;
+    }
+    VolPrivate *p = v->p;
     char other[NAME_MAX + 1], label[32];
     strlcpy(label, p->super.label, sizeof label);
     for (char *c = label; *c; c++)
         if (*c == '/') *c = '_';
     if (!label[0] || !strcmp(label, ".") || !strcmp(label, "..")) strlcpy(label, "disk", sizeof label);
     ksnprintf(other, sizeof other, "%s-%s", label, b->name);
-    const char *as = fs_mount(label, other, v->root);
-    if (!as) {
-        kprintf("%s: a volume, and no name for it\n", b->name);
-        return;
+    uint64_t left = (uint64_t)atomic_load(&v->nfree), used = p->log.used; /* (somebody may be at it as soon as it is there) */
+    rw_lock(&vols_lock, true);
+    err = over ? fs_mount_at(v, over) : fs_mount(v, label, other) ? 0 : -EEXIST;
+    if (!err) enlist(v);
+    rw_unlock(&vols_lock);
+    if (err) {
+        if (!over) kprintf("%s: a volume, and no name for it\n", b->name);
+        vol_free(v), part_leave(b, true);
+        return err;
     }
-    strlcpy(v->label, as, sizeof v->label);
-    *tail = v, tail = &v->next;
-    uint64_t left = (uint64_t)atomic_load(&v->nfree);
-    kprintf("%s: volume /%s: %lu files, %lu directories, %lu of %lu MiB free (its log: %lu KiB, %lu ms)\n", b->name, as, files, dirs, left * PAGE / MiB,
-            v->nblocks * PAGE / MiB, p->log.used * PAGE / KiB, (now_ns() - t0) / 1000000);
+    kprintf("%s: volume %s%s: %lu files, %lu directories, %lu of %lu MiB free (its log: %lu KiB, %lu ms)\n", b->name, over ? "" : "/", v->label, files, dirs, left * PAGE / MiB,
+            v->nblocks * PAGE / MiB, used * PAGE / KiB, (now_ns() - t0) / 1000000);
+    return 0;
 }
 void vols_mount(void)
 {
     const char *m = cmdline_get("mount");
-    if (!blks || (m && !strcmp(m, "off"))) return;
-    uint64_t dev = 2;
-    for (Blk *b = parts_find(); b; b = b->next) {
-        mount(b, ++dev);
+    if (m && !strcmp(m, "off")) return;
+    for (Blk *b = drives; b; b = b->next)
+        if (!part_parted(b)) mount(b, nullptr);
+}
+long vol_mount(Blk *b, Node *over)
+{
+    mutex_lock(&mounting);
+    long r = mount(b, over);
+    mutex_unlock(&mounting);
+    return r;
+}
+/* (disks_hold, tree) Has anybody anything of it but the names that are in it? */
+static bool in_use(Vol *v)
+{
+    bool r = false;
+    mutex_lock(&v->lock);
+    for (Node *n = v->nodes; n && !r; n = n->vnext) r = !n->nlink || atomic_load(&n->refs) != (int)n->nlink + (n == v->root);
+    mutex_unlock(&v->lock);
+    return r;
+}
+static bool written(Vol *v) /* (disks_hold) all that there was to write? A failed one has nothing */
+{
+    bool r = true;
+    mutex_lock(&v->lock);
+    if (!atomic_load(&v->failed)) {
+        r = !v->p->npend && !atomic_load(&v->wrote);
+        for (Node *n = v->nodes; n && r; n = n->vnext) r = !n->ndirty;
     }
+    mutex_unlock(&v->lock);
+    return r;
+}
+/* -EIO: the disk failed. If it did so at once the volume is still where it was, for what is in memory to be saved, and goes when asked again. */
+long vol_unmount(Node *n)
+{
+    mutex_lock(&mounting);
+    Vol *v = n->vol; /* it does not go while we have n, and then not before we let go of `mounting` */
+    long r = v && n == v->root && v->at ? 0 : -EINVAL;
+    node_put(n);
+    bool was = !r && atomic_load(&v->failed);
+    if (!r) disks_sync();
+    if (!r && !was && atomic_load(&v->failed)) r = -EIO;
+    if (!r) {
+        disks_hold(true), mutex_lock(&tree);
+        if (in_use(v)) r = -EBUSY;
+        else fs_unmount(v); /* nobody gets in any more; so what has been written since is the last */
+        mutex_unlock(&tree), disks_hold(false);
+    }
+    for (bool gone = r; !gone;) {
+        disks_sync();
+        rw_lock(&vols_lock, true), disks_hold(true);
+        if ((gone = written(v))) {
+            Vol **t = &vols;
+            while (*t != v) t = &(*t)->next;
+            *t = v->next;
+        }
+        disks_hold(false), rw_unlock(&vols_lock);
+    }
+    if (!r) {
+        Blk *b = v->b;
+        if (!was && atomic_load(&v->failed)) r = -EIO;
+        if (v->p->tell && !atomic_load(&v->failed)) trim(v, 0, v->nblocks, 1, false); /* nobody else would tell the disk */
+        kprintf("%s: volume %s is unmounted%s\n", b->name, v->label, r ? ", and what was written last is not on it" : "");
+        vol_free(v), part_leave(b, true);
+    }
+    mutex_unlock(&mounting);
+    return r;
 }

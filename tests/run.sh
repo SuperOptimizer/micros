@@ -6,10 +6,12 @@
 # disk tests, which find what they left on the volume the first time, and little memory for what is on disks, so that they have to
 # be read; between the two and after them tools/mfs.py, which shares no code with the kernel, looks at the volume and puts more
 # files on it. With `test=panic` the kernel faults on purpose: status 3 and a report with a backtrace are the pass.
-esp=$1 b=$2 vol=$2/testvol.img tools=$(dirname "$0")/../tools
+esp=$1 b=$2 vol=$2/testvol.img again=$2/again.img tools=$(dirname "$0")/../tools
 mfs="python3 $tools/mfs.py"
 $mfs image "$vol" 300 --label test > /dev/null && $mfs put "$vol" "$tools/../tests/root/etc" / > /dev/null || exit 1
 # (300 MiB: more than two of the 128 MiB pieces the kernel keeps account of, so that one of them has never been touched when the first trims come.)
+# A third disk, without partitions, has a volume that tests/glibc/mount.c makes anew over and over, and leaves two files on.
+rm -f "$again" && truncate -s 96M "$again" && $mfs mkfs "$again" --label again > /dev/null || exit 1
 boot() { # NAME CMDLINE [WHEN KEYS]...: the log, firmware's screen controls out, into $b/NAME.log; the status in $status.
          # Each KEYS is typed at the serial port once the log says WHEN. The port is a pipe we hold open, so it never ends.
     name=$1 cmdline=$2
@@ -27,7 +29,8 @@ boot() { # NAME CMDLINE [WHEN KEYS]...: the log, firmware's screen controls out,
             sleep 0.2
         done
     ) &
-    timeout "${TEST_TIMEOUT:-300}" sh "$tools/qemu.sh" "$esp" "$b" "$vol" -fw_cfg name=opt/micros/cmdline,string="$cmdline " < "$b/$name.in" > "$b/$name.raw" 2>&1
+    timeout "${TEST_TIMEOUT:-300}" sh "$tools/qemu.sh" "$esp" "$b" "$vol" -fw_cfg name=opt/micros/cmdline,string="$cmdline " \
+        -drive file="$again",format=raw,discard=unmap,if=none,id=nvm2 -device nvme,serial=micros2,drive=nvm2 < "$b/$name.in" > "$b/$name.raw" 2>&1
     status=$?
     : > "$b/$name.done"
     wait
@@ -41,8 +44,12 @@ boot test "test tty trim=0:5 $TEST_CMDLINE" 'tty: type a line' 'hello micros\n' 
 grep -a -e '\] test' -e '^glibc' -e '^files' -e '^procs: [oF]' -e '^threads' -e '^signals: [oF]' -e '^net: [oF]' -e '^tty: ok' -e 'panic' -e 'backtrace' -A6 "$b/test.log" |
     grep -av '\] proc \|^sys: \|^--' | tail -n 40
 if [ "$status" -ne 1 ] || ! ksaid 'tests: all passed$' || ! ksaid 'test: nvme0n1 ok (the test disk: written and read back' || ! said 'glibc: hello from glibc, 2 arguments, PATH=/bin:/usr/bin, sum 2088960, sqrt 21097.456, ' ||
-    ! said 'files: ok$' || ! said 'files: ok in /test$' || ! said 'disk: ok, left for the next start' || ! ksaid 'test: nvme1n1p1 ok (a volume' || ! said 'procs: ok$' || ! said 'threads: ok ' || ! said 'signals: ok$' || ! said 'net: ok$' || ! said 'tty: ok, a line and then the keys abc$'; then
+    ! said 'files: ok$' || ! said 'files: ok in /test$' || ! said 'disk: ok, left for the next start' || ! ksaid 'test: nvme1n1p1 ok (a volume' || ! ksaid 'test: nvme2n1 ok (mounted, unmounted' || ! said 'procs: ok$' || ! said 'threads: ok ' || ! said 'signals: ok$' || ! said 'net: ok$' || ! said 'tty: ok, a line and then the keys abc$'; then
     echo "FAIL (qemu status $status; the log: $b/test.log)"
+    exit 1
+fi
+if ! $mfs check "$again" || [ "$($mfs get "$again" /left -)" != "left on it" ] || [ "$($mfs get "$again" "/a dir/big" - | wc -c)" -ne 3000001 ]; then
+    echo "FAIL: the volume that micros made ($again)"
     exit 1
 fi
 printf 'from the host\n' > "$b/host.txt"
@@ -51,9 +58,9 @@ if ! $mfs check "$vol" || [ "$($mfs get "$vol" /etc/hostname -)" != micros ] || 
     exit 1
 fi
 boot disk "test=disk $TEST_CMDLINE cache=16"
-grep -a '^disk: \|volume' "$b/disk.log"
+grep -a '^disk: \|\] nvme.*volume' "$b/disk.log"
 rm -rf "$b/back"
-if [ "$status" -ne 1 ] || ! grep -aq '^disk: ok, all as it was left' "$b/disk.log" || ! $mfs check "$vol" || ! $mfs get "$vol" / "$b/back" ||
+if [ "$status" -ne 1 ] || ! grep -aq '^disk: ok, all as it was left' "$b/disk.log" || ! grep -aq 'nvme2n1: volume /again: 2 files, 1 directories' "$b/disk.log" || ! $mfs check "$vol" || ! $mfs get "$vol" / "$b/back" ||
     ! diff -r "$(dirname "$0")/../kernel" "$b/back/kernel" || [ "$(ls "$b/back" | tr '\n' ' ')" != "etc host.txt kernel " ]; then
     echo "FAIL: the disk after a restart (qemu status $status; the log: $b/disk.log)"
     exit 1
