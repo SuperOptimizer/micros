@@ -9,6 +9,11 @@ static uint64_t *kroot;
 static Spin lock;                    /* all page tables, for now */
 static uint64_t kva_next = KVA_BASE; /* KVA is handed out upwards and not taken back yet */
 static bool has_1g;
+/* Memory that several processes have (PTE_COMMON): for each of its pages how many have it besides the first, in a table of which only
+   the parts that were ever needed are there. */
+#define PART 2048 /* pages that a page of the table is for */
+static uint16_t **holders;
+static Spin holders_lock;
 #define SIZE(level) (PAGE << 9 * (level)) /* what an entry at a level maps: 0 4 KiB, 1 2 MiB, 2 1 GiB */
 
 
@@ -157,6 +162,11 @@ void vm_init(void)
        copies these 256 entries once and always sees the same kernel. */
     for (int i = 256; i < 512; i++)
         if (!(kroot[i] & PTE_P)) kroot[i] = page_zalloc(0) | PTE_P | PTE_W;
+    unsigned order = 0;
+    while (PAGE << order < (boot->dmap_size / (PART * PAGE) + 1) * sizeof *holders) order++;
+    uint64_t pa = page_zalloc(order);
+    if (!pa) panic("no memory for the table of shared pages");
+    holders = P2V(pa);
 }
 void vm_drop_low(void)
 {
@@ -165,6 +175,45 @@ void vm_drop_low(void)
 }
 
 /* ---- a process's ---- */
+
+static bool hold(uint64_t pa, int level) /* one more has it; false: no memory to note that, or no number that high */
+{
+    uint64_t f = spin_lock(&holders_lock), n = SIZE(level) / PAGE, i;
+    for (i = 0; i < n; i++) {
+        uint64_t pfn = pa / PAGE + i, new;
+        uint16_t **part = &holders[pfn / PART];
+        if (!*part && (new = page_zalloc(0))) *part = P2V(new);
+        if (!*part || (*part)[pfn % PART] == 0xffff) break;
+        (*part)[pfn % PART]++;
+    }
+    bool ok = i == n;
+    while (!ok && i--) holders[(pa / PAGE + i) / PART][(pa / PAGE + i) % PART]--;
+    spin_unlock(&holders_lock, f);
+    return ok;
+}
+static void let_go(uint64_t e, unsigned order) /* what an entry that is no more mapped, which no processor can reach any longer */
+{
+    uint64_t pa = e & PTE_ADDR & ~((PAGE << order) - 1), f;
+    if (!(e & PTE_COMMON)) {
+        page_free(pa, order);
+        return;
+    }
+    f = spin_lock(&holders_lock);
+    for (uint64_t pfn = pa / PAGE, end = pfn + (1ull << order); pfn < end; pfn++) { /* (page by page: another may have only some of a large one) */
+        uint16_t *part = holders[pfn / PART];
+        if (part && part[pfn % PART]) part[pfn % PART]--;
+        else page_free(pfn * PAGE, 0);
+    }
+    spin_unlock(&holders_lock, f);
+}
+uint64_t uvm_common(uint64_t root, uint64_t va)
+{
+    int level;
+    uint64_t f = spin_lock(&lock), *e = leaf(P2V(root), va, &level), pa = 0;
+    if (e && (*e & PTE_COMMON)) pa = (*e & PTE_ADDR & ~(SIZE(level) - 1)) | (va & (SIZE(level) - 1));
+    spin_unlock(&lock, f);
+    return pa;
+}
 
 uint64_t space_new(void)
 {
@@ -178,7 +227,7 @@ static void free_table(uint64_t *t, int level, int n)
         uint64_t e = t[i];
         if (!(e & PTE_P)) continue;
         if (level == 0 || (e & PTE_PS)) {
-            if (!(e & PTE_SHARED)) page_free(e & PTE_ADDR & ~(SIZE(level) - 1), 9 * (unsigned)level);
+            if (!(e & PTE_SHARED)) let_go(e, 9 * (unsigned)level);
         } else {
             free_table(P2V(e & PTE_ADDR), level - 1, 512);
             page_free(e & PTE_ADDR, 0);
@@ -193,15 +242,18 @@ void space_free(uint64_t root) /* not the address space in use on any processor 
 uint64_t uvm_resolve(uint64_t root, uint64_t va) { return resolve(P2V(root), va); }
 
 /* One page of `from`, at `level`, copied into `to` at the same address with the same permissions. A 2 MiB page stays
-   one if there is a free block for it, and becomes 512 small ones if not. A shared page is mapped, not copied. */
+   one if there is a free block for it, and becomes 512 small ones if not. A page that is an image's, or
+   memory that is shared, is mapped, not copied. */
 static int copy_page(uint64_t *to, uint64_t va, uint64_t e, int level)
 {
     uint64_t src = e & PTE_ADDR & ~(SIZE(level) - 1), flags = e & ~PTE_ADDR, pa;
-    if (pmm_free_bytes() < RESERVE + SIZE(level)) return -1;
-    if (e & PTE_SHARED) {
+    if (pmm_free_bytes() < RESERVE + SIZE(e & (PTE_SHARED | PTE_COMMON) ? 0 : level)) return -1;
+    if (e & (PTE_SHARED | PTE_COMMON)) {
+        if ((e & PTE_COMMON) && !hold(src, level)) return -1;
         uint64_t f = spin_lock(&lock), *d = entry(to, va, level, true);
         if (d) *d = e;
         spin_unlock(&lock, f);
+        if (!d && (e & PTE_COMMON)) let_go(e, 9 * (unsigned)level);
         return d ? 0 : -1;
     }
     if (level && !(pa = page_alloc(9 * (unsigned)level))) {
@@ -276,7 +328,7 @@ static void flush_user(uint64_t root, uint64_t va, uint64_t len)
 uint64_t uvm_flags(uint64_t root, uint64_t va)
 {
     int level;
-    uint64_t f = spin_lock(&lock), *e = leaf(P2V(root), va, &level), flags = e ? *e & (PTE_U | PTE_W | PTE_NX) : 0;
+    uint64_t f = spin_lock(&lock), *e = leaf(P2V(root), va, &level), flags = e ? *e & (PTE_U | PTE_W | PTE_NX | PTE_COMMON) : 0;
     spin_unlock(&lock, f);
     return flags;
 }
@@ -371,7 +423,8 @@ int uvm_alloc(uint64_t root, uint64_t va, uint64_t len, uint64_t flags)
     return ret;
 }
 enum { FREE, PROTECT, ZERO };
-/* Every page in [va, va + len) that is there: freed, given `flags`, or zeroed (a shared one is what it always was already).
+/* Every page in [va, va + len) that is there: freed, given `flags`, or zeroed (an image's is what it always was already, and
+   what is shared with other processes is not given up by one of them).
    -1 if a shared page was to become the process's own and there was no memory for it: that one is left as it was. */
 static int uvm_each(uint64_t root, uint64_t va, uint64_t len, int op, uint64_t flags)
 {
@@ -386,7 +439,7 @@ static int uvm_each(uint64_t root, uint64_t va, uint64_t len, int op, uint64_t f
         if (ngone == countof(gone)) {
             spin_unlock(&lock, f);
             flush_user(root, start, va - start);
-            while (ngone) ngone--, page_free(gone[ngone] & PTE_ADDR, (unsigned)(gone[ngone] & 0xff));
+            while (ngone) ngone--, let_go(gone[ngone], (unsigned)(gone[ngone] & 0xff));
             start = va;
             f = spin_lock(&lock);
         }
@@ -397,7 +450,7 @@ static int uvm_each(uint64_t root, uint64_t va, uint64_t len, int op, uint64_t f
         }
         if (op == ZERO) { /* as much of this page as is in the range; not under the lock, which only the tables need */
             uint64_t base = DOWN(va, SIZE(level)), n = MIN(end, base + SIZE(level)) - va;
-            bool shared = *e & PTE_SHARED;
+            bool shared = *e & (PTE_SHARED | PTE_COMMON);
             char *p = (char *)P2V(*e & PTE_ADDR & ~(SIZE(level) - 1)) + (va - base);
             spin_unlock(&lock, f);
             if (!shared) memset(p, 0, n);
@@ -424,18 +477,18 @@ static int uvm_each(uint64_t root, uint64_t va, uint64_t len, int op, uint64_t f
             f = spin_lock(&lock);
             *e = pa | (*e & PTE_PS) | flags | PTE_P;
         } else if (op == PROTECT)
-            *e = (*e & (PTE_ADDR | PTE_PS | PTE_SHARED)) | flags | PTE_P;
+            *e = (*e & (PTE_ADDR | PTE_PS | PTE_SHARED | PTE_COMMON)) | flags | PTE_P;
         else if (*e & PTE_SHARED)
             *e = 0;
         else {
-            gone[ngone++] = (*e & PTE_ADDR & ~(SIZE(level) - 1)) | 9 * (unsigned)level;
+            gone[ngone++] = (*e & PTE_ADDR & ~(SIZE(level) - 1)) | (*e & PTE_COMMON) | 9 * (unsigned)level;
             *e = 0;
         }
         va += SIZE(level);
     }
     spin_unlock(&lock, f);
     if (op != ZERO) flush_user(root, start, end - start);
-    while (ngone) ngone--, page_free(gone[ngone] & PTE_ADDR, (unsigned)(gone[ngone] & 0xff));
+    while (ngone) ngone--, let_go(gone[ngone], (unsigned)(gone[ngone] & 0xff));
     return ret;
 }
 void uvm_free(uint64_t root, uint64_t va, uint64_t len) { uvm_each(root, va, len, FREE, 0); }

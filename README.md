@@ -66,7 +66,8 @@ real machine" is how to try, and what it will and will not do to the machine.
   executable runs unchanged: the test programs are linked against glibc (start-up code, thread-local storage, stdio,
   malloc from the heap and from mmap, floating point). What a program only reads or runs is in memory once for all
   processes that run it, and for the next: starting mcc (7 MB) from a shell takes 3 ms in QEMU without KVM, where
-  copying it took 38. `mremap` moves pages, not what is in them. fork, vfork and `posix_spawn`; execve with arguments, an
+  copying it took 38. `mremap` moves pages, not what is in them. Memory
+  mapped shared (`MAP_SHARED | MAP_ANONYMOUS`) is the same for a process and the children it makes, and locks and semaphores in it work between them. fork, vfork and `posix_spawn`; execve with arguments, an
   environment and `#!` scripts; exit, wait and orphans; process groups and sessions as numbers. A program that breaks
   the rules (16 ways are tested) is killed with the signal Linux would send, and nothing else notices.
 - **Threads in a process:** clone as pthreads uses it, each new thread on the next processor round; futexes (wait,
@@ -117,7 +118,7 @@ real machine" is how to try, and what it will and will not do to the machine.
   data is copied to or from a program under it; what a card brings in one interrupt is acknowledged once and wakes its reader once;
   a segment is copied once on its way out, and the card told once for all that go together; an acknowledgement waits up to
   40 ms for an answer to go with, unless that turns out to hold the other side up. Without: timestamps, Nagle's algorithm, urgent
-  data, keep-alive of our own (another side's is answered); socket options are accepted and ignored, and so is `MSG_WAITALL`.
+  data, keep-alive of our own (another side's is answered); socket options are accepted and ignored, and so is `MSG_PEEK`: what was looked at is gone.
 
 The clock knows the date, from the machine's real-time clock at boot (taken to be in UTC).
 
@@ -165,9 +166,9 @@ do. The code is about a third larger than clang's; how fast it is has not been m
 though firmware wants one of those: the loader is linked like any other program, and its first bytes are the headers, by hand (`boot/head.S`).
 
 Not there yet: stopping and continuing a process (^Z does nothing), moving a thread to another processor
-(`sched_setaffinity` is accepted and ignored), futexes between processes that do not share an address space, an epoll inside an epoll,
+(`sched_setaffinity` is accepted and ignored), an epoll inside an epoll,
 IPv6, sockets within the machine (`AF_UNIX`), the rest of `/proc` (so `ps`
-and `df` have nothing to show), memory that stays shared across a `fork` (`MAP_SHARED | MAP_ANONYMOUS` is accepted and copied), `flock`, executables that need a dynamic linker, a keyboard; shared mappings of
+and `df` have nothing to show), `flock`, executables that need a dynamic linker, a keyboard; shared mappings of
 files, locks on them, devices on a volume, unmounting one, making one from within. What is not under a volume's name is gone at reboot.
 System calls return through `iretq`; the `sysretq` fast path is not written.
 

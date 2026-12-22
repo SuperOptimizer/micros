@@ -793,7 +793,7 @@ static bool turn(Tcp *c, bool *busy)
     return *busy = true;
 }
 static void turn_over(Tcp *c, bool *busy) { *busy = false, wq_wake(&c->turn, ALL); }
-long tcp_read(Tcp *c, uint64_t ubuf, uint64_t n, bool nonblock)
+long tcp_read(Tcp *c, uint64_t ubuf, uint64_t n, unsigned how)
 {
     long r = 0;
     uint64_t done = 0, f = spin_lock(&c->lock);
@@ -801,20 +801,21 @@ long tcp_read(Tcp *c, uint64_t ubuf, uint64_t n, bool nonblock)
         spin_unlock(&c->lock, f);
         return -ERESTART;
     }
+again:
     while (!c->r_len && !c->rcv_fin && !c->err && c->state != CLOSED && !r)
         if (c->state == LISTEN)
             r = -ENOTCONN;
-        else if (nonblock)
+        else if (how & READ_NOWAIT)
             r = -EAGAIN;
         else {
             turn_over(c, &c->reading);
             if (wq_wait(&c->rwait, &c->lock, 0, ATT_SIG | ATT_KILL) == INTERRUPTED || !turn(c, &c->reading)) {
                 spin_unlock(&c->lock, f);
-                return -ERESTART;
+                return done ? (long)done : -ERESTART;
             }
         }
     if (!r && !c->r_len && c->err && !c->rcv_fin) /* (after the other side's FIN all there was has been read: that is the end, whatever came later) */
-        r = -c->err, c->err = 0;
+        r = -c->err, c->err = done || (how & READ_MORE) ? c->err : 0;
     else if (!r && !c->r_len && c->state == CLOSED && !c->rcv_fin && !c->rip)
         r = -ENOTCONN;
     while (!r && c->r_len && done < n) {
@@ -830,6 +831,7 @@ long tcp_read(Tcp *c, uint64_t ubuf, uint64_t n, bool nonblock)
         uint32_t free = BUF - c->r_len;
         if (c->state != CLOSED && !c->rcv_fin && (free - c->adv >= BUF / 4 || (c->adv < 2u * MSS && free >= 2u * MSS))) ack(c); /* the window has opened */
     }
+    if (!r && (how & READ_ALL) && done && done < n && (c->r_len || (!c->rcv_fin && c->state != CLOSED))) goto again;
     turn_over(c, &c->reading);
     spin_unlock(&c->lock, f);
     return done ? (long)done : r;

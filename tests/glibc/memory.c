@@ -1,11 +1,14 @@
 /* mremap: a mapping made shorter and longer, where it is and elsewhere, with small and large pages, and what is refused; and realloc,
-   which uses it. Says "memory: ok" and exits with 0, or says what failed. */
+   which uses it. Then memory that is shared with children, and locks and semaphores in it. Says "memory: ok" and exits with 0, or says what failed. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -45,6 +48,114 @@ static int gone(const char *p) /* touching it is fatal */
     pid_t pid = fork();
     if (!pid) (void)*(const volatile char *)p, _exit(0);
     return waitpid(pid, &st, 0) == pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV;
+}
+
+static int ended(pid_t pid)
+{
+    int st;
+    return waitpid(pid, &st, 0) == pid && WIFEXITED(st) && !WEXITSTATUS(st);
+}
+/* Memory that a process and its children all write to, on pages small and large, beside some that each has for itself. */
+static void shared(void)
+{
+    enum { RW = PROT_READ | PROT_WRITE, N = 5 * M + 3 * P, KIDS = 6, TIMES = 3000 };
+    char *a = mmap(NULL, N, RW, MAP_SHARED | MAP_ANONYMOUS, -1, 0), *own = map(NULL, P, RW, 0), *b = a;
+    CHECK(a != MAP_FAILED && own && zero(a, N));
+    fill(a, 0, N);
+    *own = 1;
+    pid_t pid = fork();
+    if (!pid) { /* what is there is seen, what is written is seen by the parent and by a child's child, and giving it back is one's own affair */
+        int ok = is(a, N, 0) && ++*own == 2;
+        a[N - 1] = 77, a[3 * M + 5] = 78;
+        pid_t p2 = fork();
+        if (!p2) {
+            a[P + 9] = a[N - 1] + 1;
+            _exit(munmap(a + M, 3 * M) || gone(a) || !gone(a + 2 * M));
+        }
+        ok = ok && ended(p2) && a[P + 9] == 78 && a[3 * M + 5] == 78;
+        _exit(!ok);
+    }
+    CHECK(ended(pid) && a[N - 1] == 77 && a[3 * M + 5] == 78 && a[P + 9] == 78 && *own == 1);
+
+    /* the parent gives back a part, cut out of a large page, moves another and protects a third: the child keeps what it had */
+    int *go = mmap(NULL, P, RW, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    fill(a, 0, N);
+    pid = fork();
+    if (!pid) {
+        while (!__atomic_load_n(go, __ATOMIC_ACQUIRE)) usleep(1000);
+        int ok = is(a, N, 0);
+        *(uint64_t *)(a + 4 * M) = 5;
+        _exit(!ok);
+    }
+    CHECK(!munmap(a + 2 * M + 7 * P, M) && (b = mremap(a + 4 * M, 9 * P, 9 * P, MREMAP_MAYMOVE | MREMAP_FIXED, a + 2 * M + 7 * P)) == a + 2 * M + 7 * P);
+    CHECK(!mprotect(a, M, PROT_READ) && !madvise(a, 2 * M, MADV_DONTNEED) && is(a, 2 * M, 0)); /* (shared memory is not given up by one of those that have it) */
+    char *other = map(NULL, 8 * M, RW, 0); /* what was given back is not anybody else's yet */
+    CHECK(other && memset(other, 0xee, 8 * M));
+    __atomic_store_n(go, 1, __ATOMIC_RELEASE);
+    CHECK(ended(pid) && *(uint64_t *)b == 5 && !munmap(other, 8 * M));
+    CHECK(!munmap(a, N) && gone(a + P));
+
+    /* without access at first; it is the same memory once it has some */
+    CHECK((a = mmap(NULL, 2 * P, PROT_NONE, MAP_SHARED | MAP_ANONYMOUS, -1, 0)) != MAP_FAILED && gone(a));
+    pid = fork();
+    if (!pid) {
+        if (!mprotect(a, 2 * P, RW)) a[P] = 9;
+        _exit(0);
+    }
+    CHECK(ended(pid) && !mprotect(a, 2 * P, PROT_READ) && a[P] == 9 && !munmap(a, 2 * P));
+
+    /* a child, which has it at another address, and its parent wake each other, by the system's own means (futex: 0 waits, 1 wakes) */
+    int *turn = go, *at = (int *)map(NULL, P, PROT_NONE, 0);
+    *turn = 0;
+    pid = fork();
+    for (int me = !pid, i = 0; i < 300; i++) {
+        if (me && !i && (turn = mremap(turn, P, P, MREMAP_MAYMOVE | MREMAP_FIXED, at)) != at) _exit(1);
+        for (int now; (now = __atomic_load_n(turn, __ATOMIC_SEQ_CST)) % 2 != me;) syscall(SYS_futex, turn, 0, now, NULL, NULL, 0);
+        __atomic_fetch_add(turn, 1, __ATOMIC_SEQ_CST);
+        syscall(SYS_futex, turn, 1, 1, NULL, NULL, 0);
+    }
+    if (!pid) _exit(0);
+    CHECK(ended(pid) && *turn == 600 && !munmap(go, P) && !munmap(own, P) && !munmap(at, P));
+
+    /* a lock, a condition and semaphores between processes, one of which has it all at another address; if the C library has such */
+    struct {
+        pthread_mutex_t m;
+        pthread_cond_t c;
+        sem_t ping, pong;
+        long count, there;
+    } *s = mmap(NULL, P, RW, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    pthread_mutexattr_t ma;
+    pthread_condattr_t ca;
+    CHECK(s != MAP_FAILED && !pthread_mutexattr_init(&ma));
+    if (pthread_mutexattr_setpshared(&ma, PTHREAD_PROCESS_SHARED) == ENOTSUP) return;
+    CHECK(!pthread_mutex_init(&s->m, &ma));
+    CHECK(!pthread_condattr_init(&ca) && !pthread_condattr_setpshared(&ca, PTHREAD_PROCESS_SHARED) && !pthread_cond_init(&s->c, &ca));
+    CHECK(!sem_init(&s->ping, 1, 0) && !sem_init(&s->pong, 1, 0));
+    pid_t kids[KIDS];
+    for (int k = 0; k < KIDS; k++)
+        if (!(kids[k] = fork())) {
+            if (k == 0) {
+                char *at = map(NULL, P, PROT_NONE, 0);
+                if (!at || (s = mremap(s, P, P, MREMAP_MAYMOVE | MREMAP_FIXED, at)) != (void *)at) _exit(1);
+            }
+            pthread_mutex_lock(&s->m);
+            s->there++;
+            pthread_cond_broadcast(&s->c);
+            while (s->there < KIDS) pthread_cond_wait(&s->c, &s->m);
+            pthread_mutex_unlock(&s->m);
+            for (int i = 0; i < TIMES; i++) {
+                pthread_mutex_lock(&s->m);
+                long v = s->count;
+                if (!(i % 64)) sched_yield();
+                *(volatile long *)&s->count = v + 1;
+                pthread_mutex_unlock(&s->m);
+            }
+            for (int i = 0; !k && i < 300; i++) sem_wait(&s->ping), sem_post(&s->pong);
+            _exit(0);
+        }
+    for (int i = 0; i < 300; i++) sem_post(&s->ping), sem_wait(&s->pong);
+    for (int k = 0; k < KIDS; k++) CHECK(ended(kids[k]));
+    CHECK(s->count == (long)KIDS * TIMES && !munmap(s, P));
 }
 
 int main(void)
@@ -116,6 +227,9 @@ int main(void)
     }
     CHECK(is(r, n, 0) && (r = realloc(r, 40 * P)) && is(r, 40 * P, 0) && is(other, 64 * P, 0));
     free(r), free(other);
+
+    alarm(60); /* (whoever waits for ever has failed) */
+    shared();
 
     if (!failed) printf("memory: ok\n");
     return failed ? 1 : 0;

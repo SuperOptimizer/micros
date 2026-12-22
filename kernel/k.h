@@ -171,6 +171,7 @@ uint64_t pmm_total_bytes(void);
 #define PTE_PS   0x80ull
 #define PTE_G    0x100ull
 #define PTE_SHARED 0x200ull        /* a process's page that is not its own: an image's (image.c), never written, never freed with the process */
+#define PTE_COMMON 0x400ull        /* memory that processes share, to write to as well (MAP_SHARED): fork maps it again, and the last to have it frees it */
 #define PTE_NX   (1ull << 63)
 #define PTE_ADDR 0x000ffffffffff000ull
 #define PTE_WC   PTE_PWT           /* PAT entry 1, write-combining (cpu.c) */
@@ -197,6 +198,7 @@ int uvm_write(uint64_t root, uint64_t va, const void *src, uint64_t n); /* into 
 uint64_t uvm_resolve(uint64_t root, uint64_t va);
 int uvm_move(uint64_t root, uint64_t from, uint64_t to, uint64_t len); /* pages to addresses where there are none; 0, or -1 and nothing moved */
 uint32_t uvm_pages(uint64_t root, uint64_t va, uint32_t n, uint64_t *pa); /* where up to n pages from va on are, as far as the program may write to them: how many */
+uint64_t uvm_common(uint64_t root, uint64_t va);                        /* where va is, if that is memory shared with other processes; or 0 */
 uint64_t uvm_flags(uint64_t root, uint64_t va);                         /* what the page at va may be used for, or 0: there is none */
 int uvm_share(uint64_t to, uint64_t from); /* an image's pages, mapped in `to` as well, shared; 0 or -1 */
 int uvm_copy(uint64_t to, uint64_t from); /* everything in the caller's space `from`, again in the empty `to`; 0 or -1 */
@@ -475,7 +477,8 @@ long tcp_bind(Tcp *c, uint32_t ip, uint16_t port);
 long tcp_listen(Tcp *c, int backlog);
 long tcp_connect(Tcp *c, uint32_t ip, uint16_t port, bool nonblock);
 Tcp *tcp_accept(Tcp *c, bool nonblock, long *err);
-long tcp_read(Tcp *c, uint64_t ubuf, uint64_t n, bool nonblock);  /* into the calling process's memory */
+enum { READ_NOWAIT = 1, READ_ALL = 2, READ_MORE = 4 }; /* all: it waits for n bytes, not just for some; more: some were read already, so an error is left for the next call */
+long tcp_read(Tcp *c, uint64_t ubuf, uint64_t n, unsigned how);   /* into the calling process's memory */
 long tcp_write(Tcp *c, uint64_t ubuf, uint64_t n, bool nonblock);
 void tcp_shutdown(Tcp *c);                                        /* nothing more will be written */
 void tcp_close(Tcp *c);                                           /* the process is done with it; it ends by itself */

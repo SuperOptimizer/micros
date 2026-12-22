@@ -164,6 +164,37 @@ static void stream(unsigned exchanges)
     CHECK(r >= 0 && connect(r, (struct sockaddr *)&a, sizeof a) < 0 && errno == ECONNREFUSED && !close(r));
     CHECK(socket(AF_INET6, SOCK_STREAM, 0) < 0 && errno == EAFNOSUPPORT);
 }
+/* recv and recvmsg that wait for all they asked for, which comes in pieces: until it is there, the end has come, or they were not to wait. */
+static void whole(void)
+{
+    int ls = socket(AF_INET, SOCK_STREAM, 0), s = socket(AF_INET, SOCK_STREAM, 0), c;
+    unsigned char buf[3000];
+    CHECK(ls >= 0 && s >= 0 && !listen(ls, 1));
+    struct sockaddr_in a = at("127.0.0.1", port_of(ls));
+    CHECK(!connect(s, (struct sockaddr *)&a, sizeof a) && (c = accept(ls, NULL, NULL)) >= 0 && !close(ls));
+    pid_t pid = fork();
+    if (!pid) {
+        unsigned char out[1000];
+        for (int i = 0; i < 8; i++) {
+            for (int k = 0; k < 1000; k++) out[k] = pattern((size_t)(i * 1000 + k));
+            usleep(30000);
+            write_all(s, out, 500), usleep(10000), write_all(s, out + 500, 500);
+        }
+        exit(0);
+    }
+    CHECK(!close(s));
+    CHECK(recv(c, buf, 100, 0) == 100 && recv(c, buf, 1900, MSG_WAITALL) == 1900 && buf[0] == pattern(100) && buf[1899] == pattern(1999));
+    struct iovec v[3] = {{buf, 700}, {buf + 700, 1200}, {buf + 1900, 1100}};
+    struct msghdr m = {.msg_iov = v, .msg_iovlen = 3};
+    CHECK(recvmsg(c, &m, MSG_WAITALL) == 3000);
+    for (size_t i = 0; i < 3000; i++) CHECK(buf[i] == pattern(2000 + i));
+    CHECK(recv(c, buf, 3000, MSG_WAITALL | MSG_DONTWAIT) < 3000);
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && !status);
+    size_t got = 0;
+    for (ssize_t n; (n = recv(c, buf, sizeof buf, MSG_WAITALL)) != 0; got += (size_t)n) CHECK(n > 0); /* the last is short: the end */
+    CHECK(got <= 3000 && !close(c));
+}
 /* Many threads at once. Callers call servers in every way there is: 's' sends a stream, which the server counts and checks; 'r' sends one
    that the server drops unread; or they hang up at once, or before the call has got anywhere. Meanwhile listeners go away with calls
    waiting, and one connection has two threads that write to it and two that read. */
@@ -314,6 +345,7 @@ int main(int argc, char **argv)
         return 0;
     }
     throng(strcmp(argv[1], "bad") ? 8 : 4);
+    whole();
     datagrams();
     stream(strcmp(argv[1], "bad") ? 1000 : 100);
     printf("net: ok\n");

@@ -1,10 +1,10 @@
 /* Sockets: what a process opens to use the network, through Linux's calls. Internet addresses only (IPv4), of two
    kinds: datagrams (UDP) and streams (TCP, in tcp.c). A socket is an open file, so read, write, poll, dup and close
    work on it as on any other. Options are accepted and mostly mean nothing here; of a message's flags only "do not
-   wait" and "no signal" are known. */
+   wait", "wait for all of it" and "no signal" are known. */
 #include "k.h"
 
-enum { O_NONBLOCK = 0x800, O_CLOEXEC = 0x80000, MSG_DONTWAIT = 0x40, MSG_NOSIGNAL = 0x4000, AF_INET = 2, STREAM = 1, DGRAM = 2 };
+enum { O_NONBLOCK = 0x800, O_CLOEXEC = 0x80000, MSG_DONTWAIT = 0x40, MSG_WAITALL = 0x100, MORE = 1ull << 32 /* ours: some was received already */, MSG_NOSIGNAL = 0x4000, AF_INET = 2, STREAM = 1, DGRAM = 2 };
 #define UDP_MAX   1472
 #define UDP_QUEUE (1 * MiB) /* of datagrams waiting to be read; more are dropped, as UDP may */
 typedef struct Dgram {
@@ -118,7 +118,8 @@ static long sock_rx(File *f, uint64_t ubuf, uint64_t n, uint64_t flags, uint64_t
 {
     Sock *s = f->priv;
     bool nonblock = (f->flags & O_NONBLOCK) || (flags & MSG_DONTWAIT);
-    return s->type == DGRAM ? udp_rx(s, ubuf, n, nonblock, uaddr, ulen) : tcp_read(s->tcp, ubuf, n, nonblock);
+    return s->type == DGRAM ? udp_rx(s, ubuf, n, nonblock, uaddr, ulen)
+                            : tcp_read(s->tcp, ubuf, n, (nonblock ? READ_NOWAIT : 0) | (flags & MSG_WAITALL ? READ_ALL : 0) | (flags & MORE ? READ_MORE : 0));
 }
 static long sock_read(File *f, uint64_t buf, uint64_t n, uint64_t) { return sock_rx(f, buf, n, 0, 0, 0); }
 static long sock_write(File *f, uint64_t buf, uint64_t n, uint64_t) { return sock_tx(f, buf, n, 0, 0, 0); }
@@ -188,7 +189,7 @@ static long sock_msg(File *f, uint64_t umsg, uint64_t flags, bool send)
     if (s->type == DGRAM && m.iovlen != 1) return -EMSGSIZE;
     for (uint64_t i = 0; i < m.iovlen; i++) {
         if (copy_in(v, m.iov + 16 * i, 16)) return total ? total : -EFAULT;
-        r = send ? sock_tx(f, v[0], v[1], flags, addr_ip(&a), swap16(a.port)) : sock_rx(f, v[0], v[1], flags | (total ? MSG_DONTWAIT : 0), m.name, umsg + 8);
+        r = send ? sock_tx(f, v[0], v[1], flags, addr_ip(&a), swap16(a.port)) : sock_rx(f, v[0], v[1], (flags & 0xffffffff) | (total ? MORE | (flags & MSG_WAITALL ? 0 : MSG_DONTWAIT) : 0), m.name, umsg + 8);
         if (r < 0) return total ? total : r;
         total += r;
         if ((uint64_t)r < v[1]) break;
@@ -249,7 +250,7 @@ bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
         if (a[4] && (*r = addr_in(&ad, a[4], a[5]))) break;
         *r = sock_tx(f, a[1], a[2], a[3], addr_ip(&ad), swap16(ad.port));
         break;
-    case 45: *r = sock_rx(f, a[1], a[2], a[3], a[4], a[5]); break; /* recvfrom */
+    case 45: *r = sock_rx(f, a[1], a[2], (uint32_t)a[3], a[4], a[5]); break; /* recvfrom */
     case 46: *r = sock_msg(f, a[1], a[2], true); break;
     case 47: *r = sock_msg(f, a[1], a[2], false); break;
     case 48: /* shutdown: of the writing side is all that does anything */

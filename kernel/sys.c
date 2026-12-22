@@ -74,7 +74,8 @@ static uint64_t prot_flags(uint64_t prot) /* PROT_READ 1, WRITE 2, EXEC 4; none:
     return (prot & 7 ? PTE_U : 0) | (prot & 2 ? PTE_W : 0) | (prot & 4 ? 0 : PTE_NX);
 }
 /* A file can be mapped privately, or shared if it will only be read: either way the mapping is the file's contents
-   copied, now, into memory of the process's own. What is written to such memory never reaches the file. */
+   copied, now, into memory of the process's own. What is written to such memory never reaches the file. Memory without a
+   file can be shared, with the children that a process makes: it is there from the start, whatever may be done with it at first. */
 static void give_back(Space *s, uint64_t addr, uint64_t len) /* memory, but not from under a disk that is writing to it (cache.c) */
 {
     rw_lock(&s->lent, true);
@@ -97,7 +98,8 @@ static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64
         }
     }
     long r = 0;
-    bool mem = file || (prot & 7);
+    uint64_t common = (flags & (ANON | SHARED)) == (ANON | SHARED) ? PTE_COMMON : 0;
+    bool mem = file || common || (prot & 7);
     mutex_lock(&s->lock);
     if (mem && len > pmm_free_bytes())
         r = -ENOMEM;
@@ -114,7 +116,7 @@ static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64
         r = (addr = vma_gap(s, len)) ? 0 : -ENOMEM;
     if (!r && !vma_add(s, addr, addr + len)) r = -ENOMEM;
     if (!r && mem) {
-        if (uvm_alloc(s->root, addr, len, prot_flags(file ? prot | 3 : prot)) || (file && file->ops->read(file, addr, len, off) < 0)) {
+        if (uvm_alloc(s->root, addr, len, prot_flags(file ? prot | 3 : prot) | common) || (file && file->ops->read(file, addr, len, off) < 0)) {
             give_back(s, addr, len);
             vma_remove(s, addr, addr + len); /* if even that fails, the range stays reserved and empty */
             r = -ENOMEM;
