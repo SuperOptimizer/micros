@@ -111,7 +111,7 @@ void kmain(BootInfo *bi)
     idle_loop();
 }
 
-/* Out of the emulator, with a status: QEMU's isa-debug-exit device (the Makefile's) exits with 2 * code + 1. On a real
+/* Out of the emulator, with a status: QEMU's isa-debug-exit device (tools/qemu.sh's) exits with 2 * code + 1. On a real
    machine there is nothing at that port to write to, and this returns: the machine stays up to be read. */
 void emu_exit(int code)
 {

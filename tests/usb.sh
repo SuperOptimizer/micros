@@ -1,10 +1,12 @@
 #!/bin/sh
-# usb.sh BUILD_DIR OVMF_DIR: starts QEMU the way a machine starts from the stick `make usb` describes. The image is a
+# usb.sh BUILD_DIR: starts QEMU the way a machine starts from the stick that `microbuild :usb` makes the image of. The image is a
 # USB disk on an xHCI controller, found and started by the firmware with nothing said from outside; its command line
 # is the file on it (test poweroff). The one NVMe disk is not the test disk but 64 MiB of noise standing for somebody's
 # data. The pass: the tests pass, the kernel turns the machine off itself (QEMU ends with status 0, not through the
 # test device), and the disk is bit for bit what it was.
-b=$1 ovmf=$2
+b=$1 ovmf=${OVMF:-/usr/share/OVMF}
+echo "test poweroff" > "$b/usbtest.txt"
+python3 "$(dirname "$0")/../tools/mkusb.py" "$b/usbtest.img" EFI/BOOT/BOOTX64.EFI="$b/esp/EFI/BOOT/BOOTX64.EFI" CMDLINE.TXT="$b/usbtest.txt" || exit 1
 head -c 67108864 /dev/urandom > "$b/foreign.img"
 before=$(sha256sum < "$b/foreign.img")
 cp "$ovmf/OVMF_VARS_4M.fd" "$b/usbvars.fd"

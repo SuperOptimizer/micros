@@ -156,7 +156,7 @@ int ksnprintf(char *buf, size_t n, const char *fmt, ...)
     return (int)o.n;
 }
 
-/* The return addresses up the frame-pointer chain; `make where A="addr ..."` turns them into functions and lines. */
+/* The return addresses up the frame-pointer chain; `llvm-addr2line -f -p -e build/kernel.elf ADDR...` turns them into functions and lines. */
 void backtrace(uint64_t rbp)
 {
     kprintf("backtrace:");

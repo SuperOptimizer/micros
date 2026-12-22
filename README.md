@@ -5,23 +5,28 @@ train on, and for nothing else. No legacy hardware, no general-purpose compromis
 Express, NVMe with a file system on it, the network card of the first machine with TCP over it, and (to come) the GPUs
 that nwc and mega need.
 
-    make            # build/esp/EFI/BOOT/BOOTX64.EFI: the loader with the kernel inside, the one file a machine boots
-    make MCC=../microc/build/stage0/mcc         # all of it by our own compiler, in build/mcc; goes with every target below
-    make run        # boot it in QEMU; CMDLINE="memmap" etc. for the kernel's command line; SMP=8 MEM=6G CPU=...
-    make run CMDLINE="init=glibc"         # ... and run a program from the initrd once it is up
-    make run CMDLINE="init=/init.sh" ROOT=dir   # ... with the files under dir added to the initrd
+    microbuild                      # build/esp/EFI/BOOT/BOOTX64.EFI: the loader with the kernel inside, the one file a machine boots
+    MCC=../microc/build/stage0/mcc microbuild      # kernel and loader by our own compiler, in build/mcc; goes with everything below
+    sh tools/run.sh                 # build it and boot it in QEMU; words after that are the kernel's command line; SMP=8 MEM=6G CPU=...
+    sh tools/run.sh init=glibc      # ... and run a program from the initrd once it is up
+    ROOT=dir sh tools/run.sh init=/init.sh         # ... with the files under dir added to the initrd
     microemu -smp 4 -initrd build/initrd.tar -append "init=glibc exit" build/kernel.elf   # the same in our own emulator
-    make test       # the kernel's self tests inside QEMU, a restart that must find the files again, and a deliberate fault
-    make crashtest  # the power goes, well over a thousand times, while a volume is written to: PASS or FAIL
-    make usb        # build/micros.img: what goes on a USB stick to start a real machine (see "On a real machine")
-    make usbtest    # QEMU started from such an image, as a machine would be
-    make toolstest MICROC=../microc MICROBUILD=../microbuild   # as root: mcc and microbuild at work here, against Linux (see "Our own tools")
-    make where A="ffffffff80003476 ..."   # a panic's backtrace as functions and lines
-    make linuxtest MICROEMU=...   # as root: micros in microemu, its TCP against this machine's Linux, on a good line and a bad one
-    make gittest MICROEMU=... MICROC=../microc   # as root: git here, clones from and pushes to this machine's Linux, git:// and https://
-    make net MICROS=$PWD                  # in microemu's directory: this kernel on the network (QEMU has no such card)
+    microbuild test :selftest       # the kernel's self tests inside QEMU, a restart that must find the files again, and a deliberate fault
+    microbuild test :crashtest      # the power goes, well over a thousand times, while a volume is written to
+    microbuild :usb                 # build/micros.img: what goes on a USB stick to start a real machine (see "On a real machine")
+    microbuild test :usbtest        # QEMU started from such an image, as a machine would be
+    microbuild test -j 1            # those three, one after another
+    MICROC=../microc MICROBUILD=../microbuild microbuild test //tests:tools   # as root: mcc, microbuild and git at work here, against Linux
+    MICROEMU=... microbuild test //tests:linux     # as root: micros in microemu, its TCP against this machine's Linux, on a good line and a bad one
+    MICROEMU=... MICROC=../microc microbuild test //tests:git   # as root: git here, clones from and pushes to this machine's Linux
+    llvm-addr2line -f -p -e build/kernel.elf ffffffff80003476 ...   # a panic's backtrace as functions and lines
+    make net MICROS=$PWD            # in microemu's directory: this kernel on the network (QEMU has no such card)
 
-Needs clang, lld, a C compiler with a static C library (`HOSTCC=`, for the test programs) and, to run it,
+`BUILD` says how it is built, `tests/BUILD` has the tests that need root and other checkouts. Settings are environment variables, as
+above. A test's output is in `build/.mb/test/`, and on the terminal if it fails; a pass is never taken from the cache.
+[microbuild](https://github.com/SuperOptimizer/microbuild) is one static program: `make MCC=...` in its directory makes it.
+
+Needs microbuild, clang, lld, a C compiler with a static C library (`HOSTCC=`, for the test programs) and, to run it,
 qemu-system-x86_64 with OVMF (`OVMF=` if it is not in /usr/share/OVMF). It has not booted on real hardware yet; "On a
 real machine" is how to try, and what it will and will not do to the machine.
 
@@ -107,9 +112,9 @@ real machine" is how to try, and what it will and will not do to the machine.
 
 The clock knows the date, from the machine's real-time clock at boot (taken to be in UTC).
 
-`make test` checks all of that on 1 to 32 processors and 512 MiB to 6 GiB in QEMU; the programs in `tests/glibc` give
+`microbuild test :selftest` checks all of that on 1 to 32 processors and 512 MiB to 6 GiB in QEMU; the programs in `tests/glibc` give
 the same answers on Linux. The disk tests read every disk and write only to one that holds `tools/mkdisk.py`'s
-pattern in the very blocks to be written; the file system's write only to a volume labelled `test`. `make usbtest` runs them beside a disk of noise and checks that not a bit
+pattern in the very blocks to be written; the file system's write only to a volume labelled `test`. `microbuild test :usbtest` runs them beside a disk of noise and checks that not a bit
 of it changed. Beyond the tests, a static busybox is a usable shell here, typed at or from scripts:
 pipelines, substitutions, redirections, background jobs, traps, ^C (`ROOT=` puts it in the initrd, `init=/bin/sh`
 starts it).
@@ -122,31 +127,31 @@ name; `/bin/sh` is a link there, and programs start with `PATH=/bin:/usr/bin`:
     (cd ../microc && STATIC=1 sh rootfs/mkhostfs.sh)        # build/hostfs/rootfs, 13 MB
     tools/mfs.py image usr.img 128 --label usr
     tools/mfs.py put usr.img ../microc/build/hostfs/rootfs/usr/* /
-    make run VOL=usr.img CMDLINE="init=/bin/sh"
+    VOL=usr.img sh tools/run.sh init=/bin/sh
 
 What is built belongs on another volume: microbuild takes everything in the compiler's directory for part of the
-compiler, so a workspace or a cache under `/usr` would make it build everything again each time. `make toolstest` does it that
+compiler, so a workspace or a cache under `/usr` would make it build everything again each time. `microbuild test //tests:tools` does it that
 way. On micros and on Linux, from the same files, mcc builds itself and its C library, microbuild builds itself,
 finds nothing to do, takes everything from its cache, rebuilds what a change needs, and runs its own tests; every exit
 code, message and hash must be the same on both. They are, on one processor and on four, down to the bytes of mcc,
 `libc.a`, `libc.so` and microbuild.
 
 git (2.56, built by mcc: microc's `rootfs/mkgit.sh`, then `mkhostfs.sh` puts it in the root file system) works too, unchanged.
-`make toolstest` has it add, commit, merge with a conflict, rebase, stash, collect garbage, clone, push, blame, bisect
-and archive, with the date standing still: every commit's name is the one that Linux gives it. `make gittest` clones from
+`microbuild test //tests:tools` has it add, commit, merge with a conflict, rebase, stash, collect garbage, clone, push, blame, bisect
+and archive, with the date standing still: every commit's name is the one that Linux gives it. `microbuild test //tests:git` clones from
 Linux and pushes back to it, by name, over `git://` and over `https://` (libcurl with BearSSL), on a good line and a bad one, and looks that a
 certificate for another name or by an unknown authority is refused, by git and by `curl`. For `https` that build wants microc's `rootfs/mkulibs.sh`
 and `mkcurl.sh` before `mkgit.sh`, and the authorities one trusts have to be in `/etc/ssl/certs/ca-certificates.crt`: microc's
-file system has them, `ROOT=` puts them in the initrd. TLS is 1.2, BearSSL's newest: a server that speaks only 1.3 is out of reach. `ssh` wants an ssh client. Without git in that file system `toolstest` leaves it out, and
+file system has them, `ROOT=` puts them in the initrd. TLS is 1.2, BearSSL's newest: a server that speaks only 1.3 is out of reach. `ssh` wants an ssh client. Without git in that file system the test leaves it out, and
 five of microbuild's tests fail on both systems for want of it.
 
-**micros builds micros.** `make SELF=1`, there, makes the whole image that a machine starts from in 3.4 s, in QEMU without
-KVM and on four processors: the kernel, the first files with their test programs, and the loader, all by mcc with the `make`, `sh` and
-`tar` of that root file system. `make toolstest` has it do so, wants the bytes that the same tools make on Linux, then starts a
-machine from the result and puts it through all of `make test`. (Not quite as on Linux with clang: mcc's assembler has no AVX, so
+**micros builds micros.** `SELF=1 microbuild`, there, makes the whole image that a machine starts from in 3.6 s, in QEMU without
+KVM and on four processors: the kernel, the first files with their test programs, and the loader, all by mcc with the `sh` and
+`tar` of that root file system. `microbuild test //tests:tools` has it do so, wants the bytes that the same tools make on Linux, then starts a
+machine from the result and puts it through all of `:selftest`. (Not quite as on Linux with clang: mcc's assembler has no AVX, so
 one test there looks at the lower halves of the vector registers only; and `tests/glibc/lacks.h` stands in for what mcc's C library has not.)
 
-On Linux `make MCC=../microc/build/stage0/mcc` uses mcc for the kernel and the loader, and passes every test here that clang's
+On Linux `MCC=../microc/build/stage0/mcc microbuild` uses mcc for the kernel and the loader, and passes every test here that clang's
 do. The code is about a third larger than clang's; how fast it is has not been measured. No linker for Windows executables is needed,
 though firmware wants one of those: the loader is linked like any other program, and its first bytes are the headers, by hand (`boot/head.S`).
 
@@ -158,7 +163,7 @@ files, locks on them, devices on a volume, unmounting one, making one from withi
 System calls return through `iretq`; the `sysretq` fast path is not written.
 
 ## On a real machine
-    make usb                                                # build/micros.img, 64 MiB
+    microbuild :usb                                         # build/micros.img, 64 MiB
     dd if=build/micros.img of=/dev/sdX bs=1M conv=fsync     # onto the whole stick (not a partition): all on it goes
 
 Then start the machine from the stick through the firmware's boot menu, with Secure Boot off (the loader is not
@@ -169,7 +174,7 @@ What happens: the loader says `micros loader`, the kernel takes the screen (and 
 one) and brings up every processor, lists every PCI device, attaches the NVMe drives, runs its self tests, and ends
 with the lines under `---- this machine ----`. A photograph of that screen is the report; with
 `pager=20` on the command line the screen then goes through the whole log, a page every 20 seconds. If something
-goes wrong the last lines say what: a `panic` comes with registers and a backtrace (`make where A="..."` turns the
+goes wrong the last lines say what: a `panic` comes with registers and a backtrace (`llvm-addr2line`, as above, turns the
 addresses into source lines, with the same build). A short press of the power button turns the machine off; holding
 it down does so regardless.
 
@@ -215,10 +220,10 @@ the card is given at start and checks none of them. Left out on purpose: the PHY
 Linux loads (the card links without them, perhaps not at its best speed on every cable), power saving on the link,
 checksum and segmentation offload, more than one queue. If the driver does not know the card's revision it says so
 and leaves it alone. Not run at all: a card with no MSI-X (it would be polled), a link going down and up, a lease
-refused at renewal, a second card. TCP has met three other ends: itself, over loopback (`make test`: three megabytes
+refused at renewal, a second card. TCP has met three other ends: itself, over loopback (`microbuild test :selftest`: three megabytes
 checked byte by byte, a thousand small exchanges, a reader that waits, the refusals; then again with one segment in
 forty lost and one in forty overtaking the rest); the test script's few lines of TCP across the emulated card, which
-do no selective acknowledgement; and Linux's, across the same card (`make linuxtest`: megabytes both ways at once,
+do no selective acknowledgement; and Linux's, across the same card (`microbuild test //tests:linux`: megabytes both ways at once,
 windows shut from either side, twenty connections at once, on a good line and with one frame in fifty lost and one
 delayed each way). It has not met a real network, with its distances and its queues, nor any other system's. What it
 can do for speed has not been measured where it would mean something.
@@ -227,7 +232,7 @@ DHCP with two renewals, ARP and echo both ways, a machine beyond the gateway, th
 console, a panic's report arriving, frames that must be ignored being ignored, a program's stream and datagram to
 the other machine, and (but for that last) the same with the card's interrupts taken away.
 
-The file system has met emulated disks only. What a power cut can do to it is tried by `make crashtest`: QEMU writes
+The file system has met emulated disks only. What a power cut can do to it is tried by `microbuild test :crashtest`: QEMU writes
 down every write and flush while a program takes a small volume through hundreds of steps, and at places all along that
 record the disk is put together as it could have been left, with any part of what was not yet flushed; `tools/mfs.py`,
 which shares no code with the kernel, must find there exactly what the finished steps left. (A kernel with any one of
@@ -246,6 +251,7 @@ moved the TSC, a machine check. Of the ways to restart only the first, the regis
 requeue is written and not tested: the C library the tests are linked against does not use it.
 
 ## Layout
+    BUILD, tests/BUILD   how it is built and tested; tools/run.sh: build and boot; tools/qemu.sh: the machine in QEMU
     include/bootinfo.h   the boot protocol, shared with loaders and emulators; mfs.h: the disk format
     boot/                the UEFI loader: efi.h (the part of UEFI it uses), loader.c, blob.S (the kernel inside it); head.S and loader.ld,
                          which make it an executable that firmware takes;
@@ -294,7 +300,7 @@ requeue is written and not tested: the C library the tests are linked against do
   they are made, and stay. A processor running one thread takes no timer interrupts.
 - **Devices by MSI-X, queues per processor** (NVMe has one queue pair so far).
 - **Plain C23.** Everything a compiler has to be special for is in `x86.h`, two `.S` files and the loader. clang and
-  mcc both build the kernel; microbuild can take over from the Makefile.
+  mcc both build the kernel, and microbuild is all that runs them: there is no Makefile.
 
 ## Next
 The first machine is an AMD Zen 5 desktop: 32 threads, three NVMe drives, a Realtek RTL8126 for the network, NVIDIA
@@ -304,6 +310,5 @@ GPUs, xHCI controllers with no keyboard on them, a serial header. So, in order:
    and down without a copy, a lock per connection, a queue per processor); TLS 1.3 for our tools.
 3. Storage at speed: reading ahead without waiting, reading straight into a program's memory past the cache, NVMe queues
    per processor, a host memory buffer for drives without memory of their own; TRIM; making and unmounting volumes from within.
-4. microbuild in place of the Makefile.
-5. GPUs: PCI passthrough of BARs, DMA memory and interrupts to the process that runs nvrm.
-6. xHCI and a keyboard; the power button by interrupt.
+4. GPUs: PCI passthrough of BARs, DMA memory and interrupts to the process that runs nvrm.
+5. xHCI and a keyboard; the power button by interrupt.

@@ -2,7 +2,7 @@
    machine. It loads the kernel, builds the page tables and the BootInfo of include/bootinfo.h, leaves boot services and
    enters the kernel. It is the only code of ours that ever talks to firmware.
    The firmware enters through head.S. The image is not relocated wherever it is put, so nothing here may hold an address
-   from the start: no initialized pointers (the Makefile looks). */
+   from the start: no initialized pointers (BUILD looks). */
 #include "efi.h"
 #include "../include/bootinfo.h"
 

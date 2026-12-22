@@ -45,8 +45,9 @@ while read -r l; do case $l in "ok "* | "FAIL "*) say "$l" ;; esac; done < ../ou
 cd /work; wait
 
 # micros itself: the kernel, the first programs, the loader around them. run.sh then starts a machine from it
-cd micros && time make -j4 SELF=1 > ../out/micros.log 2>&1
-say "micros by mcc: $? $(ls build/mcc/kernel/*.o | wc -l) files of the kernel, $(ls build/mcc/root/bin | wc -l) programs"; grep -a "rror" ../out/micros.log
+cd micros && export MICROBUILD_ROOT=$PWD SELF=1
+time microbuild > ../out/micros.log 2>&1
+say "micros by mcc: $? $(last ../out/micros.log), $(ls build/mcc/kernel/*.o | wc -l) files of the kernel, $(ls build/mcc/root/bin | wc -l) programs"; grep -a "rror" ../out/micros.log
 sum build/mcc/kernel.elf build/mcc/initrd.tar build/mcc/esp/EFI/BOOT/BOOTX64.EFI
 cd /work
 cat out/mcc.log out/libc.log

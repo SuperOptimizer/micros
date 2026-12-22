@@ -1,11 +1,14 @@
 #!/bin/sh
-# run.sh 'QEMU COMMAND' BUILD_DIR VOLUME: boots the kernel three times. With `test` it runs its self tests (kernel/test.c), which
-# include the programs of tests/user and tests/glibc, and leaves QEMU through isa-debug-exit, status 1 for "all passed"
-# (the device gives 2 * code + 1). One of those programs reads the terminal: each time it asks, this types at the
-# serial port. With `test=disk`, the second time, it has only the disk tests, which find what they left on VOLUME the first
-# time; between the two and after them tools/mfs.py, which shares no code with the kernel, looks at the volume and puts
-# more files on it. With `test=panic` the kernel faults on purpose: status 3 and a report with a backtrace are the pass.
-qemu=$1 b=$2 vol=$3 mfs="python3 $(dirname "$0")/../tools/mfs.py"
+# run.sh ESP DIR: boots the kernel in the directory ESP (tools/qemu.sh) three times, with one new volume; that, the logs and the
+# test disk are in DIR. With `test` it runs its self tests (kernel/test.c), which include the programs of tests/user and
+# tests/glibc, and leaves QEMU through isa-debug-exit, status 1 for "all passed" (the device gives 2 * code + 1). One of those
+# programs reads the terminal: each time it asks, this types at the serial port. With `test=disk`, the second time, it has only the
+# disk tests, which find what they left on the volume the first time; between the two and after them tools/mfs.py, which shares no
+# code with the kernel, looks at the volume and puts more files on it. With `test=panic` the kernel faults on purpose: status 3 and
+# a report with a backtrace are the pass.
+esp=$1 b=$2 vol=$2/testvol.img tools=$(dirname "$0")/../tools
+mfs="python3 $tools/mfs.py"
+$mfs image "$vol" 160 --label test > /dev/null && $mfs put "$vol" "$tools/../tests/root/etc" / > /dev/null || exit 1
 boot() { # NAME CMDLINE [WHEN KEYS]...: the log, firmware's screen controls out, into $b/NAME.log; the status in $status.
          # Each KEYS is typed at the serial port once the log says WHEN. The port is a pipe we hold open, so it never ends.
     name=$1 cmdline=$2
@@ -23,7 +26,7 @@ boot() { # NAME CMDLINE [WHEN KEYS]...: the log, firmware's screen controls out,
             sleep 0.2
         done
     ) &
-    timeout "${TEST_TIMEOUT:-300}" $qemu -display none -fw_cfg name=opt/micros/cmdline,string="$cmdline " < "$b/$name.in" > "$b/$name.raw" 2>&1
+    timeout "${TEST_TIMEOUT:-300}" sh "$tools/qemu.sh" "$esp" "$b" "$vol" -fw_cfg name=opt/micros/cmdline,string="$cmdline " < "$b/$name.in" > "$b/$name.raw" 2>&1
     status=$?
     : > "$b/$name.done"
     wait

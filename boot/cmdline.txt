@@ -1,5 +1,5 @@
 # micros' command line, read by the loader from the volume it was started from. Words, separated by spaces or lines;
-# from a # to the end of its line is a comment. What is here is what `make usb` puts on the stick: edit it there, with
+# from a # to the end of its line is a comment. What is here is what `microbuild :usb` puts on the stick: edit it there, with
 # any system that reads FAT.
 #
 #   test            run the kernel's self tests after boot. They read every NVMe disk and write to none,
