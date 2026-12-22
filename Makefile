@@ -4,7 +4,8 @@
 #   make run        boot it in QEMU (serial on stdio; CMDLINE="..." for the kernel's command line)
 #   make test       boot it with `test`: the kernel's self tests, then QEMU exits with their result
 #   make crashtest  a disk as the power going at any moment could leave it, again and again (tests/crash.py)
-#   make toolstest MICROC=dir MICROBUILD=dir   mcc and microbuild at work on micros, against what they do on Linux
+#   make toolstest MICROC=dir MICROBUILD=dir   mcc, microbuild and git at work on micros, against what they do on Linux
+#   make gittest MICROEMU=... MICROC=dir       git on micros, a clone from and a push to Linux
 #   make where A="ffffffff80001234 ..."   a panic's addresses as functions and lines
 CC  := clang
 LD  := ld.lld
@@ -146,9 +147,13 @@ MICROBUILD ?= ../microbuild
 toolstest: $(EFI)
 	sh tests/tools/run.sh $(MICROC) $(MICROBUILD) $(B) $(OVMF)
 
+# git here against a git daemon on Linux, over the network (root; MICROEMU=, MICROC=).
+gittest: $(B)/kernel.elf
+	sh tests/git.sh $(MICROEMU) $(MICROC) $(B)
+
 where: $(B)/kernel.elf
 	llvm-addr2line -f -p -e $< $(A)
 clean:
 	rm -rf $(B)
-.PHONY: all run test crashtest usb usbtest linuxtest toolstest where clean FORCE
+.PHONY: all run test crashtest usb usbtest linuxtest toolstest gittest where clean FORCE
 -include $(KOBJ:.o=.d) $(B)/boot/loader.d

@@ -1,8 +1,9 @@
 #!/bin/sh
-# run.sh MICROC MICROBUILD BUILD_DIR OVMF: mcc and microbuild on micros. MICROC and MICROBUILD are their source trees, MICROC with
+# run.sh MICROC MICROBUILD BUILD_DIR OVMF: mcc, microbuild and git on micros. MICROC and MICROBUILD are their source trees, MICROC with
 # its static root file system built (`STATIC=1 sh rootfs/mkhostfs.sh`: build/hostfs/rootfs). That goes on a volume `usr`,
 # the sources with work.sh on a volume `work`, and micros runs work.sh; so does Linux at the same time, in a chroot of
-# the same files. Every line of the two logs that begins with "= " (exit codes, messages, hashes of what was made) must agree.
+# the same files. (git, if it is there: microc's rootfs/mkgit.sh before mkhostfs.sh.)
+# Every line of the two logs that begins with "= " (exit codes, messages, hashes of what was made) must agree.
 set -e
 here=$(cd "$(dirname "$0")" && pwd) mfs="python3 $(dirname "$0")/../../tools/mfs.py" b=$(cd "$3" && pwd)/tools root=$1/build/hostfs/rootfs
 [ -x "$root/usr/bin/microbuild" ] || { echo "no static root file system in $root: in $1, STATIC=1 sh rootfs/mkhostfs.sh"; exit 1; }
@@ -22,7 +23,7 @@ $mfs image "$b/work.img" 1024 --label work > /dev/null
 $mfs put "$b/work.img" "$b"/work/* / > /dev/null
 cp -a "$root/usr" "$b/work" "$b/linux/"
 ln -s usr/bin "$b/linux/bin"
-: > "$b/linux/dev/null" # a file is enough
+mknod -m 666 "$b/linux/dev/null" c 1 3 # not a file: what one program throws away would be another's empty input
 chroot "$b/linux" /usr/bin/sh /work/work.sh > "$b/linux.log" 2>&1 < /dev/null &
 linux=$!
 cp "$4/OVMF_VARS_4M.fd" "$b/vars.fd"
@@ -44,4 +45,5 @@ if grep -aE 'panic|does not (know|have)|system call [0-9]+' "$b/micros.log" || !
     exit 1
 fi
 cat "$b/micros.txt"
-echo "PASS: $(grep -c . "$b/micros.txt") results, the same as on Linux (the FAILs too: microbuild tests that want git, which this system has not)"
+git=; [ -x "$root/usr/bin/git" ] || git=" (no git in $root: not tried, and microbuild tests that want it FAIL on both)"
+echo "PASS: $(grep -c . "$b/micros.txt") results, the same as on Linux$git"

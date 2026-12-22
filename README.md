@@ -18,6 +18,7 @@ that nwc and mega need.
     make toolstest MICROC=../microc MICROBUILD=../microbuild   # as root: mcc and microbuild at work here, against Linux (see "Our own tools")
     make where A="ffffffff80003476 ..."   # a panic's backtrace as functions and lines
     make linuxtest MICROEMU=...   # as root: micros in microemu, its TCP against this machine's Linux, on a good line and a bad one
+    make gittest MICROEMU=... MICROC=../microc   # as root: git here, a clone from and a push to a git daemon on this machine's Linux
     make net MICROS=$PWD                  # in microemu's directory: this kernel on the network (QEMU has no such card)
 
 Needs clang, lld, a C compiler with a static C library (`HOSTCC=`, for the test programs) and, to run it,
@@ -126,7 +127,14 @@ compiler, so a workspace or a cache under `/usr` would make it build everything 
 way. On micros and on Linux, from the same files, mcc builds itself and its C library, microbuild builds itself,
 finds nothing to do, takes everything from its cache, rebuilds what a change needs, and runs its own tests; every exit
 code, message and hash must be the same on both. They are, on one processor and on four, down to the bytes of mcc,
-`libc.a`, `libc.so` and microbuild. (Five of microbuild's tests fail on both for want of git.)
+`libc.a`, `libc.so` and microbuild.
+
+git (2.56, built by mcc: microc's `rootfs/mkgit.sh`, then `mkhostfs.sh` puts it in the root file system) works too, unchanged.
+`make toolstest` has it add, commit, merge with a conflict, rebase, stash, collect garbage, clone, push, blame, bisect
+and archive, with the date standing still: every commit's name is the one that Linux gives it. `make gittest` clones from a git daemon on
+Linux over TCP and pushes back to it, on a good line and a bad one. By address and by `git://` or a path only so far: `https`
+wants name lookup here and curl in that build, `ssh` an ssh client. Without git in that file system `toolstest` leaves it out, and
+five of microbuild's tests fail on both systems for want of it.
 
 mcc also builds this kernel: its C, its assembly and the link by `kernel.ld`, with nothing of clang or lld (`make
 MCC=../microc/build/stage0/mcc`). That kernel passes every test here that clang's does, and `make toolstest` builds it on
@@ -248,7 +256,8 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/test.c        the self tests; tests/run.sh runs them; tools/mkdisk.py makes their disk
     tools/mfs.py         volumes from Linux; tests/crash.py: the power cuts (tests/glibc/crash.c is what is interrupted)
     tests/linux.sh       TCP against Linux's: linux.py the Linux end, tests/glibc/peer.c the program here
-    tests/tools/         mcc and microbuild on micros and on Linux: run.sh, and work.sh, what they are to do
+    tests/tools/         mcc, microbuild and git on micros and on Linux: run.sh, and work.sh, what they are to do
+    tests/git.sh         git on micros and a git daemon on Linux
     tools/mkusb.py       the USB stick's image: a GPT, a FAT32 partition, the two files; tests/usb.sh starts QEMU from it
     tests/user/          programs for the tests with no C library (u.h); tests/glibc/: with the build machine's
     tests/root/          files the initrd has besides the programs (which go in /bin)
@@ -288,6 +297,7 @@ GPUs, xHCI controllers with no keyboard on them, a serial header. So, in order:
 3. Storage at speed: reading ahead without waiting, reading straight into a program's memory past the cache, NVMe queues
    per processor, a host memory buffer for drives without memory of their own; TRIM; making and unmounting volumes from within.
 4. The rest of micros built on micros: mcc does the kernel there; the loader wants a linker for Windows executables, the first
-   files a `tar`, and microbuild is to replace the Makefile. Then what the tools after these ask for, git first.
+   files a `tar`, and microbuild is to replace the Makefile. Then git by name and
+   over `https` (see 2).
 5. GPUs: PCI passthrough of BARs, DMA memory and interrupts to the process that runs nvrm.
 6. xHCI and a keyboard; the power button by interrupt.
