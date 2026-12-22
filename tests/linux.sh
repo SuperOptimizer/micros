@@ -13,13 +13,13 @@ for loss in 0 50; do
     for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do grep -q ready "$t/peer" || sleep 0.5; done
     echo "one frame in $loss lost (0: none):"
     "$emu" ${JIT:+-jit} -timeout "${TEST_TIMEOUT:-200}" -net "$t/wire" -initrd "$b/initrd.tar" -machine desk -m 2G -smp 4 \
-        -append "ip=192.0.2.15/24 init=/bin/peer poweroff" "$b/kernel.elf" < /dev/null > "$b/linux-$loss.log" 2>&1
+        -append "ip=192.0.2.15/24 init=/bin/peer poweroff" "$b/kernel.elf" < /dev/null > "$b/${LOG:-linux}-$loss.log" 2>&1
     status=$?
     kill $peer
     wait $peer 2> /dev/null
-    grep -a '^peer:\|panic' "$b/linux-$loss.log" | tr -d '\r'
-    if [ "$status" -ne 0 ] || ! grep -aq '^peer: ok' "$b/linux-$loss.log"; then
-        echo "FAIL (status $status; the log: $b/linux-$loss.log)"
+    grep -a '^peer:\|panic' "$b/${LOG:-linux}-$loss.log" | tr -d '\r'
+    if [ "$status" -ne 0 ] || ! grep -aq '^peer: ok' "$b/${LOG:-linux}-$loss.log"; then
+        echo "FAIL (status $status; the log: $b/${LOG:-linux}-$loss.log)"
         cat "$t/peer"
         exit 1
     fi

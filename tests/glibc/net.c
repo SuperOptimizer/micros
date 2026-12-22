@@ -127,9 +127,10 @@ static void stream(unsigned exchanges)
     int n = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0), err = -1;
     socklen_t el = sizeof err;
     CHECK(n >= 0 && connect(n, (struct sockaddr *)&a, sizeof a) < 0 && errno == EINPROGRESS);
-    CHECK(poll(&(struct pollfd){n, POLLOUT, 0}, 1, 5000) == 1);
+    /* (on a bad line all of a handshake's first tries can be lost: the next are after 1, 3, 7 and 15 seconds) */
+    CHECK(poll(&(struct pollfd){n, POLLOUT, 0}, 1, 20000) == 1);
     CHECK(!getsockopt(n, SOL_SOCKET, SO_ERROR, &err, &el) && !err);
-    CHECK(poll(&(struct pollfd){ls, POLLIN, 0}, 1, 5000) == 1 && (c = accept(ls, NULL, NULL)) >= 0);
+    CHECK(poll(&(struct pollfd){ls, POLLIN, 0}, 1, 20000) == 1 && (c = accept(ls, NULL, NULL)) >= 0);
     CHECK(read(n, buf, 1) < 0 && errno == EAGAIN);
     CHECK(!fcntl(n, F_SETFL, fcntl(n, F_GETFL) & ~O_NONBLOCK));
     for (unsigned i = 0, v; i < exchanges; i++) {

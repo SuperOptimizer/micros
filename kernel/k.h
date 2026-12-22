@@ -418,7 +418,7 @@ Blk *parts_find(void); /* part.c: the partitions of every disk that has a table 
 void nvme_init(void);
 void nvme_shutdown(void); /* the controllers told that the power is about to go */
 
-/* net.c: the network, and rtl8126.c, the one card driven so far */
+/* net.c: the network, and the cards driven so far: rtl8126.c; virtio.c, a virtual machine's */
 typedef struct Nic {
     char name[8];
     uint8_t mac[6];
@@ -426,6 +426,7 @@ typedef struct Nic {
     uint32_t mbps;
     int (*send)(struct Nic *n, const void *frame, size_t len); /* a whole frame without its check sequence, from anywhere: 0, or -1 if it could not go */
     void (*stop)(struct Nic *n);                               /* nothing more in or out */
+    void (*drain)(struct Nic *n);                              /* until what was sent has left our memory, but not for long; null: nothing to wait for */
     void *dev;
 } Nic;
 typedef void (*UdpFn)(void *arg, uint32_t src, uint16_t sport, const uint8_t *data, size_t len); /* in an interrupt */
@@ -448,6 +449,7 @@ int udp_send(uint32_t dst, uint16_t sport, uint16_t dport, const void *data, siz
                                                            until it is known whose the address is; 0, or -1 */
 void netcon_flush(void);                                /* the rest of the log to the network console, now */
 void rtl8126_init(void);
+void virtio_init(void);
 
 /* tcp.c: connections; sock.c: sockets, as Linux's calls see both them and UDP */
 typedef struct Tcp Tcp;

@@ -2,12 +2,13 @@
 
 A micro operating system for our Vesuvius work: a kernel, drivers and loader written from scratch for the machines we
 train on, and for nothing else. No legacy hardware, no general-purpose compromises: x86-64-v3 processors, UEFI, ACPI, PCI
-Express, NVMe with a file system on it, the network card of the first machine with TCP over it, and (to come) the GPUs
+Express, NVMe with a file system on it, the network card of the first machine and that of a virtual one with TCP over them, and (to come) the GPUs
 that nwc and mega need.
 
     microbuild                      # build/esp/EFI/BOOT/BOOTX64.EFI: the loader with the kernel inside, the one file a machine boots
     MCC=../microc/build/stage0/mcc microbuild      # kernel and loader by our own compiler, in build/mcc; goes with everything below
     sh tools/run.sh                 # build it and boot it in QEMU; words after that are the kernel's command line; SMP=8 MEM=6G CPU=...
+    NET=user,hostfwd=tcp::8080-:80 sh tools/run.sh ...   # it is on a network that QEMU makes up; and here its port 80 is this machine's 8080
     sh tools/run.sh init=glibc      # ... and run a program from the initrd once it is up
     ROOT=dir sh tools/run.sh init=/init.sh         # ... with the files under dir added to the initrd
     microemu -smp 4 -initrd build/initrd.tar -append "init=glibc exit" build/kernel.elf   # the same in our own emulator
@@ -20,7 +21,8 @@ that nwc and mega need.
     MICROEMU=... microbuild test //tests:linux     # as root: micros in microemu, its TCP against this machine's Linux, on a good line and a bad one
     MICROEMU=... MICROC=../microc microbuild test //tests:git   # as root: git here, clones from and pushes to this machine's Linux
     llvm-addr2line -f -p -e build/kernel.elf ffffffff80003476 ...   # a panic's backtrace as functions and lines
-    make net MICROS=$PWD            # in microemu's directory: this kernel on the network (QEMU has no such card)
+    make net MICROS=$PWD            # in microemu's directory: this kernel on the network, through the first machine's card (which QEMU does not have)
+    MICROEMU=... MICROC=../microc microbuild test //tests:virtio   # as root: the last three again in QEMU, through a virtual machine's card
 
 `BUILD` says how it is built, `tests/BUILD` has the tests that need root and other checkouts. Settings are environment variables, as
 above. A test's output is in `build/.mb/test/`, and on the terminal if it fails; a pass is never taken from the cache.
@@ -96,7 +98,8 @@ real machine" is how to try, and what it will and will not do to the machine.
   own and the kernel's for them: `time`, `times`, `getrusage`, `wait4`, the CPU clocks.
 - **Terminal:** the serial port, input by interrupt, with the line discipline programs expect through termios: a line
   at a time with editing and echo, or key by key; ^C and ^\ signal the foreground process group.
-- **Network:** a driver for the Realtek RTL8126 (5 Gb/s), and over it Ethernet, ARP, IPv4, ICMP echo both ways, UDP
+- **Network:** drivers for the Realtek RTL8126 (5 Gb/s) and for `virtio-net`, the card of a virtual machine (QEMU, KVM; the form of
+  version 1 and later, over PCI), and over either Ethernet, ARP, IPv4, ICMP echo both ways, UDP
   and TCP; the loopback address, which needs no card. An address from the command line (`ip=192.0.2.5/24
   gw=192.0.2.1`) or, with none given, by DHCP, renewed at half its time. **Names** are looked up by programs, as on Linux: whom to
   ask is in `/etc/resolv.conf`, which leads to `/proc/net/pnp`, and that says what DHCP named or the command line
@@ -216,7 +219,9 @@ tests on all 32 processors, leaves the two drives that are not its test disk as 
 by the value it read out of the DSDT; the power button and the restart work. That is the shape of the machine, not
 the machine: the same tables with real firmware and real silicon behind them are still to come.
 
-The network card is the least certain part. Realtek publishes no description of the RTL8126; the driver does what
+The network card of the first machine is the least certain part. (A virtual machine's is described in the open, and QEMU's own has been driven,
+by itself and against this machine's Linux: `microbuild test //tests:virtio`. Not KVM's in the host's kernel, nor any hoster's; and one that
+carries less than 1500 bytes a datagram is told of in the log and no more.) Realtek publishes no description of the RTL8126; the driver does what
 the drivers written for the card (Linux's r8169, read for what the registers are and in what order the card wants
 them, not copied) show it to need, and it has only run against microemu's model of the card, which was written from
 the same knowledge: the two agree with each other, and neither has met the card. The model keeps the many settings
@@ -268,7 +273,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/entry.S       kernel entry, interrupt stubs, context switch; tramp.S: where the other processors start
     kernel/*.c           main, cpu, trap, apic, time, smp, sched; pmm, vm, kmalloc; acpi, pci, nvme; uart, fbcon, printk;
                          power (off, restart, the button), iommu, report (what the machine is; the pager)
-    kernel/net.c         Ethernet, ARP, IPv4, ICMP, UDP, DHCP and the console over UDP; rtl8126.c: the card
+    kernel/net.c         Ethernet, ARP, IPv4, ICMP, UDP, DHCP and the console over UDP; rtl8126.c, virtio.c: the cards
     kernel/tcp.c         TCP; sock.c: sockets, as Linux's calls see it and UDP
     kernel/proc.c        processes and their threads: clone, exec, exit and wait; image.c: executables, and what of them is shared;
                          sys.c: system calls, and memory's; procfs.c: what is in /proc

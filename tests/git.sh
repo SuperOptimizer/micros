@@ -16,7 +16,7 @@ if [ "$4" ]; then # in a network namespace of its own: LOSS, DIRECTORY
     cp "$t/../initrd.tar" "$t/initrd.tar" && tar --format=ustar --owner=0 --group=0 -C "$t/root" -rf "$t/initrd.tar" etc
     how=; [ "$4" = 0 ] || how="ip=192.0.2.15/24 dns=192.0.2.2"
     "$emu" ${JIT:+-jit} -timeout "${TEST_TIMEOUT:-200}" -net "$t/wire" -initrd "$t/initrd.tar" -machine desk -m 2G -smp 4 \
-        -append "$how init=/git.sh poweroff" "$b/kernel.elf" < /dev/null > "$b/git-$4.log" 2>&1
+        -append "$how init=/git.sh poweroff" "$b/kernel.elf" < /dev/null > "$b/${LOG:+$LOG-}git-$4.log" 2>&1
     kill "$(cat "$t/pid")" $daemon $names $peer
     exit 0
 fi
@@ -53,16 +53,16 @@ done
 wait
 for loss in 0 50; do
     g="git -C $t/$loss/git.git"
-    said() { tr -d '\r' < "$b/git-$loss.log" | grep -aqx "$1"; }
+    said() { tr -d '\r' < "$b/${LOG:+$LOG-}git-$loss.log" | grep -aqx "$1"; }
     ok() { # what each branch must be, there and here, and what curl must have said
         for way in micros secure; do
             new=$($g rev-parse --verify -q $way) && said "git: pushed $way $new on $($g rev-parse HEAD)" && [ "$($g show $way:from-$way)" = $way ] || return 1
         done
         $g fsck --no-progress > /dev/null && said "curl: hello over TLS 0" && said "curl: another's certificate: 60" &&
-            said "curl: an unknown authority: 60" && said "curl: no such name: 6" && said "git: another's certificate: 128" && ! grep -a panic "$b/git-$loss.log"
+            said "curl: an unknown authority: 60" && said "curl: no such name: 6" && said "git: another's certificate: 128" && ! grep -a panic "$b/${LOG:+$LOG-}git-$loss.log"
     }
     if ! ok; then
-        echo "FAIL (one frame in $loss lost, 0: none; the log: $b/git-$loss.log)"
+        echo "FAIL (one frame in $loss lost, 0: none; the log: $b/${LOG:+$LOG-}git-$loss.log)"
         cat "$t/$loss/daemon" "$t/$loss/names"
         exit 1
     fi

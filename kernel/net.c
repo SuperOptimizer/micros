@@ -333,10 +333,10 @@ static void configure(uint32_t ip, uint32_t mask, uint32_t gw, const char *how)
     spin_unlock(&net_lock, f);
     if (same) return;
     int bits = 0;
+    char out[40] = "";
     while (bits < 32 && (mask << bits)) bits++;
-    kprintf("%s: %u.%u.%u.%u/%d", nic->name, IP(ip), bits);
-    if (gw) kprintf(", gateway %u.%u.%u.%u", IP(gw));
-    kprintf(" (%s)\n", how);
+    if (gw) ksnprintf(out, sizeof out, ", gateway %u.%u.%u.%u", IP(gw));
+    kprintf("%s: %u.%u.%u.%u/%d%s (%s)\n", nic->name, IP(ip), bits, out, how);
     arp_send(1, everyone, ip, (const uint8_t[6]){0}); /* said aloud once, so that whoever remembers the address as another card's forgets */
 }
 static void dns_set(const uint32_t *to)
@@ -520,6 +520,7 @@ void netcon_flush(void)
     if (!nc.ip || !nic || !atomic_load(&nc.have_mac)) return;
     if (atomic_exchange(&nc.busy, true) && !atomic_load(&panicking)) return; /* (in a panic its holder is not coming back) */
     for (int i = 0; i < 2048 && netcon_some(false); i++) {}
+    if (nic->drain) nic->drain(nic);
 }
 
 static void ping(void *arg)
@@ -595,6 +596,7 @@ void net_init(void)
     thread_spawn(looper, nullptr, "loopback", -1);
     tcp_init();
     rtl8126_init();
+    virtio_init();
 }
 void net_shutdown(void)
 {
