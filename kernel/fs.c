@@ -363,6 +363,13 @@ static long node_sync(Node *n) /* fsync: a file's contents, a directory's names 
     }
     return r ? r : vol_commit(n->vol);
 }
+static long fitrim(Vol *v, uint64_t arg) /* ioctl(FITRIM), what fstrim calls */
+{
+    uint64_t a[3]; /* start, length, the shortest run */
+    if (copy_in(a, arg, sizeof a)) return -EFAULT;
+    long r = vol_trim(v, a[0], &a[1], a[2]);
+    return r ? r : copy_out(arg, a, sizeof a);
+}
 void fs_sync(void)
 {
     if (vols) disks_sync();
@@ -1279,7 +1286,7 @@ bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
     case 8: *r = sys_lseek(p, a[0], a[1], a[2]); break;
     case 16: /* ioctl */
         if (!(f = fd_get(p, a[0]))) return *r = -EBADF, true;
-        *r = f->ops->ioctl ? f->ops->ioctl(f, a[1], a[2]) : -ENOTTY;
+        *r = a[1] == 0xc0185879 && f->node && f->node->vol ? fitrim(f->node->vol, a[2]) : f->ops->ioctl ? f->ops->ioctl(f, a[1], a[2]) : -ENOTTY;
         file_put(f);
         break;
     case 17: *r = rw(p, a[0], a[1], a[2], false, &a[3]); break; /* pread64 */

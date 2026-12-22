@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """crash.py BUILD_DIR OVMF_DIR [SEED [STEPS [CUTS]]]: the power goes, some hundreds of times.
 
-QEMU writes down every write and every flush its NVMe disk is given (blklogwrites) while tests/glibc/crash.c takes a
+QEMU writes down every write, flush and trim its NVMe disk is given (blklogwrites) while tests/glibc/crash.c takes a
 volume through random steps, each made to last by fsync or sync. Then, at places all along that record, the disk is
 put together as it could be had the power gone there: everything up to the last flush, and of what came after it any
-part, by sectors. Each time the volume must add up (tools/mfs.py, which knows the format and not the kernel's code) and hold
+part, by sectors. What is trimmed is
+filled with noise, as a drive may give back anything from there. Each time the volume must add up (tools/mfs.py, which knows the format and not the kernel's code) and hold
 what every finished step left; the step that was under way may be done, or not, or as far as such a step may be. The
 last few of those disks are given to the kernel, which must find on them what mfs.py finds, and pass its own tests there."""
 import io
@@ -155,8 +156,11 @@ def compare(v, before, after, s):  # None, or what is wrong
     return None
 
 
-def record(path):  # [(kind, sector, data)] of dm-log-writes' format
-    out = []
+NOISE = random.Random(7).randbytes(MIB << 20)
+
+
+def record(path):  # [(kind, sector, data)] of dm-log-writes' format, and which of them are trims
+    out, trims = [], []
     with open(path, "rb") as f:
         b = f.read(SEC)
         magic, version, n, size = struct.unpack_from("<QQQI", b)
@@ -165,9 +169,13 @@ def record(path):  # [(kind, sector, data)] of dm-log-writes' format
         for _ in range(n):
             b = f.read(size)
             sector, count, flags, _ = struct.unpack_from("<QQQQ", b)
-            assert not flags & 4, "a discard"
-            out.append((flags & 1, sector * size, f.read(count * size) if count else b""))
-    return out
+            if flags & 4:  # a trim: these blocks may hold anything from now on (a length is given, and no data)
+                out.append((flags & 1, sector * size, NOISE[: count * size]))
+                trims.append(len(out) - 1)
+                f.seek(-(-f.tell() // size) * size)
+            else:
+                out.append((flags & 1, sector * size, f.read(count * size) if count else b""))
+    return out, trims
 
 
 class Disk:  # a file, as far as mfs.Volume cares: a disk and some other sectors in front of it
@@ -221,10 +229,12 @@ def main(b, ovmf, seed=None, steps=300, cuts=400):
         base = bytearray(f.read())
     open(log, "wb").close()
     status, out = qemu(b, ovmf, ["-drive", "if=none,id=vol,driver=blklogwrites,file.driver=raw,file.file.driver=file,file.file.filename=%s," % img +
-                                 "log.driver=raw,log.file.driver=file,log.file.filename=%s,log-sector-size=512" % log], "init=crash exit", name + ".log")
+                                 "log.driver=raw,log.file.driver=file,log.file.filename=%s,log-sector-size=512,discard=unmap" % log], "init=crash exit trim=0:20", name + ".log")
     if "crash: %d steps done" % steps not in out:
         sys.exit("FAIL: the steps were not done (qemu status %d; the log: %s.log)" % (status, name))
-    writes = record(log)
+    writes, trims = record(log)
+    if len(trims) < steps // 4:
+        sys.exit("FAIL: only %d trims, in %d steps" % (len(trims), steps))
     models = [Model()]
     for s in script:
         m = models[-1].copy()
@@ -274,7 +284,7 @@ def main(b, ovmf, seed=None, steps=300, cuts=400):
                     f.write(kept[-1])
                 sys.exit("FAIL: cut after write %d of %d, %d steps done, then '%s': %s (the disk: %s.bad)" % (cut, len(writes), done, step, bad, name))
             supers.add(v.gen)
-    print("crash: %d steps, %d writes; %d disks as a power cut could leave them, with %d different logs: all of them right" % (steps, len(writes), checked, len(supers)))
+    print("crash: %d steps, %d writes, %d trims; %d disks as a power cut could leave them, with %d different logs: all of them right" % (steps, len(writes) - len(trims), len(trims), checked, len(supers)))
     for i, disk in enumerate(kept):
         v = mfs.Volume(io.BytesIO(disk))
         with open(img, "wb") as f:

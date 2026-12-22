@@ -8,20 +8,20 @@
    that name it are written, and blocks that were given up are given out again only once the records that say so are on the disk.
 
    Volumes are found on every partition and on disks without partitions, by their own mark, and put at /LABEL; nothing
-   else on a disk is touched, and mounting writes nothing. mount=off on the command line leaves them alone. */
+   else on a disk is touched, and mounting writes nothing. mount=off on the command line leaves them alone.
+   trim=SECONDS is how long blocks have been free when the disk is told, trim=off that it is not;
+   trim=SECONDS:MS, for the tests, makes every disk take at least that long for a trim. */
 #include "fs.h"
 #include "mfs.h"
 
 #define GROUP 32768u /* blocks whose bits fill a page */
 typedef struct {
     uint64_t *bits; /* 1: somebody's; null: all free */
+    uint64_t *stale; /* 1: free, and the disk has not been told; null: none. What is given out before it was is not in it any more */
     uint32_t nfree, most; /* most: no run of free blocks inside it is longer */
 } Group;
 typedef struct {
-    uint64_t start, count;
-} Run;
-typedef struct {
-    Run *a;
+    BlkRun *a;
     uint32_t n, cap;
 } Runs;
 typedef struct {
@@ -41,8 +41,18 @@ typedef struct VolPrivate {
     bool freeing; /* and there are some that a vol_commit under way is about to free */
     Group *g;
     uint64_t cursor;
+    bool tell;      /* the disk is to be told of what becomes free */
+    uint32_t unit;  /* in pieces of so many blocks */
+    uint32_t held;  /* free blocks that the disk is being told of just now, which nobody can have until it has answered */
+    Mutex trimming; /* held as long as there are any; before `lock` */
 } VolPrivate;
 Vol *vols;
+static struct {
+    Spin lock;
+    WaitQ wait;
+    bool work;
+    uint64_t delay, slow;
+} trimmer;
 
 static bool runs_add(Runs *r, uint64_t start, uint64_t count, bool join)
 {
@@ -52,12 +62,12 @@ static bool runs_add(Runs *r, uint64_t start, uint64_t count, bool join)
     }
     if (r->n == r->cap) {
         uint32_t c = MAX(2 * r->cap, 16);
-        Run *a = kmalloc(c * sizeof *a);
+        BlkRun *a = kmalloc(c * sizeof *a);
         if (!a) return false;
         if (r->n) memcpy(a, r->a, r->n * sizeof *a);
         kfree(r->a), r->a = a, r->cap = c;
     }
-    r->a[r->n++] = (Run){start, count};
+    r->a[r->n++] = (BlkRun){start, count};
     return true;
 }
 static void failed(Vol *v, const char *why)
@@ -76,27 +86,41 @@ static uint32_t next_bit(const uint64_t *bits, uint32_t from, bool set) /* the f
     }
     return GROUP;
 }
+static bool put_bits(uint64_t *bits, uint32_t from, uint32_t n, bool set) /* false: some of them were so already */
+{
+    bool ok = true;
+    for (uint32_t i = from, k; i < from + n; i += k) {
+        k = MIN(64 - i % 64, from + n - i);
+        uint64_t m = (k == 64 ? ~0ull : (1ull << k) - 1) << i % 64;
+        if (set ? bits[i / 64] & m : ~bits[i / 64] & m) ok = false;
+        set ? (bits[i / 64] |= m) : (bits[i / 64] &= ~m);
+    }
+    return ok;
+}
+static uint64_t *new_bits(void)
+{
+    uint64_t pa = page_zalloc(0);
+    return pa ? P2V(pa) : nullptr;
+}
 static bool mark(Vol *v, uint64_t at, uint64_t count, bool used) /* false: some of them were so already */
 {
     bool ok = true;
     while (count) {
         Group *g = &v->p->g[at / GROUP];
         uint32_t o = at % GROUP, n = (uint32_t)MIN(count, GROUP - o);
-        if (!g->bits) {
-            uint64_t pa = page_zalloc(0);
-            if (!pa) return failed(v, "no memory for its map of blocks"), false;
-            g->bits = P2V(pa);
-        }
-        for (uint32_t i = o; i < o + n;) {
-            uint32_t k = MIN(64 - i % 64, o + n - i);
-            uint64_t m = (k == 64 ? ~0ull : (1ull << k) - 1) << i % 64;
-            if (used ? g->bits[i / 64] & m : ~g->bits[i / 64] & m) ok = false;
-            used ? (g->bits[i / 64] |= m) : (g->bits[i / 64] &= ~m);
-            i += k;
-        }
+        if (!g->bits && !(g->bits = new_bits())) return failed(v, "no memory for its map of blocks"), false;
+        ok &= put_bits(g->bits, o, n, used);
+        if (!used && v->p->tell && !g->stale) g->stale = new_bits(); /* (no memory: it is not told, then) */
+        if (g->stale) put_bits(g->stale, o, n, !used);
         if (used) g->nfree -= n, atomic_fetch_sub(&v->nfree, n);
         else g->nfree += n, g->most = GROUP, atomic_fetch_add(&v->nfree, n);
         at += n, count -= n;
+    }
+    if (!used && v->p->tell) {
+        uint64_t f = spin_lock(&trimmer.lock);
+        trimmer.work = true;
+        wq_wake(&trimmer.wait, 1);
+        spin_unlock(&trimmer.lock, f);
     }
     return ok;
 }
@@ -115,6 +139,7 @@ uint64_t vol_alloc(Vol *v, uint64_t goal, uint64_t want, uint64_t *got)
 {
     VolPrivate *p = v->p;
     uint64_t at = 0, ng = (v->nblocks + GROUP - 1) / GROUP;
+again:
     if (goal && goal < v->nblocks && (*got = free_from(v, goal, want))) at = goal;
     if (!at && p->cursor < v->nblocks && (*got = free_from(v, p->cursor, want)) == want) at = p->cursor;
     for (uint64_t i = 0, need = MIN(want, GROUP); !at && i < ng; i++) { /* the first run that is long enough, from where the last one was */
@@ -130,6 +155,12 @@ uint64_t vol_alloc(Vol *v, uint64_t goal, uint64_t want, uint64_t *got)
         }
         if (!at) g->most = most;
         else *got = free_from(v, at, want);
+    }
+    if (!at && p->held) { /* there will be more in a moment */
+        mutex_unlock(&v->lock);
+        mutex_lock(&p->trimming), mutex_unlock(&p->trimming);
+        mutex_lock(&v->lock);
+        goto again;
     }
     if (!at) { /* there is none: the longest there is */
         Group *best = nullptr;
@@ -158,6 +189,105 @@ bool vol_frees(Vol *v)
     bool r = v->p->frees.n || v->p->freeing;
     mutex_unlock(&v->lock);
     return r;
+}
+
+/* ---- telling the disk what is free ----
+
+   A drive that knows which blocks hold nothing has more room to work in. What becomes free is marked stale, and told of some seconds later, by
+   when much of it lies together, and some has been given out again and is none of the drive's business. A block becomes free only when the disk
+   has the change that says so, so no start after a power cut ever finds one that it needs trimmed. While the drive is at it the blocks are
+   nobody's to have: what is written to one before the trim is done could be lost with what was there before. */
+
+/* Runs of stale blocks (all: of free ones) in group k from *at to end, taken: how many. A stale one is told of with the free ones round it, as
+   far as the drive's unit goes; if some of the unit is in use it stays stale until that is free as well. */
+static uint32_t gather(Vol *v, uint64_t k, uint32_t *at, uint32_t end, uint64_t least, bool all, BlkRun *runs)
+{
+    VolPrivate *p = v->p;
+    Group *g = &p->g[k];
+    uint32_t n = 0, unit = p->unit, a = *at;
+    if ((!all && !g->stale) || (!g->bits && !(g->bits = new_bits()))) a = end;
+    while (n < BLK_RUNS && a < end && (a = all ? next_bit(g->bits, a, false) : next_bit(g->stale, a, true)) < end) {
+        uint32_t e = MIN(all ? next_bit(g->bits, a, true) : next_bit(g->stale, a, false), end);
+        uint32_t lo = UP(a, unit), hi = DOWN(e, unit);
+        if (!all && next_bit(g->bits, DOWN(a, unit), true) >= a) lo = DOWN(a, unit);
+        if (!all && next_bit(g->bits, e, true) >= UP(e, unit)) hi = UP(e, unit);
+        if (hi > lo && hi - lo >= least) {
+            put_bits(g->bits, lo, hi - lo, true), g->nfree -= hi - lo, p->held += hi - lo;
+            if (g->stale) put_bits(g->stale, lo, hi - lo, false);
+            runs[n++] = (BlkRun){k * GROUP + lo, hi - lo};
+        }
+        a = MAX(e, hi);
+    }
+    *at = a;
+    return n;
+}
+static void give_back(Vol *v, uint64_t k, const BlkRun *runs, uint32_t n)
+{
+    Group *g = &v->p->g[k];
+    for (uint32_t i = 0; i < n; i++) put_bits(g->bits, (uint32_t)(runs[i].start % GROUP), (uint32_t)runs[i].count, false), g->nfree += (uint32_t)runs[i].count;
+    if (n) g->most = GROUP;
+    if (g->bits && g->nfree == GROUP) page_free(V2P(g->bits), 0), g->bits = nullptr;
+    if (g->stale && next_bit(g->stale, 0, true) == GROUP) page_free(V2P(g->stale), 0), g->stale = nullptr;
+}
+/* Blocks [from, to): how many the disk has been told are free. least: shorter runs are not worth it. all: also those it may know of. */
+static long trim(Vol *v, uint64_t from, uint64_t to, uint64_t least, bool all)
+{
+    VolPrivate *p = v->p;
+    uint64_t per = PAGE / v->b->block_size;
+    BlkRun *runs = kmalloc(2 * BLK_RUNS * sizeof *runs), *lbas = runs + BLK_RUNS;
+    if (!runs) return -ENOMEM;
+    long told = 0, r = 0;
+    for (uint64_t k = from / GROUP; k * GROUP < to && !r; k++) {
+        uint32_t end = (uint32_t)MIN(to - k * GROUP, GROUP), n;
+        for (uint32_t at = k == from / GROUP ? (uint32_t)(from % GROUP) : 0; at < end && !r;) {
+            mutex_lock(&p->trimming), mutex_lock(&v->lock);
+            n = atomic_load(&v->failed) ? r = -EIO, 0 : gather(v, k, &at, end, least, all, runs);
+            mutex_unlock(&v->lock);
+            for (uint32_t i = 0; i < n; i++) lbas[i] = (BlkRun){runs[i].start * per, runs[i].count * per};
+            if (n && trimmer.slow) thread_sleep(trimmer.slow);
+            int e = n ? v->b->trim(v->b, lbas, n) : 0;
+            mutex_lock(&v->lock);
+            if (e == -2) failed(v, "a trim was not answered"), atomic_fetch_sub(&v->nfree, p->held); /* it may do it yet, and to whoever had them by then */
+            else if (!r) give_back(v, k, runs, n);
+            if (e == -1 && p->tell) p->tell = false, kprintf("%s: the disk refused a trim: it is not told any more what is free\n", v->name);
+            if (e) r = -EIO;
+            else told += p->held;
+            p->held = 0;
+            mutex_unlock(&v->lock), mutex_unlock(&p->trimming);
+            if (all && (atomic_load(&this_cpu()->cur->attention) & (ATT_SIG | ATT_KILL))) r = r ? r : -ERESTART;
+        }
+    }
+    kfree(runs);
+    return r ? r : told;
+}
+void vols_trim(void)
+{
+    for (Vol *v = vols; v; v = v->next)
+        if (v->p->tell) trim(v, 0, v->nblocks, 1, false);
+}
+static void trims(void *)
+{
+    for (;;) {
+        uint64_t f = spin_lock(&trimmer.lock);
+        while (!trimmer.work) wq_sleep(&trimmer.wait, &trimmer.lock);
+        spin_unlock(&trimmer.lock, f);
+        if (trimmer.delay) thread_sleep(trimmer.delay);
+        f = spin_lock(&trimmer.lock);
+        trimmer.work = false;
+        spin_unlock(&trimmer.lock, f);
+        vols_trim();
+    }
+}
+long vol_trim(Vol *v, uint64_t start, uint64_t *len, uint64_t least) /* FITRIM */
+{
+    uint64_t size = v->nblocks * PAGE;
+    if (!v->b->trim) return -EOPNOTSUPP;
+    if (start >= size || *len < PAGE) return -EINVAL;
+    long r = vol_commit(v); /* what has just been removed is meant as well */
+    if (!r) r = trim(v, UP(start, PAGE) / PAGE, (start + MIN(*len, size - start)) / PAGE, UP(MIN(least, size), PAGE) / PAGE, true);
+    if (r < 0) return r;
+    *len = (uint64_t)r * PAGE;
+    return 0;
 }
 
 /* ---- where a file's blocks are ---- */
@@ -661,6 +791,18 @@ static void mount(Blk *b, uint64_t dev)
         return;
     }
     v->margin = MIN(v->nblocks / 16, 16384);
+    p->unit = MIN(MAX((uint32_t)((uint64_t)b->trim_unit * b->block_size / PAGE), 1), GROUP);
+    const char *t = cmdline_get("trim");
+    uint64_t wait[2] = {0, 0};
+    for (const char *c = t, *colon = nullptr; c && ((*c >= '0' && *c <= '9') || (*c == ':' && !colon)); c++)
+        if (*c == ':') colon = c;
+        else wait[!!colon] = wait[!!colon] * 10 + (uint64_t)(*c - '0');
+    trimmer.slow = wait[1] * 1000000;
+    if (b->trim && !(t && !strcmp(t, "off"))) {
+        static bool on;
+        trimmer.delay = (t ? wait[0] : 10) * 1000000000, p->tell = true;
+        if (!on) on = true, thread_spawn(trims, nullptr, "trim", -1);
+    }
     v->loading = false;
     char other[NAME_MAX + 1], label[32];
     strlcpy(label, p->super.label, sizeof label);

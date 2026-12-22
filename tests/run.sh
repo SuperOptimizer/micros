@@ -8,7 +8,8 @@
 # files on it. With `test=panic` the kernel faults on purpose: status 3 and a report with a backtrace are the pass.
 esp=$1 b=$2 vol=$2/testvol.img tools=$(dirname "$0")/../tools
 mfs="python3 $tools/mfs.py"
-$mfs image "$vol" 160 --label test > /dev/null && $mfs put "$vol" "$tools/../tests/root/etc" / > /dev/null || exit 1
+$mfs image "$vol" 300 --label test > /dev/null && $mfs put "$vol" "$tools/../tests/root/etc" / > /dev/null || exit 1
+# (300 MiB: more than two of the 128 MiB pieces the kernel keeps account of, so that one of them has never been touched when the first trims come.)
 boot() { # NAME CMDLINE [WHEN KEYS]...: the log, firmware's screen controls out, into $b/NAME.log; the status in $status.
          # Each KEYS is typed at the serial port once the log says WHEN. The port is a pipe we hold open, so it never ends.
     name=$1 cmdline=$2
@@ -35,7 +36,8 @@ boot() { # NAME CMDLINE [WHEN KEYS]...: the log, firmware's screen controls out,
 }
 said() { grep -aq "^$1" "$b/test.log"; }           # a program
 ksaid() { grep -aq "^\\[[ 0-9.]*\\] $1" "$b/test.log"; } # the kernel, which says when
-boot test "test tty $TEST_CMDLINE" 'tty: type a line' 'hello micros\n' 'tty: type keys' 'abc' 'signals: type ^C' '\003'
+# What becomes free is trimmed at once this time, by a disk that takes 5 ms for it: what is written there next has to wait for that.
+boot test "test tty trim=0:5 $TEST_CMDLINE" 'tty: type a line' 'hello micros\n' 'tty: type keys' 'abc' 'signals: type ^C' '\003'
 grep -a -e '\] test' -e '^glibc' -e '^files' -e '^procs: [oF]' -e '^threads' -e '^signals: [oF]' -e '^net: [oF]' -e '^tty: ok' -e 'panic' -e 'backtrace' -A6 "$b/test.log" |
     grep -av '\] proc \|^sys: \|^--' | tail -n 40
 if [ "$status" -ne 1 ] || ! ksaid 'tests: all passed$' || ! ksaid 'test: nvme0n1 ok (the test disk: written and read back' || ! said 'glibc: hello from glibc, 2 arguments, PATH=/bin:/usr/bin, sum 2088960, sqrt 21097.456, ' ||
@@ -54,6 +56,10 @@ rm -rf "$b/back"
 if [ "$status" -ne 1 ] || ! grep -aq '^disk: ok, all as it was left' "$b/disk.log" || ! $mfs check "$vol" || ! $mfs get "$vol" / "$b/back" ||
     ! diff -r "$(dirname "$0")/../kernel" "$b/back/kernel" || [ "$(ls "$b/back" | tr '\n' ' ')" != "etc host.txt kernel " ]; then
     echo "FAIL: the disk after a restart (qemu status $status; the log: $b/disk.log)"
+    exit 1
+fi
+if ! grep -aq '^disk: trimmed, 29[0-9] of 298' "$b/disk.log" || [ "$(du -k "$vol" | cut -f1)" -gt 8192 ]; then
+    echo "FAIL: nearly all of the volume is free, and its image has $(du -k "$vol" | cut -f1) KiB: the disk was not told, or not of all (the log: $b/disk.log)"
     exit 1
 fi
 boot panic "test=panic $TEST_CMDLINE"

@@ -36,6 +36,8 @@ typedef struct {
     volatile uint8_t *regs;
     Queue admin, **io; /* I/O queue i is processor i's, and that of those `nio` further on */
     uint32_t nio, stride;
+    uint32_t trim_runs, trim_most; /* how many runs of blocks a command to forget them may name (0: it has no such command), and how long one may be */
+    uint64_t trim_sum;             /* and all of them together */
     bool cached;     /* it keeps writes in memory that forgets, until told to flush */
     bool poll, lost; /* lost: an interrupt has gone missing before */
     int index;
@@ -55,7 +57,7 @@ static int nctrls;
 enum { NO_ANSWER = 0xffff };
 static void ended(BlkIo *io);
 
-enum { CAP = 0, CC = 0x14, CSTS = 0x1c, AQA = 0x24, ASQ = 0x28, ACQ = 0x30, BELLS = 0x1000 };
+enum { CAP = 0, VS = 8, CC = 0x14, CSTS = 0x1c, AQA = 0x24, ASQ = 0x28, ACQ = 0x30, BELLS = 0x1000 };
 static uint32_t r32(Nvme *n, unsigned off) { return *(volatile uint32_t *)(n->regs + off); }
 static uint64_t r64(Nvme *n, unsigned off) { return *(volatile uint64_t *)(n->regs + off); }
 static void w32(Nvme *n, unsigned off, uint32_t v) { *(volatile uint32_t *)(n->regs + off) = v; }
@@ -187,7 +189,7 @@ static void room(Nvme *n, Queue *q, bool sleep) /* until there is a slot */
         if (sleep) wq_sleep(&q->full, &q->lock);
         else pause(n, q);
 }
-/* Until all of io's commands are done: 0, or -1 with the controller's status printed. */
+/* Until all of io's commands are done: 0; -1 with the controller's status printed; -2: it does not answer, and may yet do what it was asked. */
 static int await(Nvme *n, Queue *q, BlkIo *io, uint64_t f, const char *what)
 {
     bool sleep = sleepy(n, f);
@@ -196,8 +198,8 @@ static int await(Nvme *n, Queue *q, BlkIo *io, uint64_t f, const char *what)
         if (sleep) wq_sleep(&io->wait, &q->lock);
         else pause(n, q);
     spin_unlock(&q->lock, f);
-    if (io->status && io->status != NO_ANSWER) kprintf("nvme%d: %s failed, status %x\n", n->index, what, io->status);
-    return io->status ? -1 : 0;
+    if (io->status && io->status != NO_ANSWER && what) kprintf("nvme%d: %s failed, status %x\n", n->index, what, io->status);
+    return !io->status ? 0 : io->status == NO_ANSWER ? -2 : -1;
 }
 static int submit(Nvme *n, Queue *q, Cmd *c, uint32_t *result, const char *what)
 {
@@ -289,6 +291,33 @@ static int flush(Blk *b)
     Cmd c = {.nsid = ns->nsid};
     return ns->n->cached ? submit(ns->n, mine(ns->n), &c, nullptr, "a flush") : 0;
 }
+/* Dataset management, deallocate. A run longer than the controller takes is several. */
+static int trim(Blk *b, const BlkRun *r, uint32_t n)
+{
+    Ns *ns = b->dev;
+    Nvme *c = ns->n;
+    struct {
+        uint32_t attr, count;
+        uint64_t lba;
+    } *d;
+    static_assert(BLK_RUNS * sizeof *d <= PAGE);
+    for (uint32_t i = 0; i < n; i++)
+        if (r[i].count > b->nblocks || r[i].start > b->nblocks - r[i].count) return -1;
+    uint64_t pa = page_alloc(0), done = 0; /* done: of r[0] */
+    int e = pa ? 0 : -1;
+    for (d = P2V(pa); n && !e;) {
+        uint32_t k = 0;
+        for (uint64_t sum = 0, some; n && k < c->trim_runs && sum < c->trim_sum; sum += some) {
+            some = MIN(r->count - done, MIN(c->trim_most, c->trim_sum - sum));
+            if (some) d[k].attr = 0, d[k].count = (uint32_t)some, d[k++].lba = r->start + done;
+            if ((done += some) == r->count) r++, n--, done = 0;
+        }
+        Cmd cmd = {.opc = 9, .nsid = ns->nsid, .prp1 = pa, .cdw10 = k - 1, .cdw11 = 4};
+        if (k) e = submit(c, mine(c), &cmd, nullptr, "a trim");
+    }
+    if (pa && e != -2) page_free(pa, 0); /* (it may still read the list if it has not answered) */
+    return e;
+}
 
 static bool wait_ready(Nvme *n, uint32_t want, uint64_t ms)
 {
@@ -329,7 +358,7 @@ static uint32_t queues_make(Nvme *n, uint32_t want)
     }
     return n->nio;
 }
-static void trim(char *s, const uint8_t *src, int n)
+static void tidy(char *s, const uint8_t *src, int n)
 {
     while (n && src[n - 1] == ' ') n--;
     memcpy(s, src, (size_t)n);
@@ -358,9 +387,13 @@ static void namespace(Nvme *n, uint32_t nsid, uint64_t max_bytes, uint8_t *id, c
     ksnprintf(ns->blk.name, sizeof ns->blk.name, "nvme%dn%u", n->index, nsid);
     ns->blk.nblocks = nblocks, ns->blk.block_size = 1u << shift, ns->blk.rw = rw, ns->blk.pages = rw_pages, ns->blk.begin = begin,
     ns->blk.flush = flush, ns->blk.dev = ns;
+    if (n->trim_runs) {
+        uint32_t unit = id[24] & 1 << 4 ? MAX(id[68] | (uint32_t)id[69] << 8, id[70] | (uint32_t)id[71] << 8) + 1 : 1; /* its preferred granularity and alignment, if it has any */
+        ns->blk.trim = trim, ns->blk.trim_unit = unit & (unit - 1) ? 1 : unit;
+    }
     *blks_tail = &ns->blk, blks_tail = &ns->blk.next;
-    kprintf("%s: %s (%s), %lu MiB, %u-byte blocks, %u queue%s, %s\n", ns->blk.name, model, serial, nblocks << shift >> 20, ns->blk.block_size,
-            n->nio, n->nio == 1 ? "" : "s", n->poll ? "polled" : "MSI-X");
+    kprintf("%s: %s (%s), %lu MiB, %u-byte blocks, %u queue%s, %s%s\n", ns->blk.name, model, serial, nblocks << shift >> 20, ns->blk.block_size,
+            n->nio, n->nio == 1 ? "" : "s", n->poll ? "polled" : "MSI-X", n->trim_runs ? ", trim" : "");
 }
 
 static void attach(PciDev *d, int index)
@@ -404,9 +437,22 @@ static void attach(PciDev *d, int index)
     char model[41], serial[21];
     Cmd c = {.opc = 6, .prp1 = V2P(id), .cdw10 = 1}; /* identify: the controller */
     if (submit(n, &n->admin, &c, nullptr, "looking at the controller")) return;
-    trim(model, id + 24, 40), trim(serial, id + 4, 20);
+    tidy(model, id + 24, 40), tidy(serial, id + 4, 20);
     n->cached = id[525] & 1;
+    if (id[520] & 1 << 2) n->trim_runs = BLK_RUNS, n->trim_most = ~0u, n->trim_sum = ~0ull;
     uint64_t max_bytes = id[77] ? PAGE << ((cap >> 48 & 0xf) + id[77]) : ~0ull;
+    if (n->trim_runs && r32(n, VS) >= 2 << 16) { /* it may have limits to that, and would have to say so. One that does not know the question has none */
+        c = (Cmd){.opc = 6, .prp1 = V2P(id), .cdw10 = 6}; /* identify: the controller, for the commands on blocks */
+        memset(id, 0, PAGE);
+        if (!submit(n, &n->admin, &c, nullptr, nullptr)) {
+            uint32_t most;
+            uint64_t sum;
+            memcpy(&most, id + 4, 4), memcpy(&sum, id + 8, 8);
+            if (id[3]) n->trim_runs = id[3];
+            if (most) n->trim_most = most;
+            if (sum) n->trim_sum = sum;
+        }
+    }
     if (!queues_make(n, want)) return;
 
     uint32_t *list = P2V(page_zalloc(0)), nsids[MAX_NS], nns = 0;

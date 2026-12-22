@@ -404,6 +404,10 @@ typedef struct BlkIo { /* a request under way */
     uint16_t status; /* 0: it went well */
     WaitQ wait;      /* the driver's */
 } BlkIo;
+typedef struct {
+    uint64_t start, count;
+} BlkRun;
+enum { BLK_RUNS = 256 };
 typedef struct Blk {
     char name[16];
     uint64_t nblocks;
@@ -412,6 +416,9 @@ typedef struct Blk {
     int (*pages)(struct Blk *b, uint64_t lba, const uint64_t *pa, uint32_t n, bool write); /* n whole pages of memory, wherever each is; the list lies inside one page */
     bool (*begin)(struct Blk *b, uint64_t lba, const uint64_t *pa, uint32_t n, BlkIo *io); /* the same, to read, without waiting: io->done is told. false: not now, and nothing was begun */
     int (*flush)(struct Blk *b); /* what has been written stays written if the power goes */
+    int (*trim)(struct Blk *b, const BlkRun *r, uint32_t n); /* what is in these runs of blocks, BLK_RUNS at most, is wanted by nobody, and what is read there
+                                    from now on may be anything. 0; -1: the disk would not; -2: it has not answered, and may do it yet. null: it knows nothing of this */
+    uint32_t trim_unit; /* what it can forget is so many blocks at a time (a power of two), from a multiple of that on; less has no effect */
     void *dev;
     struct Blk *next;
 } Blk;

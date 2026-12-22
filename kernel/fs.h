@@ -96,6 +96,8 @@ extern Vol *vols;
 void vols_mount(void);
 long vol_commit(Vol *v); /* all that was logged is on the disk when it returns, with the data it speaks of */
 bool vol_check(Vol *v);  /* everything written; does what is free add up to all that is nobody's? */
+void vols_trim(void);     /* the disks are told now of what has become free */
+long vol_trim(Vol *v, uint64_t start, uint64_t *len, uint64_t least); /* and of all that is free in *len bytes from start on, in runs of `least` or more: how many */
 bool vol_frees(Vol *v);  /* blocks are about to become free: vol_commit would do it */
 uint64_t vol_alloc(Vol *v, uint64_t goal, uint64_t want, uint64_t *got); /* lock held: a run of up to `want` free blocks, at goal if it can be; 0: none */
 void vol_node(Vol *v, Node *n);      /* a new one of v's */

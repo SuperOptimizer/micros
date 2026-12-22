@@ -88,7 +88,10 @@ real machine" is how to try, and what it will and will not do to the machine.
   of it, up to 4 MiB, for any number of readers of one file at once. A program that opens a file with `O_DIRECT`
   has what it reads put into its own memory by the drive, past the cache and with no copy, where place and memory are aligned to 4 KiB
   (the rest comes through the cache, as all writes go); what the cache has is taken from there, so it never reads what is out of
-  date. A disk that fails to write is not written to again, and programs get `EIO`. `tools/mfs.py` makes volumes
+  date. A disk that fails to write is not written to again, and programs get `EIO`.
+  An SSD is told what is free (TRIM): some ten seconds after a file is gone, in the background, and before the kernel turns the
+  machine off. `trim=SECONDS` is another time, `trim=off` never; `fstrim`'s call (`FITRIM`) tells it of everything that is free, as after
+  many starts, or on a volume made on Linux. `tools/mfs.py` makes volumes
   on Linux, checks them and copies files in and out.
 - **Files in memory:** a tree filled from the initrd (a tar archive inside the loader, read in place until a file is
   written): directories, symbolic and hard links, rename, truncate, stat, the `*at` calls; descriptors with dup, fcntl
@@ -250,11 +253,13 @@ console, a panic's report arriving, frames that must be ignored being ignored, a
 the other machine, and (but for that last) the same with the card's interrupts taken away.
 
 The file system has met emulated disks only. What a power cut can do to it is tried by `microbuild test :crashtest`: QEMU writes
-down every write and flush while a program takes a small volume through hundreds of steps, and at places all along that
-record the disk is put together as it could have been left, with any part of what was not yet flushed; `tools/mfs.py`,
+down every write, flush and trim while a program takes a small volume through hundreds of steps, and at places all along that
+record the disk is put together as it could have been left, with any part of what was not yet flushed, and noise wherever it was trimmed; `tools/mfs.py`,
 which shares no code with the kernel, must find there exactly what the finished steps left. (A kernel with any one of
-its flushes taken out, or that gives freed blocks out too early, fails it.) That believes a drive that says it has flushed, and that
-a drive's sectors are old or new. Damage to a volume's log is noticed by checksum, and the volume is then left alone, except that a
+its flushes taken out, or that gives freed blocks out too early, or trims them before the change that frees them is on the disk
+or while they are being given out again, fails it.) That believes a drive that says it has flushed, and that
+a drive's sectors are old or new. Of trims only QEMU's drive has seen any (a volume's image is then as small as what is in it), so whether
+they make a real one any faster, or for a moment slower, is not known. Damage to a volume's log is noticed by checksum, and the volume is then left alone, except that a
 bad block at the log's very end cannot be told from a power cut; one of the two super blocks can be lost. Files' data has
 no checksum. How fast it is has not been measured where it would mean something: only in QEMU without KVM, on a disk made to take
 2 ms for every request, where reading ahead and many commands at once made one reader six times as fast (45 to 282 MiB/s) and one
@@ -331,6 +336,6 @@ GPUs, xHCI controllers with no keyboard on them, a serial header. So, in order:
 2. Network, the rest of it: the card on the real machine, and whether it does checksums and segments well enough to be
    asked to always; TCP at speed, what is left of it (a queue per processor, no copy at all on the way out); TLS 1.3 for our tools.
 3. Storage at speed, the rest of it: writing past the cache, a host memory
-   buffer for drives without memory of their own; TRIM; making and unmounting volumes from within.
+   buffer for drives without memory of their own; making and unmounting volumes from within.
 4. GPUs: PCI passthrough of BARs, DMA memory and interrupts to the process that runs nvrm.
 5. xHCI and a keyboard; the power button by interrupt.

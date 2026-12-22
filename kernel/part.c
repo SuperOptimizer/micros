@@ -40,11 +40,23 @@ static int flush(Blk *b)
     Part *p = b->dev;
     return p->of->flush(p->of);
 }
+static int trim(Blk *b, const BlkRun *r, uint32_t n)
+{
+    Part *p = b->dev;
+    BlkRun *a = kmalloc(MAX(n, 1) * sizeof *a);
+    if (!a) return -1;
+    int bad = 0;
+    for (uint32_t i = 0; i < n; i++) bad |= r[i].count > b->nblocks || r[i].start > b->nblocks - r[i].count, a[i] = (BlkRun){p->start + r[i].start, r[i].count};
+    int e = bad ? -1 : p->of->trim(p->of, a, n);
+    kfree(a);
+    return e;
+}
 static Blk **add(Blk **tail, Blk *of, int index, uint64_t start, uint64_t n) /* index 0: all of it */
 {
     Part *p = kzalloc(sizeof *p);
     if (!p) return tail;
     p->blk = (Blk){.nblocks = n, .block_size = of->block_size, .rw = rw, .pages = pages, .begin = begin, .flush = flush, .dev = p}, p->of = of, p->start = start;
+    if (of->trim) p->blk.trim = trim, p->blk.trim_unit = start ? (uint32_t)MIN(of->trim_unit, start & -start) : of->trim_unit; /* (where it starts between two units there is only a smaller one) */
     ksnprintf(p->blk.name, sizeof p->blk.name, index ? "%sp%d" : "%s", of->name, index);
     return *tail = &p->blk, &p->blk.next;
 }

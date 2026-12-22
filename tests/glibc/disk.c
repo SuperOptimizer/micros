@@ -12,12 +12,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#define FITRIM 0xc0185879ul /* linux/fs.h's */
 #ifndef O_DIRECT
 #define O_DIRECT 040000
 #endif
@@ -509,12 +511,47 @@ static void full(void) /* until there is no more; what is there stays right, and
     CHECK(space() + 20480 > before);
 }
 
+/* What fstrim does: the disk is told of all that is free. Bytes, or -1 */
+static int64_t trim(int fd, uint64_t from, uint64_t len, uint64_t least)
+{
+    uint64_t a[3] = {from, len, least};
+    return ioctl(fd, FITRIM, a) ? -1 : (int64_t)a[1];
+}
+static void trims(void)
+{
+    struct statvfs s;
+    int fd = open(".", O_RDONLY);
+    CHECK(fd >= 0);
+    sync();
+    int64_t all = trim(fd, 0, ~0ull, 0);
+    if (all < 0 && errno == EOPNOTSUPP) printf("disk: it has no use for trims\n"); /* (a disk need not) */
+    else {
+        CHECK(!statvfs(".", &s));
+        int64_t size = (int64_t)(s.f_blocks * s.f_frsize), left = (int64_t)(s.f_bfree * s.f_frsize);
+        CHECK(all > left - (4 << 20) && all <= left + (1 << 20)); /* (what is free in pieces smaller than the disk's unit is not told) */
+        CHECK(trim(fd, (uint64_t)size, 1 << 20, 0) == -1 && errno == EINVAL && trim(fd, 0, 100, 0) == -1 && errno == EINVAL);
+        CHECK(trim(fd, 0, ~0ull, (uint64_t)size) == 0); /* no run is that long */
+        int64_t a = trim(fd, 0, (uint64_t)size / 3 + 1000, 0), b = trim(fd, (uint64_t)size / 3 + 1000, ~0ull, 0); /* (the block that this cuts is in neither) */
+        CHECK(a >= 0 && a <= size / 3 + 1000 && b >= 0 && a + b <= all + (1 << 20) && a + b >= all - (2 << 20));
+        printf("disk: trimmed, %lld of %lld MiB\n", (long long)all >> 20, (long long)size >> 20);
+    }
+    CHECK(!close(fd));
+}
+
 /* The disk is nearly full, and a file that needs most of what is left is made and removed again and again: there is always room for the next
-   one, also when what the last one had is just being given back, by a thread that does nothing but sync. */
+   one, also when what the last one had is just being given back, or the disk is being told that it is free, by threads that do nothing but that. */
 static void *syncing(void *arg)
 {
     (void)arg;
     while (flowing) sync();
+    return NULL;
+}
+static void *trimming(void *arg)
+{
+    (void)arg;
+    int fd = open(".", O_RDONLY);
+    while (flowing && trim(fd, 0, ~0ull, 0) >= 0) {}
+    close(fd);
     return NULL;
 }
 static void room(void)
@@ -523,20 +560,20 @@ static void room(void)
     int most = open("most", O_RDWR | O_CREAT | O_EXCL, 0600);
     uint64_t size = 0;
     ssize_t r;
-    pthread_t t;
+    pthread_t t, u;
     CHECK(most >= 0);
     while ((r = write(most, buf, BUF)) > 0) size += (uint64_t)r;
     CHECK(r == -1 && errno == ENOSPC && size > ROOM && !ftruncate(most, (off_t)size - ROOM));
     sync();
     flowing = 1;
-    CHECK(!pthread_create(&t, NULL, syncing, NULL));
+    CHECK(!pthread_create(&t, NULL, syncing, NULL) && !pthread_create(&u, NULL, trimming, NULL));
     for (int i = 0; i < 40 && !failed; i++) {
         int fd = open("one", O_WRONLY | O_CREAT | O_EXCL, 0600);
         for (uint64_t at = 0; at < ONE; at += BUF) CHECK(write(fd, buf, BUF) == BUF);
         CHECK(fd >= 0 && !close(fd) && !unlink("one"));
     }
     flowing = 0;
-    CHECK(!pthread_join(t, NULL) && !close(most) && !unlink("most"));
+    CHECK(!pthread_join(t, NULL) && !pthread_join(u, NULL) && !close(most) && !unlink("most"));
     sync();
 }
 
@@ -563,8 +600,7 @@ int main(int argc, char **argv)
             CHECK((fd = open(name, O_RDONLY)) >= 0 && read(fd, buf, BUF) == (ssize_t)n && same(buf, 0, n, ROUNDS - 1) && !close(fd) && !unlink(name));
         }
         CHECK(!unlink("big") && !unlink("sparse") && !unlink("mess") && !unlink("kept"));
-        flow(), gone();
-        sync();
+        flow(), gone(), trims();
         if (!failed) printf("disk: ok, all as it was left (%d MiB read in %.0f ms)\n", BIG >> 20, (t2 - t1) * 1000);
         return failed ? 1 : 0;
     }
@@ -579,7 +615,7 @@ int main(int argc, char **argv)
     pthread_t t[WRITERS];
     for (int i = 0; i < WRITERS; i++) CHECK(!pthread_create(&t[i], NULL, writer, (void *)(intptr_t)i));
     for (int i = 0; i < WRITERS; i++) CHECK(!pthread_join(t[i], NULL));
-    flow(), gone(), full(), room();
+    flow(), gone(), full(), room(), trims();
     big_check(), mess_check(size), small_check(0);
     CHECK(rename("big", "/tmp/big") == -1 && errno == EXDEV && link("big", "/tmp/big") == -1 && errno == EXDEV);
     CHECK((fd = open("kept", O_WRONLY | O_CREAT, 0600)) >= 0 && !fsync(fd) && !close(fd));

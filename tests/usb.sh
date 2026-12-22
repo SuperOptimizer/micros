@@ -13,7 +13,7 @@ cp "$ovmf/OVMF_VARS_4M.fd" "$b/usbvars.fd"
 timeout "${TEST_TIMEOUT:-300}" qemu-system-x86_64 -machine q35 -cpu "${CPU:-max}" -smp "${SMP:-4}" -m "${MEM:-2G}" -net none -no-reboot \
     -drive if=pflash,format=raw,readonly=on,file="$ovmf/OVMF_CODE_4M.fd" -drive if=pflash,format=raw,file="$b/usbvars.fd" \
     -drive if=none,id=stick,format=raw,readonly=on,file="$b/usbtest.img" -device qemu-xhci -device usb-storage,drive=stick \
-    -drive file="$b/foreign.img",format=raw,if=none,id=nvm0 -device nvme,serial=foreign0,drive=nvm0 \
+    -drive file="$b/foreign.img",format=raw,discard=unmap,if=none,id=nvm0 -device nvme,serial=foreign0,drive=nvm0 \
     -display none -serial stdio < /dev/null > "$b/usb.raw" 2>&1
 status=$?
 sed 's/\x1b\[[0-9;=?]*[A-Za-z]//g; s/\r//g' "$b/usb.raw" | sed -n '/^\[ *[0-9.]*\] micros$/,$p' > "$b/usb.log"

@@ -2,7 +2,7 @@
    The one value that is not, the number that means "off" to this board, is a constant in the byte code under the name
    _S5_, and is read out of it by looking for that name. The power button sets a bit that is looked at four times a
    second: on a machine with no keyboard it is the one thing a person can press. */
-#include "k.h"
+#include "fs.h"
 
 static uint16_t pm1a_evt, pm1a_en, pm1a_cnt, pm1b_cnt, slp_a, slp_b; /* pm1a_evt: the status half; pm1a_en: the enable half */
 static bool can_off, reset_reg;
@@ -49,7 +49,7 @@ static void stop_the_rest(void)
 }
 void poweroff(void)
 {
-    fs_sync();
+    fs_sync(), vols_trim();
     kprintf("power: off\n");
     stop_the_rest();
     if (can_off) {
@@ -62,7 +62,7 @@ void poweroff(void)
 }
 void reboot(void)
 {
-    fs_sync();
+    fs_sync(), vols_trim();
     kprintf("power: starting again\n");
     stop_the_rest();
     if (reset_reg) { /* the way the board names */
