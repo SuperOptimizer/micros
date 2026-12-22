@@ -258,7 +258,7 @@ record the disk is put together as it could have been left, with any part of wha
 which shares no code with the kernel, must find there exactly what the finished steps left. (A kernel with any one of
 its flushes taken out, or that gives freed blocks out too early, or trims them before the change that frees them is on the disk
 or while they are being given out again, fails it.) That believes a drive that says it has flushed, and that
-a drive's sectors are old or new. Of trims only QEMU's drive has seen any (a volume's image is then as small as what is in it), so whether
+a drive's sectors are old or new. Of trims only QEMU's drive and microemu's have seen any (a volume's image is then as small as what is in it), so whether
 they make a real one any faster, or for a moment slower, is not known. Damage to a volume's log is noticed by checksum, and the volume is then left alone, except that a
 bad block at the log's very end cannot be told from a power cut; one of the two super blocks can be lost. Files' data has
 no checksum. How fast it is has not been measured where it would mean something: only in QEMU without KVM, on a disk made to take
