@@ -58,7 +58,8 @@ real machine" is how to try, and what it will and will not do to the machine.
   while a processor has at most one runnable thread.
 - **PCI Express:** every function, from ACPI's MCFG; BARs, capabilities, MSI-X.
 - **Devices for programs:** a program can drive a PCI device itself, which is how the GPUs are to be driven. The interface is Linux's
-  (VFIO, the kind without an I/O MMU): `/dev/vfio`, the device as an open file, its BARs read and written or mapped, up to 64 MSI-X
+  (VFIO, the kind without an I/O MMU): `/dev/vfio`, the device as an open file, its BARs read and written or mapped (a card's memory also with
+  writes combined, as Linux's `resourceN_wc` in the device's directory: which of the two, the first use decides until the device is closed), up to 64 MSI-X
   interrupts or one MSI as eventfds, a reset; `/sys/bus/pci/devices` to find it by and `/proc/self/pagemap` to tell it where memory is. It has to be asked for on the command line, as
   such a program can do anything to the machine: `vfio` for every device the kernel has no driver for, `vfio=1af4:1044,...` to take some from the kernel as well.
   `gpu` (`user/gpu.c`) finds NVIDIA's cards that way and asks them what they are. See "A GPU in a virtual machine".
@@ -259,16 +260,17 @@ and the card, with every other function in its IOMMU group (its sound device, fo
 many GiB, without which the firmware may leave the card out. `gpu` says how large the card's BARs are, whether it can be reset, and which chip it is; QEMU ends with
 status 1 if a card answered. The host's I/O MMU lets the card reach the virtual machine's memory and nothing else, so nothing that a program in there tells it can harm the host's memory.
 
-This gives a program the card, and no more. nvrm speaks to NVIDIA's kernel driver (`/dev/nvidiactl` and the rest), and micros
-has no such thing: what starts the card's own processor (GSP), and hands out channels and memory, is still to be there. Either NVIDIA's open
-kernel modules' resource manager is made a program here, or nvrm learns to do that part itself.
+The rest is a program's. nvrm (github.com/SuperOptimizer/nvrm) starts the card's own processor (GSP) itself where there is no NVIDIA driver, and hands out
+its memory and channels, so CUDA programs that microc builds need nothing more of micros than the card and the firmware's files: `NVRM_FW` is the directory they are in, on
+a volume for example (`sh scripts/firmware.sh fw` in nvrm gets them, `tools/mfs.py put` copies them there). One process at a time has the card. In a virtual
+machine such a program has run here with nvrm's made-up card in it; no real card has been started this way yet.
 
 What there is not: an I/O MMU of our own (`iommu.c` turns it off), so on a machine without a host around it, a device that a program has reaches all
-memory; legacy interrupts (INTx); mappings with write combining (they are uncached, as Linux's are, which is slow for the card's memory); I/O port BARs.
+memory; legacy interrupts (INTx); I/O port BARs.
 A mapping is unmapped whole or not at all, a child does not get it, and only the process that opened a device can use it (Linux lets its children, too).
 
 ## Not yet verified
-No program here has driven a real device, nor one that a host passed through: only QEMU's `edu`, `virtio-rng-pci`, `ivshmem` and `pci-testdev`. `gpu` has met no GPU, and the command line
+No program here has driven a real device, nor one that a host passed through: only QEMU's `edu`, `virtio-rng-pci`, `ivshmem` and `pci-testdev`; that combined writes are faster, no emulator can show. `gpu` has met no GPU, and the command line
 above has not been tried with one. Nothing has run on real hardware: no real firmware has started the loader, and every device the kernel has driven
 was an emulator's. What stands in for a machine so far: QEMU started from the USB image by its UEFI firmware, and
 microemu's desk machine (`microemu -machine desk`, `make desk` there), which is the first machine we mean to use as

@@ -1,7 +1,8 @@
 /* PCI devices for programs: a driver that is a program and not part of the kernel, which is how a GPU is to be driven. It is Linux's
    interface for that (VFIO, linux/vfio.h), so the same program can be tried there: a container (/dev/vfio/vfio), a group for every device
    (/dev/vfio/noiommu-N; /sys/bus/pci/devices says which), and out of that the device, an open file whose regions are its BARs and its
-   configuration space, to be read and written, or mapped, and whose interrupts are eventfds.
+   configuration space, to be read and written, or mapped, and whose interrupts are eventfds. A BAR that is memory ("prefetchable") can also be mapped as
+   Linux's resourceN_wc in the device's directory, by the one that has the device: writes to it are combined, which is how a card's memory is filled fast.
 
    This is the kind without an I/O MMU: a device is told where memory is (/proc/self/pagemap) and reaches all of it. In a virtual machine that is
    as far as the machine's own memory, for the host sees to that; on a real one it is everything, and a mistake in the program can
@@ -33,6 +34,7 @@ typedef struct Dev {
     Space *space;  /* whose it is; null once that is gone */
     uint16_t was;  /* its command register before */
     volatile uint8_t *bar[6]; /* for reads and writes, once there has been one */
+    uint8_t how[6]; /* each BAR is mapped, for as long as the device is open: 0 not yet, 1 a write at a time, 2 combined. The CPU must not have it both ways */
     int kind;      /* of interrupt in use, or 0 */
     Spin lock;     /* the files in here */
     struct Slot {
@@ -104,6 +106,12 @@ void vfio_files(Node *(*make)(Node *dir, const char *name, uint32_t mode), Node 
         Dev *v = &devs[ndevs];
         v->pci = d, v->number = ndevs++;
         for (int i = 0; i < VECTORS; i++) v->slot[i].d = v;
+        for (unsigned i = 0; i < 6; i++) {
+            if (d->bar[i].io || !d->bar[i].prefetch || !d->bar[i].base || d->bar[i].size < PAGE) continue;
+            ksnprintf(name, sizeof name, "resource%u_wc", i);
+            Node *m = make(dir, name, S_IFREG | 0600);
+            m->made = SYS_BAR, m->rdev = (uint64_t)v->number << 3 | i, m->size = d->bar[i].size;
+        }
         ksnprintf(name, sizeof name, "noiommu-%d", v->number);
         Node *g = make(dev, name, S_IFCHR | 0600);
         g->rdev = DEV(VFIO_GROUP_MAJOR, v->number);
@@ -253,6 +261,7 @@ static void dev_close(File *f)
         if (!reset(d)) kprintf("vfio: %02x:%02x.%u did not come back from a reset\n", d->pci->bus, d->pci->dev, d->pci->fn);
         pci_w16(d->pci, COMMAND, d->was & ~MASTER);
         d->space = nullptr, atomic_fetch_sub(&inuse, 1);
+        memset(d->how, 0, sizeof d->how);
         let_go(d);
     }
     mutex_unlock(&lock);
@@ -276,6 +285,14 @@ static uint64_t region(Dev *d, uint64_t i, uint32_t *flags) /* its size */
     if (flags) *flags = !n ? 0 : READ | WRITE | (b && n >= PAGE ? MMAP : 0);
     return n;
 }
+static bool as(Dev *d, uint64_t i, uint8_t how) /* it can be mapped so */
+{
+    mutex_lock(&lock);
+    if (!d->how[i]) d->how[i] = how;
+    bool yes = d->how[i] == how;
+    mutex_unlock(&lock);
+    return yes;
+}
 /* Of configuration space a program may change what does not concern where the device is and how it interrupts: whether it answers and reaches
    memory, and how it does the latter. The rest it can write to, and nothing comes of it. */
 static void config_put(Dev *d, unsigned at, unsigned n, uint32_t v)
@@ -298,6 +315,7 @@ static long dev_rw(File *f, uint64_t buf, uint64_t n, uint64_t off, bool write)
     if (!mine(d)) return -EPERM;
     if (!size || at > size) return -EINVAL;
     n = MIN(n, size - at);
+    if (i != CONFIG && !as(d, i, 1)) return -EBUSY;
     if (i != CONFIG && !d->bar[i]) {
         mutex_lock(&lock);
         if (!d->bar[i]) d->bar[i] = vm_map_mmio(d->pci->bar[i].base, size, PTE_UC);
@@ -325,7 +343,17 @@ static long dev_map(File *f, uint64_t off, uint64_t len, bool, uint64_t *pa)
     uint64_t size = region(d, i, &flags);
     if (!mine(d)) return -EPERM;
     if (!(flags & MMAP) || at >= size || len > size - at) return -EINVAL;
+    if (!as(d, i, 1)) return -EBUSY;
     return *pa = d->pci->bar[i].base + at, 0;
+}
+static long bar_map(File *f, uint64_t off, uint64_t len, bool, uint64_t *pa)
+{
+    Dev *d = f->priv;
+    uint64_t i = f->node->rdev & 7, size = d->pci->bar[i].size;
+    if (!mine(d)) return -EPERM;
+    if (off >= size || len > size - off) return -EINVAL;
+    if (!as(d, i, 2)) return -EBUSY;
+    return *pa = d->pci->bar[i].base + off, 0;
 }
 static long dev_ioctl(File *f, uint64_t cmd, uint64_t arg)
 {
@@ -373,6 +401,7 @@ static long dev_ioctl(File *f, uint64_t cmd, uint64_t arg)
     return -ENOTTY;
 }
 static const FileOps dev_ops = {.seek = true, .read = dev_read, .write = dev_write, .ioctl = dev_ioctl, .map = dev_map, .close = dev_close};
+const FileOps vfio_bar_ops = {.map = bar_map, .combine = true, .close = dev_close}; /* (it is one more file of the device) */
 
 /* ---- the container and the group ---- */
 
@@ -474,6 +503,14 @@ long vfio_open(File *f)
         Box *b = kzalloc(sizeof *b);
         if (!b) return -ENOMEM;
         return b->refs = 1, f->priv = b, 0;
+    }
+    if (f->ops == &vfio_bar_ops) {
+        Dev *d = &devs[f->node->rdev >> 3];
+        mutex_lock(&lock);
+        bool its = d->users && mine(d);
+        if (its) d->users++, f->priv = d;
+        mutex_unlock(&lock);
+        return its ? 0 : -EPERM;
     }
     uint64_t i = (f->node->rdev & 0xff) | (f->node->rdev >> 12 & ~0xffull);
     if (i >= (uint64_t)ndevs) return -ENXIO;

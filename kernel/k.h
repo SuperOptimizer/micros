@@ -561,6 +561,7 @@ typedef struct {
     long (*write)(File *f, uint64_t buf, uint64_t n, uint64_t off);
     long (*ioctl)(File *f, uint64_t cmd, uint64_t arg);
     long (*map)(File *f, uint64_t off, uint64_t len, bool write, uint64_t *pa); /* a device's: where its memory is, for mmap to map as it is; or an error */
+    bool combine; /* that is mapped so that writes go there a line at a time */
     uint32_t (*poll)(File *f, uint32_t stamp[2]); /* what it is ready for now, poll(2)'s bits; none: always for reading and writing. The stamp,
                                for epoll, is another whenever there has been, since the last, [0] more to read, [1] no room to write */
     void (*close)(File *f); /* the last reference to f went */

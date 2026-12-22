@@ -319,7 +319,34 @@ int main(void)
     CHECK(write(open("/tmp/card", O_CREAT | O_RDWR, 0600), (void *)(p + 1024), 4096) == 4096); /* as any memory, for a system call */
     uint32_t w;
     CHECK(pread(open("/tmp/card", O_RDONLY), &w, 4, 0) == 4 && w == p[1024]);
-    close(dev); /* and the mappings go with the program */
+    /* the same memory with writes combined: only for the one that has the device, and not both ways at a time */
+    char wc[80], b0[80];
+    snprintf(wc, sizeof wc, "/sys/bus/pci/devices/%s/resource2_wc", at[0]), snprintf(b0, sizeof b0, "/sys/bus/pci/devices/%s/resource0_wc", at[0]);
+    int f = open(wc, O_RDWR), child;
+    CHECK(f >= 0 && access(b0, F_OK)); /* (registers have no such file) */
+    FAILS(mmap(0, 4096, PROT_READ, MAP_SHARED, f, 0), EBUSY);
+    close(f), close(dev);
+    CHECK(!munmap((void *)p, size) && !munmap((void *)q, 5 << 20));
+    FAILS(open(wc, O_RDWR), EPERM);
+    dev = get(at[0]), f = open(wc, O_RDWR);
+    CHECK(f >= 0 && (p = mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0)) != MAP_FAILED);
+    FAILS(mmap(0, 4096, PROT_READ, MAP_SHARED, dev, 2ll << 40), EBUSY);
+    FAILS(pread(dev, &w, 4, 2ll << 40), EBUSY);
+    FAILS(mmap(0, 4096, PROT_READ, MAP_SHARED, f, (off_t)size), EINVAL);
+    FAILS(mmap(0, 8192, PROT_READ, MAP_SHARED, f, (off_t)size - 4096), EINVAL);
+    FAILS(mmap(0, 4096, PROT_READ, MAP_PRIVATE, f, 0), EINVAL);
+    FAILS(read(f, &w, 4), EBADF);
+    q = mmap((void *)0x2000000000, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, f, 5 << 20); /* a part of it once more, where it is wanted */
+    CHECK(q == (void *)0x2000000000);
+    for (size_t i = 0; i < size / 4; i += 1021) CHECK(i % 1024 || p[i] == (uint32_t)i * 2654435761u), p[i] = (uint32_t)i * 40503u;
+    __sync_synchronize();
+    for (size_t i = 0; i < size / 4; i += 1021) CHECK(p[i] == (uint32_t)i * 40503u);
+    q[3] = 77, __sync_synchronize();
+    CHECK(p[(5 << 20) / 4 + 3] == 77);
+    if (!(child = fork())) _exit(open(wc, O_RDWR) >= 0 || errno != EPERM || mmap(0, 4096, PROT_READ, MAP_SHARED, f, 0) != MAP_FAILED || errno != EPERM);
+    int st = -1;
+    CHECK(waitpid(child, &st, 0) == child && !st);
+    close(dev), close(f); /* and the mappings, and with them the device, go with the program */
 
     CHECK(find(0x1b36, 5, at, 4) == 1); /* 16 GiB, more than the machine has memory; nothing is behind them */
     dev = get(at[0]);

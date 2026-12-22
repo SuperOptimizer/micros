@@ -726,7 +726,7 @@ void files_exec(Files *fs)
 static long open_node(Proc *p, Node *n /* its reference is taken */, uint64_t flags)
 {
     uint32_t acc = flags & O_ACCMODE;
-    const FileOps *ops = TYPE(n) == S_IFREG ? (n->made == PROC_PAGEMAP ? &pagemap_ops : n->made ? &made_ops : &reg_ops) : TYPE(n) == S_IFDIR ? &dir_ops : TYPE(n) == S_IFIFO ? &pipe_ops : TYPE(n) == S_IFBLK ? &blk_ops : nullptr;
+    const FileOps *ops = TYPE(n) == S_IFREG ? (n->made == PROC_PAGEMAP ? &pagemap_ops : n->made == SYS_BAR ? &vfio_bar_ops : n->made ? &made_ops : &reg_ops) : TYPE(n) == S_IFDIR ? &dir_ops : TYPE(n) == S_IFIFO ? &pipe_ops : TYPE(n) == S_IFBLK ? &blk_ops : nullptr;
     for (unsigned i = 0; TYPE(n) == S_IFCHR && i < countof(devs); i++)
         if (devs[i].rdev == n->rdev) ops = devs[i].ops;
     if (TYPE(n) == S_IFCHR && n->rdev >> 8 == VFIO_GROUP_MAJOR) ops = &vfio_group_ops;
@@ -739,7 +739,7 @@ static long open_node(Proc *p, Node *n /* its reference is taken */, uint64_t fl
     }
     if (ops == &pipe_ops) r = pipe_open(f);
     if (ops == &blk_ops) r = blk_open(f);
-    if (ops == &vfio_ops || ops == &vfio_group_ops) r = vfio_open(f);
+    if (ops == &vfio_ops || ops == &vfio_group_ops || ops == &vfio_bar_ops) r = vfio_open(f);
     if (r || (r = fd_put(p->files, f, 0, -1, flags & O_CLOEXEC)) < 0) file_put(f);
     return r;
 }

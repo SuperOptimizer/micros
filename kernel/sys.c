@@ -140,7 +140,7 @@ static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64
     if (!r && !vma_add(s, addr, addr + len)) r = -ENOMEM;
     if (!r && dm) {
         *dm = (DevMap){addr, addr + len, file, s->devs}, s->devs = dm, file = nullptr;
-        if (uvm_device(s->root, addr, pa, len, prot_flags(prot) | PTE_UC)) give_back(s, addr, len), vma_remove(s, addr, addr + len), r = -ENOMEM;
+        if (uvm_device(s->root, addr, pa, len, prot_flags(prot) | (dm->f->ops->combine ? PTE_WC : PTE_UC))) give_back(s, addr, len), vma_remove(s, addr, addr + len), r = -ENOMEM;
     } else
         kfree(dm);
     if (!r && mem) {
