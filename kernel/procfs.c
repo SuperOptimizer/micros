@@ -75,6 +75,8 @@ char *proc_text(int which, size_t *len) /* the caller's to free; null: no memory
         size_t l = cpu_text(one, CPU);
         for (int i = 0; i < ncpu; i++)
             if (cpus[i] && atomic_load(&cpus[i]->online)) n += (size_t)ksnprintf(t + n, 32, "processor\t: %d\n", i), memmove(t + n, one, l), n += l;
+    } else if (which == PROC_PNP) {
+        n = net_names(t, cap);
     } else {
         uint64_t total = pmm_total_bytes() / KiB, left = pmm_free_bytes() / KiB; /* the cache keeps what it has: it is not available */
         n = (size_t)ksnprintf(t, cap, "MemTotal:       %8lu kB\nMemFree:        %8lu kB\nMemAvailable:   %8lu kB\nBuffers:        %8u kB\nCached:         %8lu kB\n"

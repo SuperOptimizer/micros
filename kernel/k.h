@@ -422,6 +422,7 @@ typedef struct Nic {
 typedef void (*UdpFn)(void *arg, uint32_t src, uint16_t sport, const uint8_t *data, size_t len); /* in an interrupt */
 extern int net_ncards;
 void net_init(void);
+size_t net_names(char *t, size_t cap);                  /* a process: who knows names, as /etc/resolv.conf says it; its length */
 void net_shutdown(void);                                /* before the power goes, or the machine starts again */
 void net_attach(Nic *n);                                /* a driver has a card ready */
 void net_rx(Nic *n, const uint8_t *frame, size_t len);  /* ... and a frame from it, in its interrupt */

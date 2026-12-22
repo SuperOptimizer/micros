@@ -9,6 +9,7 @@
    On the command line:
      ip=A.B.C.D/N gw=A.B.C.D   the address, the length of the network's part of it, and the way out; without ip=, DHCP
      ip=off                    no address, and nobody asked for one
+     dns=A.B.C.D[,A.B.C.D...]  who knows names (up to three); without it, whom DHCP names. Programs do the asking: net_names()
      netcon=A.B.C.D[:PORT]     everything the console says goes there by UDP (port 6666 unless given, from our 6665), and
                                what that machine sends back to port 6665 is typed at the terminal
      ping=A.B.C.D              four echo requests once there is an address, and what came of them in the log */
@@ -18,6 +19,8 @@ int net_ncards;
 static Nic *nic; /* the one that is used: the first */
 static Spin net_lock; /* the address, the ARP cache, who listens */
 static uint32_t my_ip, my_mask, my_gw; /* my_ip 0: no address yet */
+static uint32_t my_dns[3];             /* 0: none */
+static bool dns_said, asking;          /* they are the command line's; DHCP is being asked */
 static WaitQ arp_wait, cfg_wait;
 static const uint8_t everyone[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
 static atomic_uint ip_id;
@@ -336,6 +339,26 @@ static void configure(uint32_t ip, uint32_t mask, uint32_t gw, const char *how)
     kprintf(" (%s)\n", how);
     arp_send(1, everyone, ip, (const uint8_t[6]){0}); /* said aloud once, so that whoever remembers the address as another card's forgets */
 }
+static void dns_set(const uint32_t *to)
+{
+    uint64_t f = spin_lock(&net_lock);
+    bool same = !memcmp(my_dns, to, sizeof my_dns);
+    memcpy(my_dns, to, sizeof my_dns);
+    spin_unlock(&net_lock, f);
+    for (int i = 0; !same && i < 3 && to[i]; i++) kprintf("%s: names from %u.%u.%u.%u\n", nic->name, IP(to[i]));
+}
+/* Whom to ask for names, the way /etc/resolv.conf says it (/proc/net/pnp, as Linux has it). A program that is started with the
+   machine can be here before DHCP has answered: then this waits, but not for long. */
+size_t net_names(char *t, size_t cap)
+{
+    size_t n = 0;
+    uint64_t end = now_ns() + 5000000000, f = spin_lock(&net_lock);
+    while (asking && !my_ip && now_ns() < end)
+        if (wq_wait(&cfg_wait, &net_lock, end, ATT_SIG | ATT_KILL) == INTERRUPTED) break;
+    for (int i = 0; i < 3 && my_dns[i]; i++) n += (size_t)ksnprintf(t + n, cap - n, "nameserver %u.%u.%u.%u\n", IP(my_dns[i]));
+    spin_unlock(&net_lock, f);
+    return n;
+}
 static void have_address(void) /* a thread sleeps until there is one */
 {
     uint64_t f = spin_lock(&net_lock);
@@ -349,13 +372,13 @@ enum { DISCOVER = 1, OFFER = 2, REQUEST = 3, ACK = 5, NAK = 6 };
 static struct {
     Spin lock;
     WaitQ wait;
-    uint32_t xid, ip, server, mask, gw, lease;
+    uint32_t xid, ip, server, mask, gw, lease, dns[3];
     int want, got;
 } dh;
 static void dhcp_in(void *, uint32_t, uint16_t, const uint8_t *m, size_t len)
 {
     if (len < 240 || m[0] != 2 || memcmp(m + 28, nic->mac, 6) || get32(m + 236) != 0x63825363) return;
-    uint32_t mask = 0, gw = 0, lease = 0, server = 0;
+    uint32_t mask = 0, gw = 0, lease = 0, server = 0, dns[3] = {};
     int type = 0;
     for (size_t at = 240; at + 1 < len && m[at] != 255;) {
         if (!m[at]) {
@@ -368,6 +391,7 @@ static void dhcp_in(void *, uint32_t, uint16_t, const uint8_t *m, size_t len)
         if (m[at] == 53 && l >= 1) type = v[0];
         if (m[at] == 1 && l >= 4) mask = get32(v);
         if (m[at] == 3 && l >= 4) gw = get32(v);
+        for (size_t i = 0; m[at] == 6 && i < 3 && 4 * i + 4 <= l; i++) dns[i] = get32(v + 4 * i);
         if (m[at] == 51 && l >= 4) lease = get32(v);
         if (m[at] == 54 && l >= 4) server = get32(v);
         at += 2 + l;
@@ -375,7 +399,7 @@ static void dhcp_in(void *, uint32_t, uint16_t, const uint8_t *m, size_t len)
     spin_acquire(&dh.lock);
     if (get32(m + 4) == dh.xid && !dh.got && (type == dh.want || (type == NAK && dh.want == ACK))) {
         dh.got = type, dh.ip = get32(m + 16), dh.server = server, dh.lease = lease;
-        if (type == ACK || type == OFFER) dh.mask = mask, dh.gw = gw;
+        if (type == ACK || type == OFFER) dh.mask = mask, dh.gw = gw, memcpy(dh.dns, dns, sizeof dns);
         wq_wake(&dh.wait, ALL);
     }
     spin_release(&dh.lock);
@@ -391,7 +415,7 @@ static bool dhcp_ask(int type, uint32_t from, uint32_t to, uint32_t ask, uint32_
     if (ask) *o++ = 50, *o++ = 4, put32(o, ask), o += 4;
     if (server) *o++ = 54, *o++ = 4, put32(o, server), o += 4;
     *o++ = 12, *o++ = 6, memcpy(o, "micros", 6), o += 6;
-    *o++ = 55, *o++ = 3, *o++ = 1, *o++ = 3, *o++ = 51;
+    *o++ = 55, *o++ = 4, *o++ = 1, *o++ = 3, *o++ = 6, *o++ = 51;
     *o++ = 255;
     for (int i = 0; i < 4; i++) {
         uint64_t f = spin_lock(&dh.lock);
@@ -426,6 +450,7 @@ static void dhcp(void *)
         for (;;) {
             uint64_t lease = dh.lease ? dh.lease : 3600;
             ksnprintf(how, sizeof how, "from %u.%u.%u.%u by DHCP, for %lu s", IP(server), lease);
+            if (!dns_said) dns_set(dh.dns); /* first: whoever waits for an address finds them there */
             configure(ip, dh.mask ? dh.mask : 0xffffff00, dh.gw, how);
             thread_sleep(lease / 2 * 1000000000);
             dh.xid = (uint32_t)rand64();
@@ -533,7 +558,16 @@ void net_attach(Nic *n)
     if (nic) return; /* more than one card: the others are found, and idle */
     nic = n;
     uint32_t ip = 0, gw = 0, bits = 24, to;
-    const char *s = cmdline_get("ip"), *e;
+    const char *s = cmdline_get("dns"), *e;
+    if (s && *s) {
+        uint32_t dns[3] = {};
+        int i = 0;
+        for (e = s; i < 3 && (e = parse_ip(e, &dns[i])); e++, i++)
+            if (*e != ',') break;
+        dns_said = dns[0];
+        dns_said ? dns_set(dns) : kprintf("%s: dns=%s is not an address\n", n->name, s);
+    }
+    s = cmdline_get("ip");
     if (s && !strcmp(s, "off")) {
         kprintf("%s: no address wanted (ip=off)\n", n->name);
     } else if (s && *s && strcmp(s, "dhcp")) {
@@ -546,7 +580,7 @@ void net_attach(Nic *n)
             configure(ip, bits && bits <= 32 ? ~0u << (32 - bits) : 0xffffff00, gw, "from the command line");
         }
     } else
-        thread_spawn(dhcp, nullptr, "dhcp", -1);
+        asking = true, thread_spawn(dhcp, nullptr, "dhcp", -1);
     if ((s = cmdline_get("netcon")) && (e = parse_ip(s, &nc.ip))) {
         nc.port = 6666;
         if (*e == ':')

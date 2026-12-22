@@ -71,7 +71,7 @@ void disks_sync(void); /* everything on every volume, for good */
 void disk_stir(bool now); /* there is something to write: in a few seconds, or now */
 
 /* procfs.c */
-enum { PROC_CPUINFO = 1, PROC_MEMINFO, PROC_EXE /* a link; the others are text */ };
+enum { PROC_CPUINFO = 1, PROC_MEMINFO, PROC_PNP, PROC_EXE /* a link; the others are text */ };
 char *proc_text(int which, size_t *len);
 
 /* mfs.c */

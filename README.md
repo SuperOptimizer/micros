@@ -18,7 +18,7 @@ that nwc and mega need.
     make toolstest MICROC=../microc MICROBUILD=../microbuild   # as root: mcc and microbuild at work here, against Linux (see "Our own tools")
     make where A="ffffffff80003476 ..."   # a panic's backtrace as functions and lines
     make linuxtest MICROEMU=...   # as root: micros in microemu, its TCP against this machine's Linux, on a good line and a bad one
-    make gittest MICROEMU=... MICROC=../microc   # as root: git here, a clone from and a push to a git daemon on this machine's Linux
+    make gittest MICROEMU=... MICROC=../microc   # as root: git here, clones from and pushes to this machine's Linux, git:// and https://
     make net MICROS=$PWD                  # in microemu's directory: this kernel on the network (QEMU has no such card)
 
 Needs clang, lld, a C compiler with a static C library (`HOSTCC=`, for the test programs) and, to run it,
@@ -89,7 +89,9 @@ real machine" is how to try, and what it will and will not do to the machine.
   at a time with editing and echo, or key by key; ^C and ^\ signal the foreground process group.
 - **Network:** a driver for the Realtek RTL8126 (5 Gb/s), and over it Ethernet, ARP, IPv4, ICMP echo both ways, UDP
   and TCP; the loopback address, which needs no card. An address from the command line (`ip=192.0.2.5/24
-  gw=192.0.2.1`) or, with none given, by DHCP, renewed at half its time. **The console over the network**
+  gw=192.0.2.1`) or, with none given, by DHCP, renewed at half its time. **Names** are looked up by programs, as on Linux: whom to
+  ask is in `/etc/resolv.conf`, which leads to `/proc/net/pnp`, and that says what DHCP named or the command line
+  (`dns=192.0.2.1,192.0.2.2`), unless the initrd brings a file of its own. **The console over the network**
   (`netcon=ADDRESS`): everything the console says goes to that machine by UDP, from the first line of the boot, and
   what it sends back is typed at the terminal; a panic's report is pushed out before the machine stops, and the last
   lines before the power goes. `ping=ADDRESS` sends four echo requests and logs what came of them. A card whose
@@ -131,9 +133,11 @@ code, message and hash must be the same on both. They are, on one processor and 
 
 git (2.56, built by mcc: microc's `rootfs/mkgit.sh`, then `mkhostfs.sh` puts it in the root file system) works too, unchanged.
 `make toolstest` has it add, commit, merge with a conflict, rebase, stash, collect garbage, clone, push, blame, bisect
-and archive, with the date standing still: every commit's name is the one that Linux gives it. `make gittest` clones from a git daemon on
-Linux over TCP and pushes back to it, on a good line and a bad one. By address and by `git://` or a path only so far: `https`
-wants name lookup here and curl in that build, `ssh` an ssh client. Without git in that file system `toolstest` leaves it out, and
+and archive, with the date standing still: every commit's name is the one that Linux gives it. `make gittest` clones from
+Linux and pushes back to it, by name, over `git://` and over `https://` (libcurl with BearSSL), on a good line and a bad one, and looks that a
+certificate for another name or by an unknown authority is refused, by git and by `curl`. For `https` that build wants microc's `rootfs/mkulibs.sh`
+and `mkcurl.sh` before `mkgit.sh`, and the authorities one trusts have to be in `/etc/ssl/certs/ca-certificates.crt`: microc's
+file system has them, `ROOT=` puts them in the initrd. TLS is 1.2, BearSSL's newest: a server that speaks only 1.3 is out of reach. `ssh` wants an ssh client. Without git in that file system `toolstest` leaves it out, and
 five of microbuild's tests fail on both systems for want of it.
 
 **micros builds micros.** `make SELF=1`, there, makes the whole image that a machine starts from in 3.4 s, in QEMU without
@@ -148,7 +152,7 @@ though firmware wants one of those: the loader is linked like any other program,
 
 Not there yet: stopping and continuing a process (^Z does nothing), moving a thread to another processor
 (`sched_setaffinity` is accepted and ignored), futexes between processes that do not share an address space, an epoll inside an epoll,
-IPv6, sockets within the machine (`AF_UNIX`), name lookup (there is no resolver configuration), the rest of `/proc` (so `ps`
+IPv6, sockets within the machine (`AF_UNIX`), the rest of `/proc` (so `ps`
 and `df` have nothing to show), `flock`, executables that need a dynamic linker, a keyboard; shared mappings of
 files, locks on them, devices on a volume, unmounting one, making one from within. What is not under a volume's name is gone at reboot.
 System calls return through `iretq`; the `sysretq` fast path is not written.
@@ -262,7 +266,7 @@ requeue is written and not tested: the C library the tests are linked against do
     tools/mfs.py         volumes from Linux; tests/crash.py: the power cuts (tests/glibc/crash.c is what is interrupted)
     tests/linux.sh       TCP against Linux's: linux.py the Linux end, tests/glibc/peer.c the program here
     tests/tools/         mcc, microbuild and git on micros and on Linux: run.sh, and work.sh, what they are to do
-    tests/git.sh         git on micros and a git daemon on Linux
+    tests/git.sh         git on micros and its servers on Linux: names.py has DHCP, DNS and git over HTTPS
     tools/mkusb.py       the USB stick's image: a GPT, a FAT32 partition, the two files; tests/usb.sh starts QEMU from it
     tests/user/          programs for the tests with no C library (u.h); tests/glibc/: with the build machine's
     tests/root/          files the initrd has besides the programs (which go in /bin)
@@ -297,11 +301,9 @@ The first machine is an AMD Zen 5 desktop: 32 threads, three NVMe drives, a Real
 GPUs, xHCI controllers with no keyboard on them, a serial header. So, in order:
 1. A first start there from the USB stick, and whatever its report and its failures say.
 2. Network, the rest of it: the card on the real machine; TCP at speed (delayed acknowledgements, buffers handed up
-   and down without a copy, a lock per connection, a queue per processor); what our tools ask for above it (name
-   lookup, TLS, HTTP).
+   and down without a copy, a lock per connection, a queue per processor); TLS 1.3 for our tools.
 3. Storage at speed: reading ahead without waiting, reading straight into a program's memory past the cache, NVMe queues
    per processor, a host memory buffer for drives without memory of their own; TRIM; making and unmounting volumes from within.
-4. microbuild in place of the Makefile. Then git by name and
-   over `https` (see 2).
+4. microbuild in place of the Makefile.
 5. GPUs: PCI passthrough of BARs, DMA memory and interrupts to the process that runs nvrm.
 6. xHCI and a keyboard; the power button by interrupt.

@@ -6,7 +6,7 @@
 #   make SELF=1     with mcc and nothing else: micros on micros (needs sh, make, tar, grep, readelf besides)
 #   make crashtest  a disk as the power going at any moment could leave it, again and again (tests/crash.py)
 #   make toolstest MICROC=dir MICROBUILD=dir   mcc, microbuild and git at work on micros, against what they do on Linux
-#   make gittest MICROEMU=... MICROC=dir       git on micros, a clone from and a push to Linux
+#   make gittest MICROEMU=... MICROC=dir       git on micros, clones from and pushes to Linux, git and https
 #   make where A="ffffffff80001234 ..."   a panic's addresses as functions and lines
 CC  := clang
 LD  := ld.lld
@@ -162,7 +162,7 @@ MICROBUILD ?= ../microbuild
 toolstest: $(EFI)
 	sh tests/tools/run.sh $(MICROC) $(MICROBUILD) $(B) $(OVMF)
 
-# git here against a git daemon on Linux, over the network (root; MICROEMU=, MICROC=).
+# git here against servers on Linux, over the network, by name (root; MICROEMU=, MICROC=).
 gittest: $(B)/kernel.elf
 	sh tests/git.sh $(MICROEMU) $(MICROC) $(B)
 

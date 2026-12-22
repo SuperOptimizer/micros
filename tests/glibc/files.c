@@ -54,6 +54,10 @@ int main(int argc, char **argv)
     CHECK(!access("/bin/files", X_OK) && access("/etc/hostname", X_OK) == -1 && errno == EACCES && !access("/etc/hostname", R_OK));
 
     /* /proc: what programs ask of it. A name with links in it is not what it says of us. */
+    char who[200]; /* who knows names: in the tests, where there is no card, nobody */
+    CHECK(readlink("/etc/resolv.conf", who, sizeof who) == 13 && !memcmp(who, "/proc/net/pnp", 13) && (fd = open("/etc/resolv.conf", O_RDONLY)) >= 0);
+    ssize_t got = read(fd, who, sizeof who);
+    CHECK((got == 0 || (got > 11 && !memcmp(who, "nameserver ", 11))) && !close(fd));
     CHECK(readlink("/proc/self/exe", name, sizeof name) == 10 && !memcmp(name, "/bin/files", 10));
     CHECK(!stat("/proc/self/exe", &st) && S_ISREG(st.st_mode) && st.st_size > 0 && !lstat("/proc/self/exe", &st) && S_ISLNK(st.st_mode));
     if (argc > 1 && !strcmp(argv[1], "exe")) return failed != 0; /* ourselves again, by another name (below) */

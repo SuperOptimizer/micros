@@ -1401,6 +1401,10 @@ void fs_init(void)
     Node *proc = make(root, "proc", S_IFDIR | 0555);
     make(proc, "cpuinfo", S_IFREG | 0444)->made = PROC_CPUINFO, make(proc, "meminfo", S_IFREG | 0444)->made = PROC_MEMINFO;
     make(make(proc, "self", S_IFDIR | 0555), "exe", S_IFLNK | 0777)->made = PROC_EXE;
+    make(make(proc, "net", S_IFDIR | 0555), "pnp", S_IFREG | 0444)->made = PROC_PNP;
+    Node *etc = make(root, "etc", S_IFDIR | 0755), *names = find(etc, "resolv.conf") ? nullptr : make(etc, "resolv.conf", S_IFLNK | 0777);
+    static const char pnp[] = "/proc/net/pnp"; /* who knows names, unless the initrd says */
+    if (names && (names->link = kzalloc(sizeof pnp))) memcpy(names->link, pnp, sizeof pnp), names->size = sizeof pnp - 1;
     kprintf("fs: %lu files from the initrd, %lu KiB\n", files, bytes / KiB);
     vols_mount();
 }
