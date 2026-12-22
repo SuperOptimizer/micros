@@ -264,8 +264,8 @@ static int rw_pages(Blk *b, uint64_t lba, const uint64_t *pa, uint32_t npages, b
     }
     return await(n, q, &io, f, write ? "a write" : "a read");
 }
-/* The same, reading, and nobody waits. Only if there is room for all of it at once, and half the queue is left for those who do wait. */
-static bool begin(Blk *b, uint64_t lba, const uint64_t *pa, uint32_t npages, BlkIo *io)
+/* The same, and nobody waits. Only if there is room for all of it at once, and half the queue is left for those who do wait. */
+static bool begin(Blk *b, uint64_t lba, const uint64_t *pa, uint32_t npages, bool write, BlkIo *io)
 {
     Ns *ns = b->dev;
     Nvme *n = ns->n;
@@ -277,7 +277,7 @@ static bool begin(Blk *b, uint64_t lba, const uint64_t *pa, uint32_t npages, Blk
         io->left = 0, io->status = 0;
         for (uint32_t k; npages; npages -= k, pa += k, lba += (uint64_t)k << (12 - ns->lba_shift)) {
             k = MIN(npages, most(ns));
-            Cmd c = pages_cmd(ns, lba, pa, k, false);
+            Cmd c = pages_cmd(ns, lba, pa, k, write);
             issue(q, &c, io);
         }
         ring(q);

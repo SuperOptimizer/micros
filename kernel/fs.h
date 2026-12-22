@@ -42,6 +42,7 @@ struct Node {
     Ext *ext;             /* where its blocks are, by `at`; changed with both `lock` and vol->lock held */
     uint32_t next, cext;
     uint64_t nmapped, dsize; /* blocks in all of them; the size the disk has been told, which counts only what has been written there */
+    _Atomic uint32_t over;   /* cache.c: programs' memory is being written straight over some of it: nothing of it that is not in the cache may come there */
     uint32_t dirty, ndirty;  /* cache.c: its pages that the disk does not have yet */
     Node *dnext, *dprev;
 };
@@ -65,6 +66,7 @@ long file_truncate(Node *n, uint64_t size);
 void file_drop(Node *n); /* n is going: so do its pages */
 long file_read(Node *n, uint64_t buf, uint64_t len, uint64_t off, bool user);
 long file_direct(Node *n, uint64_t buf, uint64_t len, uint64_t off); /* the same into the running program's memory, and not into the cache */
+long file_direct_write(Node *n, uint64_t buf, uint64_t len, uint64_t off); /* and from there */
 long file_write(Node *n, uint64_t buf, uint64_t len, uint64_t off, bool user);
 uint64_t cache_bytes(void); /* the memory it has taken */
 void disks_sync(void); /* everything on every volume, for good */
@@ -100,6 +102,7 @@ void vols_trim(void);     /* the disks are told now of what has become free */
 long vol_trim(Vol *v, uint64_t start, uint64_t *len, uint64_t least); /* and of all that is free in *len bytes from start on, in runs of `least` or more: how many */
 bool vol_frees(Vol *v);  /* blocks are about to become free: vol_commit would do it */
 uint64_t vol_alloc(Vol *v, uint64_t goal, uint64_t want, uint64_t *got); /* lock held: a run of up to `want` free blocks, at goal if it can be; 0: none */
+void vol_unalloc(Vol *v, uint64_t at, uint64_t count); /* lock held: vol_alloc's, and no file was given them */
 void vol_node(Vol *v, Node *n);      /* a new one of v's */
 void vol_node_gone(Node *n);         /* its last reference went */
 uint64_t map_find(Node *n, uint64_t at, uint64_t *run); /* where block `at` is, or 0 for nowhere, and for how many blocks that goes on */

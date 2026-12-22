@@ -7,7 +7,7 @@
 #include "fs.h"
 
 enum {
-    O_ACCMODE = 3, O_RDONLY = 0, O_WRONLY = 1, O_CREAT = 0x40, O_EXCL = 0x80, O_TRUNC = 0x200, O_APPEND = 0x400, O_NONBLOCK = 0x800, O_DIRECT = 0x4000,
+    O_ACCMODE = 3, O_RDONLY = 0, O_WRONLY = 1, O_CREAT = 0x40, O_EXCL = 0x80, O_TRUNC = 0x200, O_APPEND = 0x400, O_NONBLOCK = 0x800, O_DSYNC = 0x1000 /* O_SYNC has it too */, O_DIRECT = 0x4000,
     O_DIRECTORY = 0x10000, O_NOFOLLOW = 0x20000, O_CLOEXEC = 0x80000,
     AT_FDCWD = -100, AT_SYMLINK_NOFOLLOW = 0x100, AT_REMOVEDIR = 0x200, AT_EMPTY_PATH = 0x1000,
     NFD = 256, PIPE_SIZE = 65536,
@@ -381,7 +381,14 @@ static long reg_read(File *f, uint64_t buf, uint64_t n, uint64_t off)
 {
     return (f->flags & O_DIRECT) && f->node->vol ? file_direct(f->node, buf, n, off) : node_rw(f->node, buf, n, off, false, true);
 }
-static long reg_write(File *f, uint64_t buf, uint64_t n, uint64_t off) { return node_rw(f->node, buf, n, off, true, true); }
+static long reg_write(File *f, uint64_t buf, uint64_t n, uint64_t off)
+{
+    bool direct = (f->flags & O_DIRECT) && f->node->vol;
+    long r = direct ? file_direct_write(f->node, buf, n, off) : node_rw(f->node, buf, n, off, true, true);
+    if (direct) image_stale(f->node);
+    long e = r > 0 && (f->flags & O_DSYNC) ? node_sync(f->node) : 0;
+    return e ? e : r;
+}
 static long made_read(File *f, uint64_t buf, uint64_t n, uint64_t off)
 {
     size_t len;
@@ -860,7 +867,7 @@ static long sys_statx(Proc *p, uint64_t dirfd, uint64_t upath, uint64_t flags, u
     if (f) file_put(f);
     if (!n) return err ? err : -EBADF;
     stat_node(&s, n);
-    if (n->vol && TYPE(n) == S_IFREG) x.mask |= 0x2000, x.direct_memory = x.direct_offset = PAGE; /* what O_DIRECT reads have to be aligned to, to be that */
+    if (n->vol && TYPE(n) == S_IFREG) x.mask |= 0x2000, x.direct_memory = x.direct_offset = PAGE; /* what O_DIRECT has to be aligned to, to be that */
     node_put(n);
     x.nlink = (uint32_t)s.nlink, x.mode = (uint16_t)s.mode, x.ino = s.ino, x.size = s.size, x.blocks = s.blocks;
     x.atime.sec = x.btime.sec = x.ctime.sec = x.mtime.sec = (int64_t)s.times[0];

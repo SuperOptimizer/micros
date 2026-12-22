@@ -86,9 +86,10 @@ real machine" is how to try, and what it will and will not do to the machine.
   before the kernel turns the machine off. What has been read or waits to be written is kept in up to an eighth of
   memory (`cache=MiB`). What a program will want next of a file it goes through is read ahead
   of it, up to 4 MiB, for any number of readers of one file at once. A program that opens a file with `O_DIRECT`
-  has what it reads put into its own memory by the drive, past the cache and with no copy, where place and memory are aligned to 4 KiB
-  (the rest comes through the cache, as all writes go); what the cache has is taken from there, so it never reads what is out of
-  date. A disk that fails to write is not written to again, and programs get `EIO`.
+  has what it reads put into its own memory by the drive, and what it writes taken from there, past the cache and with no copy, where place and
+  memory are aligned to 4 KiB (the rest goes through the cache). The two ways can be mixed: neither ever reads what is out of
+  date. Any number of threads write over parts of one file at once like that; what makes a file longer goes one at a time. `O_SYNC` and
+  `O_DSYNC`: a write returns when it is there to stay. A disk that fails to write is not written to again, and programs get `EIO`.
   An SSD is told what is free (TRIM): some ten seconds after a file is gone, in the background, and before the kernel turns the
   machine off. `trim=SECONDS` is another time, `trim=off` never; `fstrim`'s call (`FITRIM`) tells it of everything that is free, as after
   many starts, or on a volume made on Linux. `tools/mfs.py` makes volumes
@@ -264,6 +265,8 @@ bad block at the log's very end cannot be told from a power cut; one of the two 
 no checksum. How fast it is has not been measured where it would mean something: only in QEMU without KVM, on a disk made to take
 2 ms for every request, where reading ahead and many commands at once made one reader six times as fast (45 to 282 MiB/s) and one
 writer too (41 to 271); `O_DIRECT` was 1.2 to 1.7 times as fast again as reading through the cache.
+Writing with it came to 572 MiB/s where the cache made 157, and to 242 for 195 with those 2 ms; eight threads that write 4 KiB here and there had some 2200 done a
+second then, where one after the other would be 500 at best.
 The cache has 64 locks: with one, four processors running `speed` found it taken 15 times in 100, now 4 in 1000. That is no faster
 in QEMU, where the rest of a read takes so much longer; what it is worth on 32 threads only the machine can tell. `speed /VOLUME` (`tests/glibc/speed.c`, in the initrd) measures it on any machine. Nor has it run with more than 160 MiB,
 or many thousands of files: all names and extents are in memory, and read at boot.
@@ -335,7 +338,7 @@ GPUs, xHCI controllers with no keyboard on them, a serial header. So, in order:
 1. A first start there from the USB stick, and whatever its report and its failures say.
 2. Network, the rest of it: the card on the real machine, and whether it does checksums and segments well enough to be
    asked to always; TCP at speed, what is left of it (a queue per processor, no copy at all on the way out); TLS 1.3 for our tools.
-3. Storage at speed, the rest of it: writing past the cache, a host memory
+3. Storage at speed, the rest of it: a host memory
    buffer for drives without memory of their own; making and unmounting volumes from within.
 4. GPUs: PCI passthrough of BARs, DMA memory and interrupts to the process that runs nvrm.
 5. xHCI and a keyboard; the power button by interrupt.

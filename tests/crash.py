@@ -50,6 +50,9 @@ class Model:  # the tree as it should be: name -> [contents], None for a directo
         elif op == "append":
             f = t.setdefault(a, [b""])
             f[0] += pattern(len(f[0]), n[0], n[1])
+        elif op == "behind":
+            f = t.setdefault(a, [b""])
+            f[0] += pattern(len(f[0]), n[0] + n[1], n[2])
         elif op == "over":
             f = t[a]
             f[0] = f[0][: n[0]] + pattern(n[0], n[1], n[2]) + f[0][n[0] + n[1] :]
@@ -74,12 +77,13 @@ class Model:  # the tree as it should be: name -> [contents], None for a directo
 def invent(rnd, steps):
     m, out, serial, sets = Model(), [], 0, []
     while len(out) < steps:
-        files = [k for k, v in m.t.items() if v is not None and not k.startswith("m")]
+        files = [k for k, v in m.t.items() if v is not None and k[0] not in "mb"]
+        raw = [k for k in m.t if k[0] == "b"]
         dirs = [k for k, v in m.t.items() if v is None]
         serial += 1
         new = rnd.choice([d + "/" for d in dirs] + [""] * 3) + "f%d" % serial
         size = rnd.choice([rnd.randrange(1, 300), rnd.randrange(1, 40000), rnd.randrange(1, 900000)])
-        salt, op = rnd.randrange(1 << 18), rnd.randrange(17)
+        salt, op = rnd.randrange(1 << 18), rnd.randrange(22)
         total = sum(len(v[0]) for v in m.t.values() if v)
         a = rnd.choice(files) if files else None
         if total > 5 << 20 or len(files) > 60:
@@ -88,12 +92,24 @@ def invent(rnd, steps):
             s = "replace %s %d %d" % (new, size, salt)
         elif op == 2:
             s = "replace %s %d %d" % (a, size, salt)
+        elif op > 17:  # nothing but whole blocks, past the cache
+            b = rnd.choice(raw) if len(raw) > 2 else "b%d" % serial
+            have = len(m.t.get(b, [b""])[0]) // 4096
+            if have > 100:
+                s = "unlink %s" % b if op == 21 else "over %s %d %d %d" % (b, 4096 * rnd.randrange(60), 4096 * rnd.randrange(1, 40), salt)
+            elif have and op < 21:
+                at = rnd.randrange(have)
+                s = "over %s %d %d %d" % (b, 4096 * at, 4096 * rnd.randrange(1, have - at + 1), salt)
+            else:
+                s = "append %s %d %d" % (b, 4096 * rnd.randrange(1, 60), salt)
+        elif op == 17:
+            s = "behind %s %d %d %d" % (a, 4096 * rnd.randrange(1, 9) - len(m.t[a][0]) % 4096, 4096 * rnd.randrange(1, 20), salt)
         elif op > 13:
             s = "rewrite %s %d %d" % (a, size if op == 14 else min(max(len(m.t[a][0]), 1), 1 << 20), salt)
         elif op < 5:
             s = "append %s %d %d" % (a if len(m.t[a][0]) < 1 << 20 else new, size, salt)
         elif op == 5 and len(m.t[a][0]) > 1:
-            at = rnd.randrange(len(m.t[a][0]) - 1)
+            at = rnd.randrange(len(m.t[a][0]) - 1) & (-4096 if rnd.random() < 0.7 else -1)  # mostly as a write past the cache has to be
             s = "over %s %d %d %d" % (a, at, rnd.randrange(1, min(len(m.t[a][0]) - at, 100000) + 1), salt)
         elif op == 6:
             s = "unlink %s" % a
@@ -131,9 +147,9 @@ def excused(s, name, now, old, new):  # what a step under way may have made of o
     if op == "replace" and name == "tmp" or op == "many":
         return now == b"" or op == "replace"  # there, and its contents not yet
     if op == "rewrite":
-        return now == b""
-    if op == "append":
-        return now == b"" and old is None
+        return now is not None and new.startswith(now)  # (the whole blocks go first when they go past the cache)
+    if op in ("append", "behind"):
+        return now is not None and new.startswith(now) and now.startswith(old or b"")
     return op == "over" and now is not None and mixed(now, old, new)
 
 

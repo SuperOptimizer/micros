@@ -179,6 +179,7 @@ again:
     if (at != goal) p->cursor = at + *got;
     return at;
 }
+void vol_unalloc(Vol *v, uint64_t at, uint64_t count) { mark(v, at, count, false); }
 static void give_up(Vol *v, uint64_t at, uint64_t count) /* free once what is in pend is on the disk */
 {
     if (!v->loading && !runs_add(&v->p->frees, at, count, true)) failed(v, "no memory");

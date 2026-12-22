@@ -1,6 +1,6 @@
 /* How fast a volume is: `speed DIR [MiB]` writes a file of that size there (256), reads it by one reader from start to end, by one
    that wants it straight in its memory (O_DIRECT), by eight that each have a part of it, and by as many that want 4 KiB here and
-   there, and removes it. What is read has to come from the disk, so the file should be larger than the memory for the disks'
+   there, writes one straight from its memory, over the first, and here and there in it by eight, and removes them. What is read has to come from the disk, so the file should be larger than the memory for the disks'
    contents: cache=16 on the command line, say. Then how fast what is in memory is read, 4 KiB here and there: by one, and by one for
    each processor, everybody in a small file of his own. */
 #define _GNU_SOURCE
@@ -50,6 +50,15 @@ static void *reader(void *arg)
         bad += pread(fd, b, PAGE, (off_t)at) != PAGE || *(uint64_t *)b != word(at);
     }
     free(b);
+    return (void *)(uintptr_t)bad;
+}
+static void *over(void *arg)
+{
+    uint64_t x = (uint64_t)(uintptr_t)arg * 977 + 1, bad = 0;
+    unsigned char *b = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (b == MAP_FAILED) return (void *)1;
+    memset(b, 9, PAGE);
+    for (int i = 0; i < WANTED; i++) bad += pwrite(dfd, b, PAGE, (off_t)((x = x * 6364136223846793005u + 1442695040888963407u) % (size / PAGE) * PAGE)) != PAGE;
     return (void *)(uintptr_t)bad;
 }
 enum { SMALL = 1 << 20 };
@@ -115,7 +124,21 @@ int main(int argc, char **argv)
     t[4] = now();
     scattered = 1, bad += together(READERS, reader);
     t[5] = now();
+    int wfd = open("speed.tmp", O_WRONLY | O_DIRECT), nfd = open("speed.new", O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT, 0600);
+    bad += wfd < 0 || nfd < 0;
+    double s[4];
+    s[0] = now();
+    for (uint64_t at = 0; at < size; at += BUF) bad += write(nfd, b, BUF) != BUF;
+    bad += fsync(nfd) != 0;
+    s[1] = now();
+    for (uint64_t at = 0; at < size; at += BUF) bad += write(wfd, b, BUF) != BUF;
+    bad += fsync(wfd) != 0;
+    s[2] = now();
+    close(nfd), unlink("speed.new");
+    dfd = wfd, bad += together(READERS, over);
+    s[3] = now();
     unlink("speed.tmp");
+    printf("speed: straight: MiB/s: %.0f written, %.0f written over; %.0f times 4 KiB a second by %d\n", mib / (s[1] - s[0]), mib / (s[2] - s[1]), READERS * WANTED / (s[3] - s[2]), READERS);
     printf("speed: MiB/s: %.0f written, %.0f read, %.0f straight, %.0f read by %d; %.0f times 4 KiB a second by %d\n", mib / (t[1] - t[0]), mib / (t[2] - t[1]), mib / (t[3] - t[2]), mib / (t[4] - t[3]),
            READERS, READERS * WANTED / (t[5] - t[4]), READERS);
     int cpus = (int)sysconf(_SC_NPROCESSORS_ONLN);

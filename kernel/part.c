@@ -30,10 +30,10 @@ static int pages(Blk *b, uint64_t lba, const uint64_t *pa, uint32_t n, bool writ
     Part *p = b->dev;
     return lba + (uint64_t)n * (PAGE / b->block_size) > b->nblocks ? -1 : p->of->pages(p->of, p->start + lba, pa, n, write);
 }
-static bool begin(Blk *b, uint64_t lba, const uint64_t *pa, uint32_t n, BlkIo *io)
+static bool begin(Blk *b, uint64_t lba, const uint64_t *pa, uint32_t n, bool write, BlkIo *io)
 {
     Part *p = b->dev;
-    return lba + (uint64_t)n * (PAGE / b->block_size) <= b->nblocks && p->of->begin(p->of, p->start + lba, pa, n, io);
+    return lba + (uint64_t)n * (PAGE / b->block_size) <= b->nblocks && p->of->begin(p->of, p->start + lba, pa, n, write, io);
 }
 static int flush(Blk *b)
 {

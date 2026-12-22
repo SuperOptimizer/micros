@@ -458,6 +458,156 @@ static void *lender(void *arg)
     if (fd >= 0) close(fd);
     return NULL;
 }
+/* O_DIRECT, writing: from the program's memory to the disk, among writes and reads that go by way of the cache, over what is there, into holes, past
+   the end; `shadow` is what the file should be. */
+static void direct_write(void)
+{
+    enum { MOST = 5 << 20 };
+    unsigned char *a = area_new();
+    int fd = open("straight", O_RDWR | O_CREAT | O_EXCL | O_DIRECT, 0600), plain = open("straight", O_RDWR);
+    if (!a || (fd < 0 && errno == EINVAL)) return;
+    CHECK(fd >= 0 && plain >= 0);
+    uint64_t size = 0;
+    memset(shadow, 0, MOST + BUF);
+    seed = 77;
+    for (int i = 0; i < 900; i++) {
+        uint64_t off = rnd(MOST / 4096) * 4096ull, n = (1 + rnd(rnd(4) ? 8 : 250)) * 4096ull, at = rnd(8) * 4096;
+        int how = (int)rnd(10);
+        if (how == 0) off += rnd(4096), n -= rnd(4095), at += rnd(4096); /* as it comes */
+        if (how == 1) n -= rnd(4095);                                    /* the end is not whole */
+        if (off > size && rnd(3)) off = size / 4096 * 4096;              /* mostly at the end, so that there are not only holes */
+        if (how < 7) {
+            fill(a + at, off, n, (uint32_t)i);
+            ssize_t r = pwrite(how == 2 ? plain : fd, a + at, n, (off_t)off);
+            if (r == -1 && errno == EINVAL && how < 2) continue; /* (Linux takes only what is whole) */
+            CHECK(r == (ssize_t)n);
+            fill(shadow + off, off, n, (uint32_t)i);
+            if (off + n > size) size = off + n;
+        } else if (how == 7) {
+            uint64_t to = rnd(3) ? size : rnd((uint32_t)size + 1);
+            CHECK(!ftruncate(fd, (off_t)to));
+            if (to < size) memset(shadow + to, 0, size - to);
+            size = to;
+        } else {
+            uint64_t want = off >= size ? 0 : n < size - off ? n : size - off;
+            ssize_t r = pread(how == 8 ? plain : fd, a + at, n, (off_t)off);
+            CHECK(r == (ssize_t)want && !memcmp(a + at, shadow + off, want));
+        }
+        if (i % 50 == 0) CHECK(!fsync(plain));
+    }
+    struct stat st;
+    CHECK(!fstat(fd, &st) && (uint64_t)st.st_size == size);
+    for (uint64_t off = 0; off < size; off += BUF) {
+        uint64_t n = size - off < BUF ? size - off : BUF;
+        CHECK(pread(plain, a, BUF, (off_t)off) == (ssize_t)n && !memcmp(a, shadow + off, n));
+    }
+    /* cut inside a block, and longer again by a write further on: what was cut off is not there any more */
+    fill(a, 0, 65536, 6);
+    CHECK(!ftruncate(fd, 0) && pwrite(fd, a, 65536, 0) == 65536 && !ftruncate(fd, 5000) && pwrite(fd, a, 4096, 16384) == 4096);
+    CHECK(pread(plain, buf, 65536, 0) == 20480 && same(buf, 0, 5000, 6) && zeroes(buf + 5000, 11384) && same(buf + 16384, 0, 4096, 6));
+    /* from memory that may only be read, from the program itself, and from none */
+    fill(a, 0, 65536, 8);
+    CHECK(!ftruncate(fd, 0) && !mprotect(a, 32768, PROT_READ) && pwrite(fd, a, 65536, 0) == 65536);
+    const unsigned char *self = (const unsigned char *)((uintptr_t)direct_write & ~4095ul);
+    CHECK(pwrite(fd, self, 4096, 65536) == 4096 && pread(plain, buf, 69632, 0) == 69632 && same(buf, 0, 65536, 8) && !memcmp(buf + 65536, self, 4096));
+    CHECK(!munmap(a + 32768, 4096) && pwrite(fd, a, 65536, 4096) == 32768 && pwrite(fd, a + 32768, 4096, 0) == -1 && errno == EFAULT);
+    CHECK(pread(plain, buf, 69632, 0) == 69632 && same(buf, 0, 4096, 8) && same(buf + 4096, 0, 32768, 8) && same(buf + 36864, 36864, 28672, 8));
+    CHECK(!munmap(a, 32768) && !munmap(a + 36864, AREA - 36864) && !close(plain) && !close(fd));
+    CHECK((fd = open("straight", O_WRONLY | O_SYNC)) >= 0 && write(fd, buf, 5000) == 5000 && !close(fd) && !unlink("straight"));
+}
+/* Several write to one file at once like that, each to parts of his own, and then read them through the cache, while others go through all of it from
+   end to end and fill the cache with it: what has been written is what is read, always. */
+enum { OVERS = 4, TILE = 32768, TILES = 128 };
+static void *over(void *arg)
+{
+    unsigned me = (unsigned)(uintptr_t)arg, x = me * 7919 + 1;
+    int fd = open("over", O_RDWR | O_DIRECT), plain = open("over", O_RDONLY);
+    unsigned char *a = area_new();
+    for (int i = 0; a && i < 600; i++) {
+        x = x * 1103515245 + 12345;
+        off_t off = (off_t)((x >> 8) % (TILES / OVERS) * OVERS + me) * TILE;
+        fill(a, (uint64_t)off, TILE, (uint32_t)i); /* twice, as only what the cache does not have is written along with others */
+        if (pwrite(fd, a + 2 * TILE, TILE, off) != TILE || pwrite(fd, a, TILE, off) != TILE || pread(plain, a + TILE, TILE, off) != TILE || memcmp(a, a + TILE, TILE)) {
+            CHECK(!"what was written over is what is read");
+            break;
+        }
+    }
+    if (a) munmap(a, AREA);
+    close(fd), close(plain);
+    return NULL;
+}
+static void *through(void *arg)
+{
+    int fd = open("over", O_RDONLY);
+    static _Thread_local unsigned char b[65536];
+    (void)arg;
+    while (flowing)
+        for (off_t off = 0; pread(fd, b, sizeof b, off) > 0;) off += sizeof b;
+    close(fd);
+    return NULL;
+}
+static void overs(void)
+{
+    pthread_t t[OVERS], u[2];
+    int fd = open("over", O_RDWR | O_CREAT | O_EXCL, 0600), d = open("over", O_RDONLY | O_DIRECT);
+    if (d < 0 && errno == EINVAL) return;
+    for (int i = 0; i < TILES * TILE / BUF; i++) CHECK(write(fd, buf, BUF) == BUF);
+    CHECK(!fsync(fd));
+    flowing = 1;
+    for (int i = 0; i < 2; i++) CHECK(!pthread_create(&u[i], NULL, through, NULL));
+    for (int i = 0; i < OVERS; i++) CHECK(!pthread_create(&t[i], NULL, over, (void *)(uintptr_t)i));
+    for (int i = 0; i < OVERS; i++) CHECK(!pthread_join(t[i], NULL));
+    flowing = 0;
+    for (int i = 0; i < 2; i++) CHECK(!pthread_join(u[i], NULL));
+    unsigned char *a = area_new(); /* the cache and the disk have the same */
+    for (int i = 0; a && i < TILES * TILE / BUF; i++) CHECK(pread(fd, buf, BUF, i * BUF) == BUF && !fsync(fd) && pread(d, a, BUF, i * BUF) == BUF && !memcmp(a, buf, BUF));
+    if (a) munmap(a, AREA);
+    CHECK(!close(fd) && !close(d) && !unlink("over"));
+}
+/* The memory that a disk is reading from is given back meanwhile: only what the program had there gets into the file. */
+static void *giver(void *arg)
+{
+    int fd = open("given", O_WRONLY | O_DIRECT);
+    (void)arg;
+    for (int i = 0; fd >= 0 && flowing; i++) {
+        unsigned char *p = lent;
+        if (p && pwrite(fd, p, 4 << 20, (off_t)(i % 2) << 22) == 0) break;
+    }
+    if (fd >= 0) close(fd);
+    return NULL;
+}
+static void given(void)
+{
+    pthread_t t;
+    int fd = open("given", O_RDWR | O_CREAT | O_EXCL, 0600);
+    memset(buf, 0x5a, BUF);
+    for (int i = 0; i < 8; i++) CHECK(write(fd, buf, BUF) == BUF);
+    flowing = 1;
+    CHECK(!fsync(fd) && !pthread_create(&t, NULL, giver, NULL));
+    for (int i = 0; i < 40 && !failed; i++) {
+        unsigned char *p = area_new(), *q;
+        if (!p) break;
+        memset(p, 0x5a, AREA);
+        lent = p;
+        struct timespec ts = {0, 300000 + i % 7 * 400000};
+        nanosleep(&ts, NULL);
+        lent = NULL;
+        CHECK(mmap(p, AREA, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == p);
+        if ((q = area_new())) memset(q, 0xa5, AREA), munmap(q, AREA);
+        CHECK(!munmap(p, AREA));
+    }
+    flowing = 0;
+    CHECK(!pthread_join(t, NULL));
+    for (int i = 0; i < 8; i++) {
+        CHECK(pread(fd, buf, BUF, i * BUF) == BUF);
+        for (size_t k = 0; k < BUF; k++)
+            if (buf[k] != 0x5a) {
+                CHECK(!"only what the program had there is in the file");
+                break;
+            }
+    }
+    CHECK(!close(fd) && !unlink("given"));
+}
 static void taken(void)
 {
     pthread_t t[2];
@@ -591,7 +741,7 @@ int main(int argc, char **argv)
         double t1 = now();
         big_check();
         double t2 = now();
-        direct(), taken(), crowd();
+        direct(), taken(), direct_write(), overs(), given(), crowd();
         sparse(0), mess_check(mess(-1)), small_check(1);
         for (int i = 0; i < WRITERS; i++) {
             char name[32];
@@ -606,7 +756,7 @@ int main(int argc, char **argv)
     }
     big_write();
     double t1 = now();
-    big_check(), sparse(1), direct(), crowd();
+    big_check(), sparse(1), direct(), direct_write(), overs(), crowd();
     CHECK((fd = open("mess", O_RDWR | O_CREAT | O_EXCL, 0600)) >= 0);
     uint64_t size = mess(fd);
     CHECK(!close(fd));

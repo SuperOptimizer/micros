@@ -197,7 +197,7 @@ void uvm_zero(uint64_t root, uint64_t va, uint64_t len);
 int uvm_write(uint64_t root, uint64_t va, const void *src, uint64_t n); /* into a space that need not be the current one */
 uint64_t uvm_resolve(uint64_t root, uint64_t va);
 int uvm_move(uint64_t root, uint64_t from, uint64_t to, uint64_t len); /* pages to addresses where there are none; 0, or -1 and nothing moved */
-uint32_t uvm_pages(uint64_t root, uint64_t va, uint32_t n, uint64_t *pa); /* where up to n pages from va on are, as far as the program may write to them: how many */
+uint32_t uvm_pages(uint64_t root, uint64_t va, uint32_t n, bool into, uint64_t *pa); /* where up to n pages from va on are, as far as they are the program's own and it may read them (into: write to them): how many */
 uint64_t uvm_common(uint64_t root, uint64_t va);                        /* where va is, if that is memory shared with other processes; or 0 */
 uint64_t uvm_flags(uint64_t root, uint64_t va);                         /* what the page at va may be used for, or 0: there is none */
 int uvm_share(uint64_t to, uint64_t from); /* an image's pages, mapped in `to` as well, shared; 0 or -1 */
@@ -414,7 +414,7 @@ typedef struct Blk {
     uint32_t block_size;
     int (*rw)(struct Blk *b, uint64_t lba, uint32_t n, void *buf, bool write); /* buf: direct-map memory; 0 or -1 */
     int (*pages)(struct Blk *b, uint64_t lba, const uint64_t *pa, uint32_t n, bool write); /* n whole pages of memory, wherever each is; the list lies inside one page */
-    bool (*begin)(struct Blk *b, uint64_t lba, const uint64_t *pa, uint32_t n, BlkIo *io); /* the same, to read, without waiting: io->done is told. false: not now, and nothing was begun */
+    bool (*begin)(struct Blk *b, uint64_t lba, const uint64_t *pa, uint32_t n, bool write, BlkIo *io); /* the same without waiting: io->done is told. false: not now, and nothing was begun */
     int (*flush)(struct Blk *b); /* what has been written stays written if the power goes */
     int (*trim)(struct Blk *b, const BlkRun *r, uint32_t n); /* what is in these runs of blocks, BLK_RUNS at most, is wanted by nobody, and what is read there
                                     from now on may be anything. 0; -1: the disk would not; -2: it has not answered, and may do it yet. null: it knows nothing of this */
@@ -597,7 +597,7 @@ typedef struct { /* an address space and what is where in it: shared by a proces
     uint64_t brk0, brk; /* the heap after the image: where it began, where it ends */
     Vma *vmas;          /* the ranges mmap gave out, highest first, neighbours merged */
     Image *image;       /* the pages it shares with others that run the same program, or null */
-    RwLock lent;        /* held for reading while a disk writes straight into its pages: none is given back meanwhile (after `lock`, and after a file's) */
+    RwLock lent;        /* held for reading while a disk writes straight into its pages or reads from them: none is given back meanwhile (after `lock`, and after a file's) */
     _Atomic uint64_t stack_lo; /* the lowest address of the stack that has memory */
 } Space;
 typedef struct { /* what a process does about a signal: sigaction(2)'s structure, as the kernel gets it */

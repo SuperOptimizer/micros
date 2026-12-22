@@ -10,7 +10,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static unsigned char buf[1 << 20];
+#ifndef O_DIRECT
+#define O_DIRECT 040000
+#endif
+static _Alignas(4096) unsigned char buf[1 << 20];
 static void die(int step, const char *what)
 {
     printf("crash: step %d: %s (errno %d)\n", step, what, errno);
@@ -32,16 +35,26 @@ int main(void)
     int here = open(".", O_RDONLY);
     while (fgets(line, sizeof line, f)) {
         step++;
-        int ok = 0;
+        char *name = strchr(line, ' '), *in = name ? strchr(name, '/') : NULL;
+        /* every other one past the cache, as far as it is in whole blocks; and all that is written to files called b..., which the cache never sees */
+        int ok = 0, past = step % 2 || (name && (in ? in : name)[1] == 'b') ? O_DIRECT : 0;
         if (sscanf(line, "replace %199s %u %u", a, &x, &y) == 3) /* the way to do it: whole or not at all */
-            fill(0, x, y), ok = all(open("tmp", O_WRONLY | O_CREAT | O_TRUNC, 0644), x) && !rename("tmp", a) && !fsync(here);
+            fill(0, x, y), ok = all(open("tmp", O_WRONLY | O_CREAT | O_TRUNC | past, 0644), x) && !rename("tmp", a) && !fsync(here);
         else if (sscanf(line, "rewrite %199s %u %u", a, &x, &y) == 3) /* the careless way: the blocks it had are free, but not before that is on the disk */
-            fill(0, x, y), ok = all(open(a, O_WRONLY | O_TRUNC), x);
+            fill(0, x, y), ok = all(open(a, O_WRONLY | O_TRUNC | past), x);
         else if (sscanf(line, "append %199s %u %u", a, &x, &y) == 3) {
             struct stat st;
-            if ((fd = open(a, O_WRONLY | O_CREAT | O_APPEND, 0644)) >= 0 && !fstat(fd, &st)) fill((uint32_t)st.st_size, x, y), ok = all(fd, x);
+            if ((fd = open(a, O_WRONLY | O_CREAT | O_APPEND | past, 0644)) >= 0 && !fstat(fd, &st)) fill((uint32_t)st.st_size, x, y), ok = all(fd, x);
+        } else if (sscanf(line, "behind %199s %u %u %u", a, &x, &y, &z) == 4) { /* some by way of the cache, what follows past it: never the second without the first */
+            struct stat st;
+            fd = open(a, O_WRONLY | O_CREAT | O_APPEND, 0644);
+            int direct = open(a, O_WRONLY | O_APPEND | O_DIRECT);
+            if (fd >= 0 && direct >= 0 && !fstat(fd, &st)) {
+                fill((uint32_t)st.st_size, x, z), ok = write(fd, buf, x) == x;
+                fill((uint32_t)st.st_size + x, y, z), ok &= write(direct, buf, y) == y && !fsync(here) && !fsync(fd) && !close(fd) && !close(direct);
+            }
         } else if (sscanf(line, "over %199s %u %u %u", a, &x, &y, &z) == 4)
-            fill(x, y, z), ok = (fd = open(a, O_WRONLY)) >= 0 && lseek(fd, x, SEEK_SET) == x && all(fd, y);
+            fill(x, y, z), ok = (fd = open(a, O_WRONLY | past | (step % 4 > 1 ? O_SYNC : 0))) >= 0 && lseek(fd, x, SEEK_SET) == x && (step % 4 > 1 ? write(fd, buf, y) == y && !close(fd) : all(fd, y));
         else if (sscanf(line, "cut %199s %u", a, &x) == 2)
             ok = (fd = open(a, O_WRONLY)) >= 0 && !ftruncate(fd, x) && !fsync(fd) && !close(fd);
         else if (sscanf(line, "unlink %199s", a) == 1)
