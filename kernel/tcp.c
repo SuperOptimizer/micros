@@ -793,33 +793,43 @@ static bool turn(Tcp *c, bool *busy)
     return *busy = true;
 }
 static void turn_over(Tcp *c, bool *busy) { *busy = false, wq_wake(&c->turn, ALL); }
-long tcp_read(Tcp *c, uint64_t ubuf, uint64_t n, unsigned how)
+long tcp_read(Tcp *c, uint64_t ubuf, uint64_t n, unsigned how, uint64_t before)
 {
     long r = 0;
+    bool peek = how & READ_PEEK;
+    uint32_t skip = peek ? (uint32_t)MIN(before, BUF) : 0;
+    /* A peek at all of it waits first, but for no more than surely comes while nothing is taken out: a sender need not fill the buffer to the last byte. */
+    uint32_t least = peek && (how & READ_ALL) ? (uint32_t)MIN(skip + MIN(MAX(n, 1), BUF), BUF / 2) : MIN(skip + 1, BUF);
     uint64_t done = 0, f = spin_lock(&c->lock);
     if (!turn(c, &c->reading)) {
         spin_unlock(&c->lock, f);
         return -ERESTART;
     }
 again:
-    while (!c->r_len && !c->rcv_fin && !c->err && c->state != CLOSED && !r)
+    while (c->r_len < least && !c->rcv_fin && !c->err && c->state != CLOSED && !r)
         if (c->state == LISTEN)
             r = -ENOTCONN;
-        else if (how & READ_NOWAIT)
+        else if (how & READ_NOWAIT) {
+            if (c->r_len > skip) break;
             r = -EAGAIN;
-        else {
+        } else {
             turn_over(c, &c->reading);
-            if (wq_wait(&c->rwait, &c->lock, 0, ATT_SIG | ATT_KILL) == INTERRUPTED || !turn(c, &c->reading)) {
+            bool cut = wq_wait(&c->rwait, &c->lock, 0, ATT_SIG | ATT_KILL) == INTERRUPTED;
+            if (cut && c->r_len > skip && !c->reading) { /* a part of what was to be looked at is there */
+                c->reading = true;
+                break;
+            }
+            if (cut || !turn(c, &c->reading)) {
                 spin_unlock(&c->lock, f);
                 return done ? (long)done : -ERESTART;
             }
         }
     if (!r && !c->r_len && c->err && !c->rcv_fin) /* (after the other side's FIN all there was has been read: that is the end, whatever came later) */
-        r = -c->err, c->err = done || (how & READ_MORE) ? c->err : 0;
+        r = -c->err, c->err = done || before ? c->err : 0;
     else if (!r && !c->r_len && c->state == CLOSED && !c->rcv_fin && !c->rip)
         r = -ENOTCONN;
-    while (!r && c->r_len && done < n) {
-        uint32_t take = (uint32_t)MIN(n - done, MIN(c->r_len, CHUNK)), at = c->r_head, n1 = MIN(take, BUF - at);
+    while (!r && c->r_len > skip && done < n) {
+        uint32_t take = (uint32_t)MIN(n - done, MIN(c->r_len - skip, CHUNK)), at = (c->r_head + skip) % BUF, n1 = MIN(take, BUF - at);
         spin_unlock(&c->lock, f);
         bool bad = copy_out(ubuf + done, c->rbuf + at, n1) || copy_out(ubuf + done + n1, c->rbuf, take - n1);
         f = spin_lock(&c->lock);
@@ -827,11 +837,16 @@ again:
             r = -EFAULT;
             break;
         }
-        c->r_head = (at + take) % BUF, c->r_len -= take, done += take;
+        done += take;
+        if (peek) {
+            skip += take;
+            continue;
+        }
+        c->r_head = (at + take) % BUF, c->r_len -= take;
         uint32_t free = BUF - c->r_len;
         if (c->state != CLOSED && !c->rcv_fin && (free - c->adv >= BUF / 4 || (c->adv < 2u * MSS && free >= 2u * MSS))) ack(c); /* the window has opened */
     }
-    if (!r && (how & READ_ALL) && done && done < n && (c->r_len || (!c->rcv_fin && c->state != CLOSED))) goto again;
+    if (!r && !peek && (how & READ_ALL) && done && done < n && (c->r_len || (!c->rcv_fin && c->state != CLOSED))) goto again;
     turn_over(c, &c->reading);
     spin_unlock(&c->lock, f);
     return done ? (long)done : r;

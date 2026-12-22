@@ -118,7 +118,7 @@ real machine" is how to try, and what it will and will not do to the machine.
   data is copied to or from a program under it; what a card brings in one interrupt is acknowledged once and wakes its reader once;
   a segment is copied once on its way out, and the card told once for all that go together; an acknowledgement waits up to
   40 ms for an answer to go with, unless that turns out to hold the other side up. Without: timestamps, Nagle's algorithm, urgent
-  data, keep-alive of our own (another side's is answered); socket options are accepted and ignored, and so is `MSG_PEEK`: what was looked at is gone.
+  data, keep-alive of our own (another side's is answered); socket options are accepted and ignored.
 
 The clock knows the date, from the machine's real-time clock at boot (taken to be in UTC).
 

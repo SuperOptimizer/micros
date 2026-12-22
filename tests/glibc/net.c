@@ -164,6 +164,56 @@ static void stream(unsigned exchanges)
     CHECK(r >= 0 && connect(r, (struct sockaddr *)&a, sizeof a) < 0 && errno == ECONNREFUSED && !close(r));
     CHECK(socket(AF_INET6, SOCK_STREAM, 0) < 0 && errno == EAFNOSUPPORT);
 }
+static void nothing(int sig) { (void)sig; }
+/* Looking at what has come, which leaves it there: a stream's, in one piece and in several, all of what was asked for; and a datagram's. */
+static void look(void)
+{
+    int ls = socket(AF_INET, SOCK_STREAM, 0), s = socket(AF_INET, SOCK_STREAM, 0), c, d = socket(AF_INET, SOCK_DGRAM, 0);
+    char b[64] = "", b2[8] = "";
+    CHECK(ls >= 0 && s >= 0 && d >= 0 && !listen(ls, 1));
+    struct sockaddr_in a = at("127.0.0.1", port_of(ls)), from = {0};
+    CHECK(!connect(s, (struct sockaddr *)&a, sizeof a) && (c = accept(ls, NULL, NULL)) >= 0 && !close(ls));
+    CHECK(recv(c, b, 9, MSG_PEEK | MSG_DONTWAIT) < 0 && errno == EAGAIN);
+    write_all(s, "abcdef", 6);
+    CHECK(recv(c, b, 3, MSG_PEEK) == 3 && !memcmp(b, "abc", 3)); /* (it waits for something to come) */
+    while (recv(c, b, 9, MSG_PEEK) < 6) usleep(1000);
+    struct iovec v[3] = {{b, 2}, {b2, 3}, {b + 2, 50}};
+    struct msghdr m = {.msg_iov = v, .msg_iovlen = 3};
+    CHECK(recvmsg(c, &m, MSG_PEEK) == 6 && !memcmp(b, "abf", 3) && !memcmp(b2, "cde", 3));
+    CHECK(recv(c, b, 9, MSG_PEEK | MSG_WAITALL | MSG_DONTWAIT) == 6);
+    struct sigaction sa = {.sa_handler = nothing, .sa_flags = SA_RESTART}; /* a signal ends the wait for the rest: what is there is shown */
+    CHECK(!sigaction(SIGUSR1, &sa, NULL));
+    pid_t pid = fork();
+    if (!pid) {
+        for (;;) usleep(50000), kill(getppid(), SIGUSR1); /* (again and again: the first may come before the wait) */
+    }
+    CHECK(recv(c, b, 9, MSG_PEEK | MSG_WAITALL) == 6 && !kill(pid, SIGKILL) && waitpid(pid, NULL, 0) == pid);
+    pid = fork();
+    if (!pid) {
+        usleep(50000), write_all(s, "gh", 2), usleep(50000), write_all(s, "ij", 2);
+        _exit(0);
+    }
+    CHECK(recv(c, b, 10, MSG_PEEK | MSG_WAITALL) == 10 && !memcmp(b, "abcdefghij", 10));
+    CHECK(read(c, b, 4) == 4 && !memcmp(b, "abcd", 4) && recv(c, b, 20, MSG_PEEK) == 6 && !memcmp(b, "efghij", 6));
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && !status && !close(s));
+    CHECK(recv(c, b, 20, MSG_PEEK | MSG_WAITALL) == 6 && recv(c, b, 20, 0) == 6 && !memcmp(b, "efghij", 6)); /* (the end has come, there will be no more) */
+    CHECK(recv(c, b, 20, MSG_PEEK) == 0 && recv(c, b, 20, 0) == 0 && !close(c));
+
+    a = at("127.0.0.1", 0);
+    CHECK(!bind(d, (struct sockaddr *)&a, sizeof a));
+    a.sin_port = htons((uint16_t)port_of(d));
+    CHECK(sendto(d, "marco", 5, 0, (struct sockaddr *)&a, sizeof a) == 5 && sendto(d, "polo", 4, 0, (struct sockaddr *)&a, sizeof a) == 4);
+    socklen_t l = sizeof from;
+    CHECK(recvfrom(d, b, 3, MSG_PEEK, (struct sockaddr *)&from, &l) == 3 && !memcmp(b, "mar", 3) && from.sin_port == a.sin_port);
+    CHECK(recv(d, NULL, 0, MSG_PEEK | MSG_TRUNC) == 5);
+    m.msg_iovlen = 1;
+    CHECK(recvmsg(d, &m, MSG_PEEK) == 2 && (m.msg_flags & MSG_TRUNC) && recvmsg(d, &m, MSG_PEEK | MSG_TRUNC) == 5);
+    v[0].iov_len = 5;
+    CHECK(recvmsg(d, &m, MSG_PEEK) == 5 && !m.msg_flags && !memcmp(b, "marco", 5));
+    CHECK(recv(d, b, 64, 0) == 5 && !memcmp(b, "marco", 5) && recv(d, b, 2, MSG_TRUNC) == 4);
+    CHECK(recv(d, b, 64, MSG_PEEK | MSG_DONTWAIT) < 0 && errno == EAGAIN && !close(d));
+}
 /* recv and recvmsg that wait for all they asked for, which comes in pieces: until it is there, the end has come, or they were not to wait. */
 static void whole(void)
 {
@@ -172,6 +222,9 @@ static void whole(void)
     CHECK(ls >= 0 && s >= 0 && !listen(ls, 1));
     struct sockaddr_in a = at("127.0.0.1", port_of(ls));
     CHECK(!connect(s, (struct sockaddr *)&a, sizeof a) && (c = accept(ls, NULL, NULL)) >= 0 && !close(ls));
+    write_all(s, "abc", 3);
+    while (recv(c, buf, 3, MSG_PEEK) < 3) usleep(1000);
+    CHECK(recv(c, buf, 9, MSG_WAITALL | MSG_DONTWAIT) == 3 && recv(c, buf, 9, MSG_WAITALL | MSG_DONTWAIT) < 0 && errno == EAGAIN);
     pid_t pid = fork();
     if (!pid) {
         unsigned char out[1000];
@@ -188,12 +241,11 @@ static void whole(void)
     struct msghdr m = {.msg_iov = v, .msg_iovlen = 3};
     CHECK(recvmsg(c, &m, MSG_WAITALL) == 3000);
     for (size_t i = 0; i < 3000; i++) CHECK(buf[i] == pattern(2000 + i));
-    CHECK(recv(c, buf, 3000, MSG_WAITALL | MSG_DONTWAIT) < 3000);
     int status;
     CHECK(waitpid(pid, &status, 0) == pid && !status);
     size_t got = 0;
     for (ssize_t n; (n = recv(c, buf, sizeof buf, MSG_WAITALL)) != 0; got += (size_t)n) CHECK(n > 0); /* the last is short: the end */
-    CHECK(got <= 3000 && !close(c));
+    CHECK(got == 3000 && !close(c));
 }
 /* Many threads at once. Callers call servers in every way there is: 's' sends a stream, which the server counts and checks; 'r' sends one
    that the server drops unread; or they hang up at once, or before the call has got anywhere. Meanwhile listeners go away with calls
@@ -346,6 +398,7 @@ int main(int argc, char **argv)
     }
     throng(strcmp(argv[1], "bad") ? 8 : 4);
     whole();
+    look();
     datagrams();
     stream(strcmp(argv[1], "bad") ? 1000 : 100);
     printf("net: ok\n");

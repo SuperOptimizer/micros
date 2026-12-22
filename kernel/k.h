@@ -477,8 +477,9 @@ long tcp_bind(Tcp *c, uint32_t ip, uint16_t port);
 long tcp_listen(Tcp *c, int backlog);
 long tcp_connect(Tcp *c, uint32_t ip, uint16_t port, bool nonblock);
 Tcp *tcp_accept(Tcp *c, bool nonblock, long *err);
-enum { READ_NOWAIT = 1, READ_ALL = 2, READ_MORE = 4 }; /* all: it waits for n bytes, not just for some; more: some were read already, so an error is left for the next call */
-long tcp_read(Tcp *c, uint64_t ubuf, uint64_t n, unsigned how);   /* into the calling process's memory */
+enum { READ_NOWAIT = 1, READ_ALL = 2, READ_PEEK = 4 }; /* all: it waits for n bytes, not just for some; peek: what is read stays there */
+long tcp_read(Tcp *c, uint64_t ubuf, uint64_t n, unsigned how, uint64_t before); /* into the calling process's memory. before: how much the same call
+                                                                     has read already; a peek goes on after that, and an error is left for the next call */
 long tcp_write(Tcp *c, uint64_t ubuf, uint64_t n, bool nonblock);
 void tcp_shutdown(Tcp *c);                                        /* nothing more will be written */
 void tcp_close(Tcp *c);                                           /* the process is done with it; it ends by itself */

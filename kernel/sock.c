@@ -1,10 +1,10 @@
 /* Sockets: what a process opens to use the network, through Linux's calls. Internet addresses only (IPv4), of two
    kinds: datagrams (UDP) and streams (TCP, in tcp.c). A socket is an open file, so read, write, poll, dup and close
-   work on it as on any other. Options are accepted and mostly mean nothing here; of a message's flags only "do not
-   wait", "wait for all of it" and "no signal" are known. */
+   work on it as on any other. Options are accepted and mostly mean nothing here; of a message's flags "do not
+   wait", "wait for all of it", "only look", "no signal" and, for a datagram, "say how long it really was" are known. */
 #include "k.h"
 
-enum { O_NONBLOCK = 0x800, O_CLOEXEC = 0x80000, MSG_DONTWAIT = 0x40, MSG_WAITALL = 0x100, MORE = 1ull << 32 /* ours: some was received already */, MSG_NOSIGNAL = 0x4000, AF_INET = 2, STREAM = 1, DGRAM = 2 };
+enum { O_NONBLOCK = 0x800, O_CLOEXEC = 0x80000, MSG_DONTWAIT = 0x40, MSG_WAITALL = 0x100, MSG_PEEK = 2, MSG_TRUNC = 0x20, MSG_NOSIGNAL = 0x4000, AF_INET = 2, STREAM = 1, DGRAM = 2 };
 #define UDP_MAX   1472
 #define UDP_QUEUE (1 * MiB) /* of datagrams waiting to be read; more are dropped, as UDP may */
 typedef struct Dgram {
@@ -87,7 +87,7 @@ static long udp_tx(Sock *s, uint64_t ubuf, uint64_t n, uint32_t ip, uint16_t por
     if (!net_src(ip)) return -ENETUNREACH;
     return udp_send(ip, s->port, port, data, n, true) ? -EHOSTUNREACH : (long)n;
 }
-static long udp_rx(Sock *s, uint64_t ubuf, uint64_t n, bool nonblock, uint64_t uaddr, uint64_t ulen)
+static long udp_rx(Sock *s, uint64_t ubuf, uint64_t n, bool nonblock, uint64_t flags, uint64_t uaddr, uint64_t ulen)
 {
     uint64_t f = spin_lock(&s->lock);
     while (!s->head)
@@ -96,12 +96,13 @@ static long udp_rx(Sock *s, uint64_t ubuf, uint64_t n, bool nonblock, uint64_t u
             return nonblock ? -EAGAIN : -ERESTART;
         }
     Dgram *d = s->head;
-    if (!(s->head = d->next)) s->tail = &s->head;
-    s->queued -= d->len;
-    spin_unlock(&s->lock, f);
+    bool peek = flags & MSG_PEEK; /* it stays, for anybody to take: it is copied before the lock is let go */
+    if (!peek && !(s->head = d->next)) s->tail = &s->head;
+    if (!peek) s->queued -= d->len, spin_unlock(&s->lock, f);
     long r = copy_out(ubuf, d->data, MIN(n, d->len)) ? -EFAULT : addr_out(uaddr, ulen, d->src, d->sport); /* what does not fit is lost, as it is said to be */
-    if (!r) r = (long)MIN(n, d->len);
-    kfree(d);
+    if (!r) r = (long)(flags & MSG_TRUNC ? d->len : MIN(n, d->len));
+    if (peek) spin_unlock(&s->lock, f);
+    else kfree(d);
     return r;
 }
 
@@ -114,14 +115,14 @@ static long sock_tx(File *f, uint64_t ubuf, uint64_t n, uint64_t flags, uint32_t
     if (r == -EPIPE && !(flags & MSG_NOSIGNAL)) sig_send(t->proc, t->tid, 13 /* SIGPIPE */, nullptr);
     return r;
 }
-static long sock_rx(File *f, uint64_t ubuf, uint64_t n, uint64_t flags, uint64_t uaddr, uint64_t ulen)
+static long sock_rx(File *f, uint64_t ubuf, uint64_t n, uint64_t flags, uint64_t uaddr, uint64_t ulen, uint64_t before)
 {
     Sock *s = f->priv;
     bool nonblock = (f->flags & O_NONBLOCK) || (flags & MSG_DONTWAIT);
-    return s->type == DGRAM ? udp_rx(s, ubuf, n, nonblock, uaddr, ulen)
-                            : tcp_read(s->tcp, ubuf, n, (nonblock ? READ_NOWAIT : 0) | (flags & MSG_WAITALL ? READ_ALL : 0) | (flags & MORE ? READ_MORE : 0));
+    return s->type == DGRAM ? udp_rx(s, ubuf, n, nonblock, flags, uaddr, ulen)
+                            : tcp_read(s->tcp, ubuf, n, (nonblock ? READ_NOWAIT : 0) | (flags & MSG_WAITALL ? READ_ALL : 0) | (flags & MSG_PEEK ? READ_PEEK : 0), before);
 }
-static long sock_read(File *f, uint64_t buf, uint64_t n, uint64_t) { return sock_rx(f, buf, n, 0, 0, 0); }
+static long sock_read(File *f, uint64_t buf, uint64_t n, uint64_t) { return sock_rx(f, buf, n, 0, 0, 0, 0); }
 static long sock_write(File *f, uint64_t buf, uint64_t n, uint64_t) { return sock_tx(f, buf, n, 0, 0, 0); }
 static uint32_t sock_poll(File *f, uint32_t *stamp)
 {
@@ -184,18 +185,21 @@ static long sock_msg(File *f, uint64_t umsg, uint64_t flags, bool send)
     Addr a = {0};
     uint64_t v[2];
     long r, total = 0;
+    bool cut = false;
     if (copy_in(&m, umsg, sizeof m)) return -EFAULT;
     if (send && m.name && (r = addr_in(&a, m.name, m.namelen))) return r;
     if (s->type == DGRAM && m.iovlen != 1) return -EMSGSIZE;
     for (uint64_t i = 0; i < m.iovlen; i++) {
         if (copy_in(v, m.iov + 16 * i, 16)) return total ? total : -EFAULT;
-        r = send ? sock_tx(f, v[0], v[1], flags, addr_ip(&a), swap16(a.port)) : sock_rx(f, v[0], v[1], (flags & 0xffffffff) | (total ? MORE | (flags & MSG_WAITALL ? 0 : MSG_DONTWAIT) : 0), m.name, umsg + 8);
-        if (r < 0) return total ? total : r;
+        r = send ? sock_tx(f, v[0], v[1], flags, addr_ip(&a), swap16(a.port)) : sock_rx(f, v[0], v[1], flags | MSG_TRUNC | (total && !(flags & MSG_WAITALL) ? MSG_DONTWAIT : 0), m.name, umsg + 8, (uint64_t)total);
+        if (r < 0 && !total) return r;
+        if (r < 0) break;
+        if (!send && (uint64_t)r > v[1]) cut = true, r = flags & MSG_TRUNC ? r : (long)v[1]; /* a datagram that was longer */
         total += r;
         if ((uint64_t)r < v[1]) break;
     }
-    if (!send) { /* nothing came with it, and nothing was cut */
-        m.controllen = 0, m.flags = 0;
+    if (!send) { /* nothing came with it */
+        m.controllen = 0, m.flags = cut ? MSG_TRUNC : 0;
         if (copy_out(umsg + 40, &m.controllen, 8) || copy_out(umsg + 48, &m.flags, 4)) return -EFAULT;
     }
     return total;
@@ -250,7 +254,7 @@ bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
         if (a[4] && (*r = addr_in(&ad, a[4], a[5]))) break;
         *r = sock_tx(f, a[1], a[2], a[3], addr_ip(&ad), swap16(ad.port));
         break;
-    case 45: *r = sock_rx(f, a[1], a[2], (uint32_t)a[3], a[4], a[5]); break; /* recvfrom */
+    case 45: *r = sock_rx(f, a[1], a[2], a[3], a[4], a[5], 0); break; /* recvfrom */
     case 46: *r = sock_msg(f, a[1], a[2], true); break;
     case 47: *r = sock_msg(f, a[1], a[2], false); break;
     case 48: /* shutdown: of the writing side is all that does anything */
