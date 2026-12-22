@@ -35,6 +35,7 @@ typedef struct {
     uint8_t *txbuf, *rxbuf[NDESC];
     Spin tx_lock, rx_lock;
     uint32_t tx_head, tx_tail, rx_at; /* tx_head: the next to fill; tx_tail: the oldest the card may still have */
+    bool untold; /* frames were handed over and the card has not been told */
     Spin lock; /* the two below */
     WaitQ wait;
     bool link_changed;
@@ -171,10 +172,10 @@ static void tx_done(Rtl *n) /* tx_lock held: the descriptors the card has finish
 {
     while (n->tx_tail != n->tx_head && !(atomic_load(&n->tx[n->tx_tail].opts1) & OWN)) n->tx_tail = (n->tx_tail + 1) % NDESC;
 }
-static int rtl_send(Nic *nic, const void *frame, size_t len)
+static int rtl_send(Nic *nic, const Piece *p, int np, bool more)
 {
     Rtl *n = nic->dev;
-    if (len > 1514 || n->stopped) return -1;
+    if (n->stopped) return -1;
     uint64_t f = irq_save();
     if (atomic_load(&panicking)) { /* (whoever holds the lock may never run again) */
         if (!spin_try(&n->tx_lock)) {
@@ -186,18 +187,25 @@ static int rtl_send(Nic *nic, const void *frame, size_t len)
     tx_done(n);
     uint32_t i = n->tx_head, next = (i + 1) % NDESC;
     int r = -1;
-    if (next != n->tx_tail) {
-        uint8_t *b = n->txbuf + (size_t)i * TX_SIZE;
-        memcpy(b, frame, len);
+    uint8_t *b = n->txbuf + (size_t)i * TX_SIZE;
+    size_t len = next != n->tx_tail ? net_gather(b, 1514, p, np) : 0;
+    if (len) {
         if (len < 60) memset(b + len, 0, 60 - len), len = 60; /* the least a frame may be, less its check sequence */
         n->tx[i].addr = V2P(b), n->tx[i].opts2 = 0;
         atomic_store(&n->tx[i].opts1, OWN | FIRST | LAST | (i == NDESC - 1 ? RING_END : 0) | (uint32_t)len);
-        n->tx_head = next;
-        w16(n, TXPOLL, 1);
+        n->tx_head = next, n->untold = true;
         r = 0;
     }
+    if (n->untold && (!more || r)) n->untold = false, w16(n, TXPOLL, 1);
     spin_unlock(&n->tx_lock, f);
     return r;
+}
+static void rtl_push(Nic *nic)
+{
+    Rtl *n = nic->dev;
+    uint64_t f = spin_lock(&n->tx_lock);
+    if (n->untold && !n->stopped) n->untold = false, w16(n, TXPOLL, 1);
+    spin_unlock(&n->tx_lock, f);
 }
 static int rx_poll(Rtl *n) /* every frame that has arrived, up to the stack; how many there were */
 {
@@ -212,6 +220,7 @@ static int rx_poll(Rtl *n) /* every frame that has arrived, up to the stack; how
         atomic_store(&d->opts1, OWN | (s & RING_END) | RX_SIZE);
         n->rx_at = (n->rx_at + 1) % NDESC;
     }
+    if (got) net_rx_end();
     spin_unlock(&n->rx_lock, f);
     return got;
 }
@@ -337,7 +346,7 @@ static bool attach(PciDev *d)
     if (adv >= 0) phy_w(n, ADV_FAST, (uint16_t)(adv | 1 << 7 | 1 << 8)); /* 2.5 and 5 Gb/s */
     phy_w(n, BMCR, (uint16_t)(((ctl < 0 ? 0 : ctl) & ~(0x8000 | 0x0800 | 0x0400)) | 0x1000 | 0x0200));
     start(n);
-    n->nic.send = rtl_send, n->nic.stop = rtl_stop, n->nic.dev = n;
+    n->nic.send = rtl_send, n->nic.push = rtl_push, n->nic.stop = rtl_stop, n->nic.dev = n;
     kprintf("%s: RTL8126 (%03x) at %02x:%02x.%u, %02x:%02x:%02x:%02x:%02x:%02x%s\n", n->nic.name, xid, d->bus, d->dev, d->fn, mac[0], mac[1], mac[2],
             mac[3], mac[4], mac[5], n->poll ? ", no MSI-X: looked at 1000 times a second" : "");
     cards[ncards++] = n;

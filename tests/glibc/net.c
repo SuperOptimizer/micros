@@ -1,13 +1,15 @@
 /* Sockets, as a C program uses them. With an argument: over the loopback address, both ends here, which needs no
    network card: datagrams there and back, a stream of three megabytes checked byte by byte, many small exchanges, a
    connection made without waiting, a reader that takes its time, and the refusals (nobody listening, a port taken, a
-   datagram too long); "bad" says that the line loses things, and asks for fewer of the exchanges that wait for it. With none
+   datagram too long), and many threads that make, share and drop connections at once; "bad" says that the line loses things,
+   and asks for fewer of the exchanges that wait for it; "throng N": only the threads, for N rounds each. With none
    (as init, under microemu's tests/net.sh): the same kinds of thing with the machine at the other end of the cable. */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -162,6 +164,120 @@ static void stream(unsigned exchanges)
     CHECK(r >= 0 && connect(r, (struct sockaddr *)&a, sizeof a) < 0 && errno == ECONNREFUSED && !close(r));
     CHECK(socket(AF_INET6, SOCK_STREAM, 0) < 0 && errno == EAFNOSUPPORT);
 }
+/* Many threads at once. Callers call servers in every way there is: 's' sends a stream, which the server counts and checks; 'r' sends one
+   that the server drops unread; or they hang up at once, or before the call has got anywhere. Meanwhile listeners go away with calls
+   waiting, and one connection has two threads that write to it and two that read. */
+enum { SERVERS = 3, CALLERS = 6 };
+static int doors[SERVERS];
+static int throng_rounds;
+static void *server(void *arg)
+{
+    int ls = doors[(long)arg];
+    static _Thread_local unsigned char buf[30000];
+    for (;;) {
+        int c = accept(ls, NULL, NULL);
+        CHECK(c >= 0);
+        char what = 0;
+        if (read(c, &what, 1) == 1 && what == 's') {
+            unsigned long got = 0;
+            for (ssize_t n; (n = read(c, buf, sizeof buf)) != 0; got += (unsigned long)n) {
+                CHECK(n > 0);
+                for (ssize_t i = 0; i < n; i++) CHECK(buf[i] == pattern(got + (size_t)i));
+            }
+            write_all(c, &got, sizeof got);
+        }
+        CHECK(!close(c));
+        if (what == 'q') return NULL;
+    }
+}
+static void *caller(void *arg)
+{
+    unsigned luck = (unsigned)(long)arg * 7919 + 1;
+    static _Thread_local unsigned char buf[150000];
+    for (int i = 0; i < throng_rounds; i++) {
+        struct sockaddr_in a = at("127.0.0.1", port_of(doors[rand_r(&luck) % SERVERS]));
+        int how = rand_r(&luck) % 6, s = socket(AF_INET, SOCK_STREAM | (how == 5 ? SOCK_NONBLOCK : 0), 0);
+        CHECK(s >= 0);
+        CHECK(!connect(s, (struct sockaddr *)&a, sizeof a) || (how == 5 && errno == EINPROGRESS));
+        if (how < 3) {
+            unsigned long n = (unsigned long)rand_r(&luck) % sizeof buf, got = 0;
+            for (size_t k = 0; k < n; k++) buf[k] = pattern(k);
+            write_all(s, "s", 1), write_all(s, buf, n);
+            CHECK(!shutdown(s, SHUT_WR) && recv(s, &got, sizeof got, MSG_WAITALL) == sizeof got && got == n && read(s, buf, 1) == 0);
+        } else if (how == 3) {
+            CHECK(write(s, "r", 1) == 1);
+            for (int k = 0; k < 5 && write(s, buf, 20000) > 0; k++) {}
+            while (poll(&(struct pollfd){s, POLLIN, 0}, 1, 1000) == 1 && read(s, buf, 1000) > 0) {} /* (the reset that ends it can get lost) */
+        }
+        CHECK(!close(s));
+    }
+    return NULL;
+}
+static void *closer(void *arg)
+{
+    for (int i = 0; i < throng_rounds / 2; i++) {
+        int ls = socket(AF_INET, SOCK_STREAM, 0), c[4];
+        CHECK(ls >= 0 && !listen(ls, 3));
+        struct sockaddr_in a = at("127.0.0.1", port_of(ls));
+        for (int k = 0; k < 4; k++) {
+            CHECK((c[k] = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0)) >= 0);
+            CHECK(!connect(c[k], (struct sockaddr *)&a, sizeof a) || errno == EINPROGRESS || errno == ECONNREFUSED);
+        }
+        usleep((useconds_t)(i % 3) * 300);
+        CHECK(!close(ls));
+        for (int k = 0; k < 4; k++) CHECK(!close(c[k]));
+    }
+    return arg;
+}
+static int shared[2];
+static void *share_write(void *arg)
+{
+    unsigned char buf[5000];
+    memset(buf, (int)(long)arg, sizeof buf);
+    for (int i = 0; i < 100; i++) write_all(shared[0], buf, sizeof buf - (size_t)i);
+    return NULL;
+}
+static void *share_read(void *arg)
+{
+    unsigned char buf[7000];
+    unsigned long *sum = arg;
+    for (ssize_t n; (n = read(shared[1], buf, sizeof buf)) != 0;) {
+        CHECK(n > 0);
+        for (ssize_t i = 0; i < n; i++) *sum += buf[i];
+    }
+    return NULL;
+}
+static void throng(int rounds)
+{
+    pthread_t s[SERVERS], c[CALLERS], w[2], r[2], z;
+    unsigned long sums[2] = {0}, want = 0;
+    throng_rounds = rounds;
+    for (long i = 0; i < SERVERS; i++) {
+        CHECK((doors[i] = socket(AF_INET, SOCK_STREAM, 0)) >= 0 && !listen(doors[i], 32));
+        CHECK(!pthread_create(&s[i], NULL, server, (void *)i));
+    }
+    int ls = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(ls >= 0 && !listen(ls, 1) && (shared[0] = socket(AF_INET, SOCK_STREAM, 0)) >= 0);
+    struct sockaddr_in a = at("127.0.0.1", port_of(ls));
+    CHECK(!connect(shared[0], (struct sockaddr *)&a, sizeof a) && (shared[1] = accept(ls, NULL, NULL)) >= 0 && !close(ls));
+    for (long i = 0; i < CALLERS; i++) CHECK(!pthread_create(&c[i], NULL, caller, (void *)i));
+    CHECK(!pthread_create(&z, NULL, closer, NULL));
+    for (long i = 0; i < 2; i++) CHECK(!pthread_create(&w[i], NULL, share_write, (void *)(i + 1)) && !pthread_create(&r[i], NULL, share_read, &sums[i]));
+    for (int i = 0; i < 2; i++) pthread_join(w[i], NULL);
+    CHECK(!shutdown(shared[0], SHUT_WR));
+    for (int i = 0; i < 2; i++) pthread_join(r[i], NULL);
+    for (unsigned long i = 0; i < 100; i++) want += 3 * (5000 - i);
+    CHECK(sums[0] + sums[1] == want && !close(shared[0]) && !close(shared[1]));
+    for (int i = 0; i < CALLERS; i++) pthread_join(c[i], NULL);
+    pthread_join(z, NULL);
+    for (int i = 0; i < SERVERS; i++) {
+        struct sockaddr_in d = at("127.0.0.1", port_of(doors[i]));
+        int q = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(q >= 0 && !connect(q, (struct sockaddr *)&d, sizeof d) && write(q, "q", 1) == 1);
+        pthread_join(s[i], NULL);
+        CHECK(!close(q) && !close(doors[i]));
+    }
+}
 /* The machine at the other end (tests/net.py's): it sends a stream back with every byte changed, having lost some
    segments on the way in on purpose and sent some of its own out of turn; and it answers a datagram. */
 static void wire(void)
@@ -192,6 +308,12 @@ int main(int argc, char **argv)
         wire();
         return 0;
     }
+    if (argc > 2) {
+        throng(atoi(argv[2]));
+        printf("net: throng ok\n");
+        return 0;
+    }
+    throng(strcmp(argv[1], "bad") ? 8 : 4);
     datagrams();
     stream(strcmp(argv[1], "bad") ? 1000 : 100);
     printf("net: ok\n");

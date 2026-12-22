@@ -47,6 +47,7 @@ typedef struct {
     Desc *desc;
     Avail *avail;
     Used *used;
+    bool untold;  /* some were handed over and tell() has not followed */
     uint8_t *buf; /* SIZE for each descriptor */
     volatile uint16_t *bell;
 } Queue;
@@ -93,6 +94,7 @@ static void hand(Queue *q, uint16_t id) /* q->lock held: this buffer is the devi
 static void tell(Queue *q)
 {
     if (!(q->used->flags & QUIET)) *q->bell = q->no;
+    q->untold = false;
 }
 /* The next buffer that the device has done with, and how much it says it wrote there; NONE: there is none yet. */
 static uint16_t back(Queue *q, uint32_t *len)
@@ -105,11 +107,11 @@ static uint16_t back(Queue *q, uint32_t *len)
     return NONE;
 }
 
-static int virtio_send(Nic *nic, const void *frame, size_t len)
+static int virtio_send(Nic *nic, const Piece *p, int np, bool more)
 {
     Virtio *n = nic->dev;
     Queue *q = &n->out;
-    if (len > 1514 || n->stopped) return -1;
+    if (n->stopped) return -1;
     uint64_t f = irq_save();
     if (atomic_load(&panicking)) { /* (whoever holds the lock may never run again) */
         if (!spin_try(&q->lock)) {
@@ -121,17 +123,26 @@ static int virtio_send(Nic *nic, const void *frame, size_t len)
     uint32_t wrote;
     for (uint16_t id; n->nfree < q->size && (id = back(q, &wrote)) != NONE;) n->free[n->nfree++] = id;
     int r = -1;
-    if (n->nfree) {
-        uint16_t id = n->free[--n->nfree];
-        uint8_t *b = q->buf + (size_t)id * SIZE; /* (its first HEAD bytes stay zero) */
-        memcpy(b + HEAD, frame, len);
+    uint16_t id = n->nfree ? n->free[n->nfree - 1] : 0;
+    uint8_t *b = q->buf + (size_t)id * SIZE; /* (its first HEAD bytes stay zero) */
+    size_t len = n->nfree ? net_gather(b + HEAD, 1514, p, np) : 0;
+    if (len) {
+        n->nfree--;
         if (len < 60) memset(b + HEAD + len, 0, 60 - len), len = 60; /* the least a frame may be, less its check sequence */
         q->desc[id].len = (uint32_t)(HEAD + len);
-        hand(q, id), tell(q);
+        hand(q, id), q->untold = true;
         r = 0;
     }
+    if (q->untold && (!more || !n->nfree)) tell(q);
     spin_unlock(&q->lock, f);
     return r;
+}
+static void virtio_push(Nic *nic)
+{
+    Queue *q = &((Virtio *)nic->dev)->out;
+    uint64_t f = spin_lock(&q->lock);
+    if (q->untold) tell(q);
+    spin_unlock(&q->lock, f);
 }
 static int rx_poll(Virtio *n) /* every frame that has arrived, up to the stack; how many there were */
 {
@@ -143,7 +154,7 @@ static int rx_poll(Virtio *n) /* every frame that has arrived, up to the stack; 
         if (len > HEAD && len <= SIZE) net_rx(&n->nic, q->buf + (size_t)id * SIZE + HEAD, len - HEAD);
         hand(q, id);
     }
-    if (got) tell(q);
+    if (got) net_rx_end(), tell(q);
     spin_unlock(&q->lock, f);
     return got;
 }
@@ -282,7 +293,7 @@ static const char *attach(Virtio *n) /* what is wrong with it, or null */
     tell(&n->in);
     spin_unlock(&n->in.lock, f);
 
-    n->nic.send = virtio_send, n->nic.stop = virtio_stop, n->nic.drain = virtio_drain, n->nic.dev = n;
+    n->nic.send = virtio_send, n->nic.push = virtio_push, n->nic.stop = virtio_stop, n->nic.drain = virtio_drain, n->nic.dev = n;
     kprintf("%s: virtio-net at %02x:%02x.%u, %02x:%02x:%02x:%02x:%02x:%02x, %u buffers in, %u out%s\n", n->nic.name, d->bus, d->dev, d->fn, mac[0],
             mac[1], mac[2], mac[3], mac[4], mac[5], n->in.size, n->out.size, n->poll ? ", no MSI-X: looked at 1000 times a second" : "");
     if (mtu < 1500) kprintf("%s: datagrams of more than %u bytes do not get through there, it says, and we may send some\n", n->nic.name, mtu);

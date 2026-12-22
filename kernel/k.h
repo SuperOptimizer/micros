@@ -419,12 +419,18 @@ void nvme_init(void);
 void nvme_shutdown(void); /* the controllers told that the power is about to go */
 
 /* net.c: the network, and the cards driven so far: rtl8126.c; virtio.c, a virtual machine's */
+typedef struct {
+    const void *p;
+    size_t n;
+} Piece; /* of what goes out, which its driver puts together */
 typedef struct Nic {
     char name[8];
     uint8_t mac[6];
     bool up;       /* the link */
     uint32_t mbps;
-    int (*send)(struct Nic *n, const void *frame, size_t len); /* a whole frame without its check sequence, from anywhere: 0, or -1 if it could not go */
+    int (*send)(struct Nic *n, const Piece *p, int np, bool more); /* a whole frame without its check sequence, from anywhere: 0, or -1 if it could not go.
+                                                                  more: others follow at once, and then push(), before which the card need not hear of it */
+    void (*push)(struct Nic *n);
     void (*stop)(struct Nic *n);                               /* nothing more in or out */
     void (*drain)(struct Nic *n);                              /* until what was sent has left our memory, but not for long; null: nothing to wait for */
     void *dev;
@@ -436,13 +442,17 @@ size_t net_names(char *t, size_t cap);                  /* a process: who knows 
 void net_shutdown(void);                                /* before the power goes, or the machine starts again */
 void net_attach(Nic *n);                                /* a driver has a card ready */
 void net_rx(Nic *n, const uint8_t *frame, size_t len);  /* ... and a frame from it, in its interrupt */
+void net_rx_end(void);                                  /* ... and that was the last for now: on the same processor, no interrupts in between */
+size_t net_gather(uint8_t *to, size_t cap, const Piece *p, int np); /* the pieces, one after the other; how much it is, or 0 if it is more than cap */
 void net_link(Nic *n);                                  /* ... and its link went up or down */
 int udp_listen(uint16_t port, UdpFn fn, void *arg);     /* datagrams to that port (0: one we choose) go to fn; the port, or -1 */
 void udp_unlisten(uint16_t port);
 extern uint32_t net_loop_bad;                           /* n: of TCP's segments to ourselves one in n is lost, and one in n overtakes those waiting */
 uint32_t net_src(uint32_t dst);                         /* the address we would speak to dst from; 0: we have none */
 bool net_reach(uint32_t dst);                           /* a thread: true once it is known where datagrams to dst go */
-int ip_send(uint32_t src, uint32_t dst, uint8_t proto, const uint8_t *hdr, size_t hlen, const void *data, size_t len); /* from anywhere, without waiting */
+int ip_send(uint32_t src, uint32_t dst, uint8_t proto, const uint8_t *hdr, size_t hlen, const Piece *p, int np, bool more); /* from anywhere, without
+                                                           waiting: 0, or -1. np: at most 2; more: as a card's send, and ip_push() at the end */
+void ip_push(void);
 uint32_t net_sum(const uint8_t *p, size_t n, uint32_t s); /* the Internet checksum: summed, */
 uint16_t net_fold(uint32_t s);                          /* ... and folded and inverted */
 int udp_send(uint32_t dst, uint16_t sport, uint16_t dport, const void *data, size_t len, bool wait); /* wait: a thread, which may sleep
@@ -459,6 +469,7 @@ typedef struct {
 TcpCounts tcp_counts(void);
 void tcp_init(void);
 void tcp_in(uint32_t src, uint32_t dst, const uint8_t *seg, size_t len); /* a segment for us, in an interrupt */
+void tcp_in_end(void);                                            /* ... and no more for now, as net_rx_end */
 Tcp *tcp_new(void);
 long tcp_bind(Tcp *c, uint32_t ip, uint16_t port);
 long tcp_listen(Tcp *c, int backlog);

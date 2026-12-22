@@ -113,9 +113,11 @@ real machine" is how to try, and what it will and will not do to the machine.
   for any file. TCP keeps what comes ahead of its turn and says so (selective acknowledgement), sends again just what
   is lost, several holes in one round trip where the other side does the same, and after a silence by the clock, which
   follows the round trip; it keeps to the other side's window and a congestion window, scales windows, asks at a
-  window that stays shut for as long as somebody answers, and closes in both orders. Without: timestamps, delayed
-  acknowledgements, urgent data, keep-alive of our own (another side's is answered); socket options are accepted and
-  ignored.
+  window that stays shut for as long as somebody answers, and closes in both orders. Each connection has its own lock and no
+  data is copied to or from a program under it; what a card brings in one interrupt is acknowledged once and wakes its reader once;
+  a segment is copied once on its way out, and the card told once for all that go together; an acknowledgement waits up to
+  40 ms for an answer to go with, unless that turns out to hold the other side up. Without: timestamps, Nagle's algorithm, urgent
+  data, keep-alive of our own (another side's is answered); socket options are accepted and ignored, and so is `MSG_WAITALL`.
 
 The clock knows the date, from the machine's real-time clock at boot (taken to be in UTC).
 
@@ -165,7 +167,7 @@ though firmware wants one of those: the loader is linked like any other program,
 Not there yet: stopping and continuing a process (^Z does nothing), moving a thread to another processor
 (`sched_setaffinity` is accepted and ignored), futexes between processes that do not share an address space, an epoll inside an epoll,
 IPv6, sockets within the machine (`AF_UNIX`), the rest of `/proc` (so `ps`
-and `df` have nothing to show), `flock`, executables that need a dynamic linker, a keyboard; shared mappings of
+and `df` have nothing to show), memory that stays shared across a `fork` (`MAP_SHARED | MAP_ANONYMOUS` is accepted and copied), `flock`, executables that need a dynamic linker, a keyboard; shared mappings of
 files, locks on them, devices on a volume, unmounting one, making one from within. What is not under a volume's name is gone at reboot.
 System calls return through `iretq`; the `sysretq` fast path is not written.
 
@@ -230,12 +232,14 @@ Linux loads (the card links without them, perhaps not at its best speed on every
 checksum and segmentation offload, more than one queue. If the driver does not know the card's revision it says so
 and leaves it alone. Not run at all: a card with no MSI-X (it would be polled), a link going down and up, a lease
 refused at renewal, a second card. TCP has met three other ends: itself, over loopback (`microbuild test :selftest`: three megabytes
-checked byte by byte, a thousand small exchanges, a reader that waits, the refusals; then again with one segment in
+checked byte by byte, a thousand small exchanges, a reader that waits, the refusals, many threads that make, share and drop connections at once; then again with one segment in
 forty lost and one in forty overtaking the rest); the test script's few lines of TCP across the emulated card, which
 do no selective acknowledgement; and Linux's, across the same card (`microbuild test //tests:linux`: megabytes both ways at once,
 windows shut from either side, twenty connections at once, on a good line and with one frame in fifty lost and one
 delayed each way). It has not met a real network, with its distances and its queues, nor any other system's. What it
-can do for speed has not been measured where it would mean something.
+can do for speed has been measured only in QEMU without KVM, where all is slow, against the Linux underneath: 180 to 190 MB/s either
+way, 10700 questions and answers a second one after the other, 190 MB/s over loopback (80, 6300 and 60 when all of TCP had one lock
+and every segment was copied three times out and acknowledged by itself).
 `make net` in microemu is what has run: an address from the command line and by
 DHCP with two renewals, ARP and echo both ways, a machine beyond the gateway, the terminal typed at over the
 console, a panic's report arriving, frames that must be ignored being ignored, a program's stream and datagram to
@@ -320,8 +324,8 @@ requeue is written and not tested: the C library the tests are linked against do
 The first machine is an AMD Zen 5 desktop: 32 threads, three NVMe drives, a Realtek RTL8126 for the network, NVIDIA
 GPUs, xHCI controllers with no keyboard on them, a serial header. So, in order:
 1. A first start there from the USB stick, and whatever its report and its failures say.
-2. Network, the rest of it: the card on the real machine; TCP at speed (delayed acknowledgements, buffers handed up
-   and down without a copy, a lock per connection, a queue per processor); TLS 1.3 for our tools.
+2. Network, the rest of it: the card on the real machine; TCP at speed, what is left of it (checksums and
+   segmentation by the card, a queue per processor, no copy at all on the way out); TLS 1.3 for our tools.
 3. Storage at speed, the rest of it: writing past the cache, a host memory
    buffer for drives without memory of their own; TRIM; making and unmounting volumes from within.
 4. GPUs: PCI passthrough of BARs, DMA memory and interrupts to the process that runs nvrm.

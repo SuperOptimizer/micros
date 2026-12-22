@@ -29,11 +29,25 @@ static uint16_t get16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
 static uint32_t get32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 static void put16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 8), p[1] = (uint8_t)v; }
 static void put32(uint8_t *p, uint32_t v) { put16(p, v >> 16), put16(p + 2, v); }
-/* The Internet checksum: the sum of the 16-bit words, the carries added back in, inverted. */
+/* The Internet checksum: the sum of the 16-bit words, the carries added back in, inverted. It comes out the same for words read the wrong way
+   round, but for its own two bytes, and for four words at a time, if what they carry is added back in as well. */
 uint32_t net_sum(const uint8_t *p, size_t n, uint32_t s)
 {
-    for (; n > 1; p += 2, n -= 2) s += get16(p);
-    return n ? s + ((uint32_t)p[0] << 8) : s;
+    typedef struct [[gnu::packed]] {
+        uint64_t v;
+    } Four;
+    uint64_t a = 0, b = 0;
+    for (; n >= 32; p += 32, n -= 32) { /* two sums, neither of which has to wait for the other */
+        const Four *w = (const Four *)p;
+        a += w[0].v, a += a < w[0].v, b += w[1].v, b += b < w[1].v;
+        a += w[2].v, a += a < w[2].v, b += w[3].v, b += b < w[3].v;
+    }
+    a += b, a += a < b;
+    a = (a >> 32) + (a & 0xffffffff);
+    for (; n > 1; p += 2, n -= 2) a += (uint32_t)(p[1] << 8 | p[0]);
+    if (n) a += p[0];
+    while (a >> 16) a = (a & 0xffff) + (a >> 16);
+    return s + (uint32_t)(a >> 8 | (a & 255) << 8);
 }
 uint16_t net_fold(uint32_t s)
 {
@@ -87,7 +101,7 @@ static void arp_send(int op, const uint8_t *to, uint32_t tip, const uint8_t *tma
     put16(f + 14, 1), put16(f + 16, 0x0800), f[18] = 6, f[19] = 4, put16(f + 20, (uint32_t)op);
     memcpy(f + 22, nic->mac, 6), put32(f + 28, my_ip);
     memcpy(f + 32, tmac, 6), put32(f + 38, tip);
-    nic->send(nic, f, sizeof f);
+    nic->send(nic, &(Piece){f, sizeof f}, 1, false);
 }
 static void arp_in(const uint8_t *f, size_t len)
 {
@@ -143,73 +157,98 @@ static bool arp_get(uint32_t dst, uint8_t *mac, bool wait)
 /* ---- IPv4 ---- */
 
 /* Datagrams to ourselves never reach a card: they wait here for a thread to bring them in, as an interrupt would have
-   (whoever sent one may hold a lock that its arrival wants). */
+   (whoever sent one may hold a lock that its arrival wants). There is a queue and a thread for each processor, up to
+   eight; which one it is comes from the ports, so what belongs together stays in order. */
 typedef struct Looped {
     struct Looped *next;
     size_t len;
     uint8_t ip[];
 } Looped;
-static struct {
+typedef struct {
     Spin lock;
     WaitQ wait;
     Looped *head, **tail;
-} loop = {.tail = &loop.head};
+} Loop;
+static Loop loops[8];
+static unsigned nloops;
 uint32_t net_loop_bad;
 static void ip_in(const uint8_t *ip, size_t len, const uint8_t *from);
-static void looper(void *)
+static void looper(void *arg)
 {
-    for (;;) {
-        uint64_t f = spin_lock(&loop.lock);
-        while (!loop.head) wq_sleep(&loop.wait, &loop.lock);
-        Looped *l = loop.head;
-        if (!(loop.head = l->next)) loop.tail = &loop.head;
-        spin_release(&loop.lock);
-        ip_in(l->ip, l->len, nullptr); /* interrupts stay off: this is the card's interrupt, as far as the protocols can tell */
+    for (Loop *q = arg;;) {
+        uint64_t f = spin_lock(&q->lock);
+        while (!q->head) wq_sleep(&q->wait, &q->lock);
+        Looped *first = q->head, **end = &first;
+        for (int i = 0; i < 32 && *end; i++) end = &(*end)->next; /* as many at once as an interrupt might find */
+        if (!(q->head = *end)) q->tail = &q->head;
+        *end = nullptr;
+        spin_release(&q->lock);
+        for (Looped *l = first; l; l = l->next) ip_in(l->ip, l->len, nullptr); /* interrupts stay off: this is the card's, as far as the protocols can tell */
+        net_rx_end();
         irq_restore(f);
-        kfree(l);
+        for (Looped *next; first; first = next) next = first->next, kfree(first);
     }
 }
-uint32_t net_src(uint32_t dst) { return LOOP(dst) ? dst : my_ip; } /* the address we speak to it from; 0: none */
-/* One datagram: the protocol's own header, then its data. To `mac` if given, else to wherever ARP says. 0, or -1. */
-static int ip_out(uint32_t src, uint32_t dst, const uint8_t *mac, uint8_t proto, const uint8_t *hdr, size_t hlen, const void *data, size_t len, bool wait)
+size_t net_gather(uint8_t *to, size_t cap, const Piece *p, int np)
 {
-    uint8_t f[1514], *ip = f + 14;
+    size_t n = 0;
+    for (; np--; n += p->n, p++) {
+        if (p->n > cap - n) return 0;
+        memcpy(to + n, p->p, p->n);
+    }
+    return n;
+}
+uint32_t net_src(uint32_t dst) { return LOOP(dst) ? dst : my_ip; } /* the address we speak to it from; 0: none */
+/* One datagram: the protocol's own header (60 bytes at most), then its data in np pieces (2). To `mac` if given, else to wherever ARP says. 0, or -1. */
+enum { WAIT = 1, MORE = 2 };
+static int ip_out(uint32_t src, uint32_t dst, const uint8_t *mac, uint8_t proto, const uint8_t *hdr, size_t hlen, const Piece *data, int np, int how)
+{
+    uint8_t f[14 + 20 + 60], *ip = f + 14;
+    Piece p[3] = {{f, 34 + hlen}};
+    size_t len = 0;
     bool self = LOOP(dst) || (my_ip && dst == my_ip);
+    if (hlen > 60 || np > 2) return -1;
+    for (int i = 0; i < np; i++) p[i + 1] = data[i], len += data[i].n;
     if (hlen + len > 1480) return -1;
     ip[0] = 0x45, ip[1] = 0, put16(ip + 2, (uint32_t)(20 + hlen + len));
     put16(ip + 4, atomic_fetch_add(&ip_id, 1)), put16(ip + 6, 0x4000); /* not to be fragmented */
     ip[8] = 64, ip[9] = proto, put16(ip + 10, 0);
     put32(ip + 12, src), put32(ip + 16, dst);
     put16(ip + 10, fold(sum(ip, 20, 0)));
-    memcpy(ip + 20, hdr, hlen), memcpy(ip + 20 + hlen, data, len);
+    memcpy(ip + 20, hdr, hlen);
     if (self) {
         uint64_t luck = proto == 6 && net_loop_bad ? rand64() % net_loop_bad : 2;
         if (luck == 0) return 0;
         Looped *l = kmalloc(sizeof *l + 20 + hlen + len);
         if (!l) return -1;
         l->next = nullptr, l->len = 20 + hlen + len;
-        memcpy(l->ip, ip, l->len);
-        uint64_t fl = spin_lock(&loop.lock);
-        if (luck == 1 && loop.head)
-            l->next = loop.head, loop.head = l;
+        p[0] = (Piece){ip, 20 + hlen}, net_gather(l->ip, l->len, p, np + 1);
+        Loop *q = &loops[hlen < 8 ? 0 : (hdr[1] ^ hdr[3]) % nloops]; /* (the ports are the first four bytes, or it does not matter) */
+        uint64_t fl = spin_lock(&q->lock);
+        if (luck == 1 && q->head)
+            l->next = q->head, q->head = l;
         else
-            *loop.tail = l, loop.tail = &l->next;
-        wq_wake(&loop.wait, 1);
-        spin_unlock(&loop.lock, fl);
+            *q->tail = l, q->tail = &l->next;
+        wq_wake(&q->wait, 1);
+        spin_unlock(&q->lock, fl);
         return 0;
     }
     if (!nic || !nic->up) return -1;
     if (mac)
         memcpy(f, mac, 6);
-    else if (!arp_get(dst, f, wait))
+    else if (!arp_get(dst, f, how & WAIT))
         return -1;
     memcpy(f + 6, nic->mac, 6);
     put16(f + 12, 0x0800);
-    return nic->send(nic, f, 34 + hlen + len);
+    return nic->send(nic, p, np + 1, how & MORE);
 }
-int ip_send(uint32_t src, uint32_t dst, uint8_t proto, const uint8_t *hdr, size_t hlen, const void *data, size_t len)
+int ip_send(uint32_t src, uint32_t dst, uint8_t proto, const uint8_t *hdr, size_t hlen, const Piece *p, int np, bool more)
 {
-    return ip_out(src, dst, nullptr, proto, hdr, hlen, data, len, false);
+    return ip_out(src, dst, nullptr, proto, hdr, hlen, p, np, more ? MORE : 0);
+}
+void ip_push(void)
+{
+    if (nic) nic->push(nic);
 }
 bool net_reach(uint32_t dst) /* a thread, before it sends there without waiting: asks whose the address is, and waits to be told */
 {
@@ -256,7 +295,7 @@ static int udp_out(uint32_t src, uint32_t dst, const uint8_t *mac, uint16_t spor
     put32(pseudo, src), put32(pseudo + 4, dst), put16(pseudo + 8, 17), put16(pseudo + 10, (uint32_t)(8 + len));
     uint16_t c = fold(sum(data, len, sum(u, 8, sum(pseudo, 12, 0))));
     put16(u + 6, c ? c : 0xffff); /* (0 would say "no checksum") */
-    return ip_out(src, dst, mac, 17, u, 8, data, len, wait);
+    return ip_out(src, dst, mac, 17, u, 8, &(Piece){data, len}, 1, wait ? WAIT : 0);
 }
 int udp_send(uint32_t dst, uint16_t sport, uint16_t dport, const void *data, size_t len, bool wait)
 {
@@ -294,7 +333,7 @@ static void icmp_in(uint32_t src, uint32_t dst, const uint8_t *from, const uint8
         memcpy(h, m, 8);
         h[0] = 0, put16(h + 2, 0);
         put16(h + 2, fold(sum(m + 8, len - 8, sum(h, 8, 0))));
-        ip_out(dst, src, from, 1, h, 8, m + 8, len - 8, false);
+        ip_out(dst, src, from, 1, h, 8, &(Piece){m + 8, len - 8}, 1, 0);
     } else if (m[0] == 0) { /* an answer to one of ours */
         spin_acquire(&pinged.lock);
         if (get16(m + 4) == pinged.id && get16(m + 6) == pinged.seq) pinged.got = true, wq_wake(&pinged.wait, ALL);
@@ -321,6 +360,7 @@ void net_rx(Nic *n, const uint8_t *f, size_t len) /* from the card, in its inter
     if (type == 0x0806) arp_in(f, len);
     if (type == 0x0800) ip_in(f + 14, len - 14, f + 6);
 }
+void net_rx_end(void) { tcp_in_end(); }
 
 /* ---- an address ---- */
 
@@ -536,7 +576,7 @@ static void ping(void *arg)
         put16(h + 2, 0), put16(h + 4, 0x6d73), put16(h + 6, seq);
         put16(h + 2, fold(sum(data, sizeof data, sum(h, 8, 0))));
         uint64_t t = now_ns(), end = t + 1000000000;
-        int sent = ip_out(my_ip, to, nullptr, 1, h, 8, data, sizeof data, true);
+        int sent = ip_out(my_ip, to, nullptr, 1, h, 8, &(Piece){data, sizeof data}, 1, WAIT);
         f = spin_lock(&pinged.lock);
         while (!sent && !pinged.got && now_ns() < end) wq_wait(&pinged.wait, &pinged.lock, end, 0);
         bool got = pinged.got;
@@ -593,7 +633,10 @@ void net_attach(Nic *n)
 }
 void net_init(void)
 {
-    thread_spawn(looper, nullptr, "loopback", -1);
+    for (unsigned n = (unsigned)MIN(ncpu, (int)countof(loops)); nloops < n; nloops++) {
+        loops[nloops].tail = &loops[nloops].head;
+        thread_spawn(looper, &loops[nloops], "loop", -1);
+    }
     tcp_init();
     rtl8126_init();
     virtio_init();

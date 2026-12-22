@@ -18,7 +18,9 @@ static void *stack_get(void)
     void *s = stacks;
     if (s) stacks = *(void **)s;
     spin_unlock(&stacks_lock, f);
-    return s ? s : vm_alloc_stack(STACK_SIZE);
+    if (!s && (s = vm_alloc_stack(STACK_SIZE))) memset(s, 0, STACK_SIZE); /* (an emulator that has seen code in a page watches every store there until
+                                                                             all of it has been overwritten: a stack there made a thread 20 times slower) */
+    return s;
 }
 static void stack_put(void *s)
 {

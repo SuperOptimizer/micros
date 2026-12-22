@@ -426,11 +426,13 @@ typedef struct Pipe {
 /* What poll(2) waits for is any change in anything it can ask about: whoever changes such a thing says so here, and
    every poller looks again. Crude, and never wrong. */
 static atomic_ulong poll_gen;
+static atomic_uint pollers; /* asleep, or about to be: they count themselves before they look at poll_gen */
 static Spin poll_lock;
 static WaitQ poll_wait;
 void poll_notify(void)
 {
     atomic_fetch_add(&poll_gen, 1);
+    if (!atomic_load(&pollers)) return;
     uint64_t f = spin_lock(&poll_lock);
     wq_wake(&poll_wait, ALL);
     spin_unlock(&poll_lock, f);
@@ -439,9 +441,11 @@ void poll_notify(void)
 uint64_t poll_begin(void) { return atomic_load(&poll_gen); }
 int poll_sleep(uint64_t gen, uint64_t deadline)
 {
+    atomic_fetch_add(&pollers, 1);
     uint64_t f = spin_lock(&poll_lock);
     int why = atomic_load(&poll_gen) != gen ? WOKEN : wq_wait(&poll_wait, &poll_lock, deadline, ATT_SIG | ATT_KILL);
     spin_unlock(&poll_lock, f);
+    atomic_fetch_sub(&pollers, 1);
     return why;
 }
 uint64_t poll_deadline(uint64_t ns) { return ns ? now_ns() + ns : 1; }
