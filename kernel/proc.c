@@ -53,7 +53,9 @@ static Space *space_create(void)
 void space_put(Space *s) /* not the one this processor is on, if it is the last reference */
 {
     if (atomic_fetch_sub(&s->refs, 1) != 1) return;
+    vfio_gone(s);
     space_free(s->root);
+    for (DevMap *m = s->devs, *n; m; m = n) n = m->next, file_put(m->f), kfree(m);
     if (s->image) image_put(s->image);
     for (Vma *v = s->vmas, *n; v; v = n) n = v->next, kfree(v);
     kfree(s);

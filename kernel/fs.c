@@ -400,6 +400,24 @@ static long made_read(File *f, uint64_t buf, uint64_t n, uint64_t off)
     kfree(t);
     return r;
 }
+/* Where in the machine's memory a program's pages are, a number for each: what a driver in a program has to tell its device. They stay there until
+   they are unmapped: nothing here moves memory about. */
+static long pagemap_read(File *, uint64_t buf, uint64_t n, uint64_t off)
+{
+    uint64_t root = this_cpu()->cur->proc->space->root, v[64];
+    if ((off | n) & 7) return -EINVAL;
+    uint64_t done = 0, va = off / 8 * PAGE;
+    while (done < n && va < USER_END && off / 8 < USER_END / PAGE) {
+        uint64_t k = 0;
+        for (; k < countof(v) && done + 8 * k < n && va < USER_END; k++, va += PAGE) {
+            uint64_t pa = uvm_resolve(root, va);
+            v[k] = pa ? pa / PAGE | 1ull << 63 : 0;
+        }
+        if (copy_out(buf + done, v, 8 * k)) return done ? (long)done : -EFAULT;
+        done += 8 * k;
+    }
+    return (long)done;
+}
 static long dir_read(File *, uint64_t, uint64_t, uint64_t) { return -EISDIR; }
 static long null_read(File *, uint64_t, uint64_t, uint64_t) { return 0; }
 static long null_write(File *, uint64_t, uint64_t n, uint64_t) { return (long)n; }
@@ -418,7 +436,7 @@ static long random_read(File *, uint64_t buf, uint64_t n, uint64_t)
     }
     return (long)n;
 }
-static const FileOps reg_ops = {.seek = true, .read = reg_read, .write = reg_write}, dir_ops = {.seek = true, .read = dir_read}, made_ops = {.seek = true, .read = made_read},
+static const FileOps reg_ops = {.seek = true, .read = reg_read, .write = reg_write}, dir_ops = {.seek = true, .read = dir_read}, made_ops = {.seek = true, .read = made_read}, pagemap_ops = {.seek = true, .read = pagemap_read},
                      null_ops = {.read = null_read, .write = null_write}, zero_ops = {.read = zero_read, .write = null_write},
                      random_ops = {.read = random_read, .write = null_write};
 static const struct {
@@ -426,7 +444,7 @@ static const struct {
     uint16_t rdev; /* major << 8 | minor, Linux's numbers */
     const FileOps *ops;
 } devs[] = {{"null", 0x103, &null_ops},     {"zero", 0x105, &zero_ops}, {"random", 0x108, &random_ops}, {"urandom", 0x109, &random_ops},
-            {"tty", 0x500, &tty_ops},       {"console", 0x501, &tty_ops}};
+            {"tty", 0x500, &tty_ops},       {"console", 0x501, &tty_ops},  {"vfio/vfio", VFIO_RDEV, &vfio_ops}};
 
 typedef struct Pipe {
     Spin lock;
@@ -708,9 +726,10 @@ void files_exec(Files *fs)
 static long open_node(Proc *p, Node *n /* its reference is taken */, uint64_t flags)
 {
     uint32_t acc = flags & O_ACCMODE;
-    const FileOps *ops = TYPE(n) == S_IFREG ? (n->made ? &made_ops : &reg_ops) : TYPE(n) == S_IFDIR ? &dir_ops : TYPE(n) == S_IFIFO ? &pipe_ops : TYPE(n) == S_IFBLK ? &blk_ops : nullptr;
+    const FileOps *ops = TYPE(n) == S_IFREG ? (n->made == PROC_PAGEMAP ? &pagemap_ops : n->made ? &made_ops : &reg_ops) : TYPE(n) == S_IFDIR ? &dir_ops : TYPE(n) == S_IFIFO ? &pipe_ops : TYPE(n) == S_IFBLK ? &blk_ops : nullptr;
     for (unsigned i = 0; TYPE(n) == S_IFCHR && i < countof(devs); i++)
         if (devs[i].rdev == n->rdev) ops = devs[i].ops;
+    if (TYPE(n) == S_IFCHR && n->rdev >> 8 == VFIO_GROUP_MAJOR) ops = &vfio_group_ops;
     long r = TYPE(n) == S_IFLNK ? -ELOOP : (flags & O_DIRECTORY) && TYPE(n) != S_IFDIR ? -ENOTDIR : TYPE(n) == S_IFDIR && acc ? -EISDIR : !ops ? -ENODEV : 0;
     if (!r && TYPE(n) == S_IFREG && (flags & O_TRUNC) && acc) r = node_truncate(n, 0);
     File *f = r ? nullptr : file_new(ops, (uint32_t)flags & ~(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC), n);
@@ -720,6 +739,7 @@ static long open_node(Proc *p, Node *n /* its reference is taken */, uint64_t fl
     }
     if (ops == &pipe_ops) r = pipe_open(f);
     if (ops == &blk_ops) r = blk_open(f);
+    if (ops == &vfio_ops || ops == &vfio_group_ops) r = vfio_open(f);
     if (r || (r = fd_put(p->files, f, 0, -1, flags & O_CLOEXEC)) < 0) file_put(f);
     return r;
 }
@@ -1518,7 +1538,8 @@ void fs_init(void)
         }
     }
     Node *dev = make(root, "dev", S_IFDIR | 0755);
-    for (unsigned i = 0; i < countof(devs); i++) make(dev, devs[i].name, S_IFCHR | 0666)->rdev = devs[i].rdev;
+    for (unsigned i = 0; i < countof(devs); i++)
+        if (devs[i].rdev != VFIO_RDEV) make(dev, devs[i].name, S_IFCHR | 0666)->rdev = devs[i].rdev;
     if (blks) parts_find();
     parts_each(disk_node, nullptr);
     make(root, "tmp", S_IFDIR | 01777);
@@ -1526,11 +1547,13 @@ void fs_init(void)
     make(proc, "cpuinfo", S_IFREG | 0444)->made = PROC_CPUINFO, make(proc, "meminfo", S_IFREG | 0444)->made = PROC_MEMINFO;
     make(proc, "mounts", S_IFREG | 0444)->made = PROC_MOUNTS, make(proc, "partitions", S_IFREG | 0444)->made = PROC_PARTITIONS;
     make(make(proc, "self", S_IFDIR | 0555), "mounts", S_IFREG | 0444)->made = PROC_MOUNTS;
+    make(make(proc, "self", S_IFDIR | 0555), "pagemap", S_IFREG | 0400)->made = PROC_PAGEMAP;
     make(make(proc, "self", S_IFDIR | 0555), "exe", S_IFLNK | 0777)->made = PROC_EXE;
     make(make(proc, "net", S_IFDIR | 0555), "pnp", S_IFREG | 0444)->made = PROC_PNP;
     Node *etc = make(root, "etc", S_IFDIR | 0755), *names = find(etc, "resolv.conf") ? nullptr : make(etc, "resolv.conf", S_IFLNK | 0777);
     static const char pnp[] = "/proc/net/pnp"; /* who knows names, unless the initrd says */
     if (names && (names->link = kzalloc(sizeof pnp))) memcpy(names->link, pnp, sizeof pnp), names->size = sizeof pnp - 1;
+    vfio_files(make, root);
     kprintf("fs: %lu files from the initrd, %lu KiB\n", files, bytes / KiB);
     vols_mount();
 }

@@ -82,11 +82,13 @@ void fbcon_init(void) { fbcon_scale(0); }
 
 uint32_t fbcon_cols(void) { return fb ? cols : 0; }
 uint32_t fbcon_rows(void) { return fb ? rows : 0; }
+static bool lost;
+void fbcon_lose(void) { lost = true; }
 void fbcon_hold(bool on) { held = on; }
 static void emit(char c);
 void fbcon_putc(char c)
 {
-    if (fb && !held) emit(c);
+    if (fb && !held && !lost) emit(c);
 }
 /* A page of the pager's: the screen cleared, then this text from its top and that line under it. The screen is the
    pager's from then on (fbcon_hold). */

@@ -247,6 +247,7 @@ uint64_t uvm_resolve(uint64_t root, uint64_t va) { return resolve(P2V(root), va)
 static int copy_page(uint64_t *to, uint64_t va, uint64_t e, int level)
 {
     uint64_t src = e & PTE_ADDR & ~(SIZE(level) - 1), flags = e & ~PTE_ADDR, pa;
+    if (e & PTE_DEVICE) return 0; /* the one process has it */
     if (pmm_free_bytes() < RESERVE + SIZE(e & (PTE_SHARED | PTE_COMMON) ? 0 : level)) return -1;
     if (e & (PTE_SHARED | PTE_COMMON)) {
         if ((e & PTE_COMMON) && !hold(src, level)) return -1;
@@ -421,6 +422,19 @@ int uvm_alloc(uint64_t root, uint64_t va, uint64_t len, uint64_t flags)
     }
     spin_unlock(&lock, f);
     return ret;
+}
+int uvm_device(uint64_t root, uint64_t va, uint64_t pa, uint64_t len, uint64_t flags)
+{
+    uint64_t *r = P2V(root), f = spin_lock(&lock), end = va + len, n;
+    for (; va < end; va += n, pa += n) {
+        int level = !((va | pa) & (2 * MiB - 1)) && end - va >= 2 * MiB;
+        uint64_t *e = entry(r, va, level, true);
+        if (level && e && (*e & PTE_P)) e = entry(r, va, level = 0, true); /* a table is there from before */
+        if (!e) break;
+        *e = pa | flags | PTE_P | PTE_SHARED | PTE_DEVICE | (level ? PTE_PS : 0), n = SIZE(level);
+    }
+    spin_unlock(&lock, f);
+    return va < end ? -1 : 0;
 }
 enum { FREE, PROTECT, ZERO };
 /* Every page in [va, va + len) that is there: freed, given `flags`, or zeroed (an image's is what it always was already, and

@@ -67,6 +67,12 @@ extern const FileOps blk_ops;
 long blk_open(File *f);
 long blk_sync(const Node *n);
 
+/* vfio.c */
+extern const FileOps vfio_ops, vfio_group_ops;
+enum { VFIO_RDEV = DEV(10, 196), VFIO_GROUP_MAJOR = 240 };
+long vfio_open(File *f);
+void vfio_files(Node *(*make)(Node *dir, const char *name, uint32_t mode), Node *root); /* the files for them, and /sys */
+
 /* image.c */
 void image_stale(Node *n); /* its contents have just changed, or it is going */
 
@@ -85,7 +91,7 @@ void disks_hold(bool on); /* on: from now until off nobody writes a file back, o
 void disk_stir(bool now); /* there is something to write: in a few seconds, or now */
 
 /* procfs.c */
-enum { PROC_CPUINFO = 1, PROC_MEMINFO, PROC_PNP, PROC_MOUNTS, PROC_PARTITIONS, PROC_EXE /* a link; the others are text */ };
+enum { PROC_CPUINFO = 1, PROC_MEMINFO, PROC_PNP, PROC_MOUNTS, PROC_PARTITIONS, PROC_PAGEMAP, PROC_EXE /* a link; the others are text */ };
 char *proc_text(int which, size_t *len);
 
 /* mfs.c */

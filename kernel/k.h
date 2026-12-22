@@ -94,6 +94,7 @@ void fbcon_scale(uint32_t s); /* letters of s screen dots to a font dot (0: by t
 void fbcon_putc(char c);
 uint32_t fbcon_cols(void); /* 0: no screen */
 uint32_t fbcon_rows(void);
+void fbcon_lose(void);     /* the screen's memory is about to be somebody else's: nothing is ever written there again */
 void fbcon_hold(bool on);  /* on: the console's output no longer goes to the screen (it still goes to the log) */
 void fbcon_page(const char *s, size_t n, const char *foot, size_t fn);
 size_t klog_read(size_t off, char *buf, size_t n); /* the console's output since boot, from off: how much was copied */
@@ -148,7 +149,8 @@ typedef void (*IrqFn)(Frame *f, void *arg);
 void trap_init(void);
 void trap_load(void); /* this processor's IDT register */
 void irq_set(int vec, IrqFn fn, void *arg);
-int irq_alloc(IrqFn fn, void *arg); /* a free vector with this handler, or -1 */
+int irq_alloc(IrqFn fn, void *arg); /* a free vector with this handler, or -1; the lock on what arg is must not be held across irq_free */
+void irq_free(int vec);              /* its handler runs nowhere any more, on return */
 
 /* pmm.c: physical pages, a buddy allocator; a block of order n is 4 KiB << n, aligned to its size */
 #define ORDER_2M  9
@@ -172,6 +174,7 @@ uint64_t pmm_total_bytes(void);
 #define PTE_G    0x100ull
 #define PTE_SHARED 0x200ull        /* a process's page that is not its own: an image's (image.c), never written, never freed with the process */
 #define PTE_COMMON 0x400ull        /* memory that processes share, to write to as well (MAP_SHARED): fork maps it again, and the last to have it frees it */
+#define PTE_DEVICE 0x800ull        /* a device's registers or memory (always with PTE_SHARED): a child does not get it */
 #define PTE_NX   (1ull << 63)
 #define PTE_ADDR 0x000ffffffffff000ull
 #define PTE_WC   PTE_PWT           /* PAT entry 1, write-combining (cpu.c) */
@@ -200,6 +203,7 @@ int uvm_move(uint64_t root, uint64_t from, uint64_t to, uint64_t len); /* pages 
 uint32_t uvm_pages(uint64_t root, uint64_t va, uint32_t n, bool into, uint64_t *pa); /* where up to n pages from va on are, as far as they are the program's own and it may read them (into: write to them): how many */
 uint64_t uvm_common(uint64_t root, uint64_t va);                        /* where va is, if that is memory shared with other processes; or 0 */
 uint64_t uvm_flags(uint64_t root, uint64_t va);                         /* what the page at va may be used for, or 0: there is none */
+int uvm_device(uint64_t root, uint64_t va, uint64_t pa, uint64_t len, uint64_t flags); /* a device's memory, where there is nothing yet; 0 or -1 */
 int uvm_share(uint64_t to, uint64_t from); /* an image's pages, mapped in `to` as well, shared; 0 or -1 */
 int uvm_copy(uint64_t to, uint64_t from); /* everything in the caller's space `from`, again in the empty `to`; 0 or -1 */
 extern uint64_t xsave_features;           /* the register sets a thread's saved state holds (XCR0) */
@@ -383,6 +387,8 @@ typedef struct PciDev {
     PciBar bar[6];
     volatile uint32_t *msix; /* its MSI-X table, once pci_msix_enable has mapped it */
     int msix_n;
+    bool used; /* the kernel drives it */
+    bool left; /* ... and is not to: the command line says it is a program's */
     struct PciDev *next;
 } PciDev;
 extern PciDev *pci_devs;
@@ -396,6 +402,16 @@ void pci_w16(PciDev *d, unsigned off, uint16_t v);
 void pci_enable(PciDev *d);                /* memory decoding and bus mastering on, the legacy interrupt line off */
 int pci_msix_enable(PciDev *d);            /* the number of vectors the device has, or -1 */
 void pci_msix_set(PciDev *d, int i, int vec, uint32_t apic_id);
+void pci_msix_off(PciDev *d);
+void pci_msi_set(PciDev *d, int vec, uint32_t apic_id); /* one interrupt, for a device without MSI-X; vec 0: none any more */
+bool pci_can_reset(PciDev *d, bool (*busy)(PciDev *)); /* busy: another of its bus that must not be reset with it */
+bool pci_reset(PciDev *d, bool (*busy)(PciDev *)); /* as after power-on, but where firmware put it; it no longer reaches memory. Takes a while. False: there is no way to, or it did not come back */
+void pci_quiet(PciDev *d); /* it reaches no memory any more, on return */
+
+/* vfio.c: devices for programs */
+void vfio_init(void);      /* what the command line leaves to programs (after pci_init) */
+struct Space_;
+void vfio_gone(struct Space_ *s); /* its memory is about to be given back: no device it had may write there any more */
 
 /* nvme.c */
 typedef struct BlkIo { /* a request under way */
@@ -544,6 +560,7 @@ typedef struct {
     long (*read)(File *f, uint64_t buf, uint64_t n, uint64_t off); /* buf: the calling process's memory */
     long (*write)(File *f, uint64_t buf, uint64_t n, uint64_t off);
     long (*ioctl)(File *f, uint64_t cmd, uint64_t arg);
+    long (*map)(File *f, uint64_t off, uint64_t len, bool write, uint64_t *pa); /* a device's: where its memory is, for mmap to map as it is; or an error */
     uint32_t (*poll)(File *f, uint32_t stamp[2]); /* what it is ready for now, poll(2)'s bits; none: always for reading and writing. The stamp,
                                for epoll, is another whenever there has been, since the last, [0] more to read, [1] no room to write */
     void (*close)(File *f); /* the last reference to f went */
@@ -587,6 +604,8 @@ uint64_t poll_deadline(uint64_t ns);            /* that long from now; 1, which 
 /* epoll.c: epoll and eventfd */
 bool epoll_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r); /* false: another call */
 void epoll_gone(File *f);
+File *eventfd_get(Proc *p, uint64_t fd); /* with a reference; null: no such file, or another kind */
+void eventfd_signal(File *f);            /* one more; from an interrupt, too */
 
 /* tty.c: the terminal, which is the console and what is typed at the serial port */
 extern const FileOps tty_ops;
@@ -599,12 +618,18 @@ typedef struct Vma {
     uint64_t start, end;
     struct Vma *next;
 } Vma;
-typedef struct { /* an address space and what is where in it: shared by a process's threads, lent to a vfork child */
+typedef struct DevMap { /* a device's memory in a program's */
+    uint64_t start, end;
+    File *f; /* it stays open as long */
+    struct DevMap *next;
+} DevMap;
+typedef struct Space_ { /* an address space and what is where in it: shared by a process's threads, lent to a vfork child */
     atomic_int refs;
     uint64_t root;      /* the top-level page table (vm.c) */
     Mutex lock;         /* the three below; held by whoever maps, unmaps or copies */
     uint64_t brk0, brk; /* the heap after the image: where it began, where it ends */
     Vma *vmas;          /* the ranges mmap gave out, highest first, neighbours merged */
+    DevMap *devs;       /* of them, those that are a device's */
     Image *image;       /* the pages it shares with others that run the same program, or null */
     RwLock lent;        /* held for reading while a disk writes straight into its pages or reads from them: none is given back meanwhile (after `lock`, and after a file's) */
     _Atomic uint64_t stack_lo; /* the lowest address of the stack that has memory */

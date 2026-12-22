@@ -212,6 +212,21 @@ static uint32_t ev_poll(File *f, uint32_t *stamp)
 }
 static void ev_close(File *f) { kfree(f->priv); }
 static const FileOps ev_ops = {.read = ev_read, .write = ev_write, .poll = ev_poll, .close = ev_close};
+File *eventfd_get(Proc *p, uint64_t fd)
+{
+    File *f = fd_get(p, fd);
+    if (f && f->ops != &ev_ops) file_put(f), f = nullptr;
+    return f;
+}
+void eventfd_signal(File *f)
+{
+    Counter *c = f->priv;
+    uint64_t fl = spin_lock(&c->lock);
+    if (c->n < COUNTER_MAX) c->n++, c->came++;
+    wq_wake(&c->wait, ALL);
+    spin_unlock(&c->lock, fl);
+    poll_notify();
+}
 static long ev_create(Proc *p, uint32_t n, uint32_t flags)
 {
     if (flags & ~(uint32_t)(O_CLOEXEC | O_NONBLOCK | 1)) return -EINVAL;

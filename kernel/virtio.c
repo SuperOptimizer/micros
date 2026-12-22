@@ -367,7 +367,7 @@ static const char *attach(Virtio *n) /* what is wrong with it, or null */
 void virtio_init(void)
 {
     for (PciDev *d = pci_devs; d; d = d->next) {
-        if (d->vendor != 0x1af4 || (d->device != 0x1041 && !(d->device == 0x1000 && d->class == 2))) continue; /* the second: both kinds in one */
+        if (d->left || d->vendor != 0x1af4 || (d->device != 0x1041 && !(d->device == 0x1000 && d->class == 2))) continue; /* the second: both kinds in one */
         Virtio *n = kzalloc(sizeof *n);
         if (!n) return;
         n->pci = d;

@@ -67,6 +67,20 @@ static uint64_t vma_gap(Space *s, uint64_t len)
     }
 }
 
+/* A device's memory in a program's: it goes as it came, in one piece. */
+static bool devs_in(Space *s, uint64_t start, uint64_t end, bool partly) /* is there any in [start, end)? partly: that goes on outside it */
+{
+    for (DevMap *m = s->devs; m; m = m->next)
+        if (m->start < end && start < m->end && (!partly || m->start < start || m->end > end)) return true;
+    return false;
+}
+static void devs_drop(Space *s, uint64_t start, uint64_t end) /* it is mapped no more */
+{
+    for (DevMap **pp = &s->devs, *m; (m = *pp);)
+        if (m->start < end && start < m->end) *pp = m->next, file_put(m->f), kfree(m);
+        else pp = &m->next;
+}
+
 /* ---- memory ---- */
 
 static uint64_t prot_flags(uint64_t prot) /* PROT_READ 1, WRITE 2, EXEC 4; none: memory the process cannot touch */
@@ -81,25 +95,32 @@ static void give_back(Space *s, uint64_t addr, uint64_t len) /* memory, but not 
     rw_lock(&s->lent, true);
     uvm_free(s->root, addr, len);
     rw_unlock(&s->lent);
+    devs_drop(s, addr, addr + len);
 }
 static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64_t flags, uint64_t fd, uint64_t off)
 {
     enum { SHARED = 1, FIXED = 0x10, ANON = 0x20, NOREPLACE = 0x100000 };
     Space *s = p->space;
     File *file = nullptr;
+    DevMap *dm = nullptr;
+    uint64_t pa = 0;
     if (!len || len > USER_END || (addr & (PAGE - 1))) return -EINVAL;
     len = UP(len, PAGE);
     if (!(flags & ANON)) {
         if (off & (PAGE - 1)) return -EINVAL;
         if (!(file = fd_get(p, fd))) return -EBADF;
-        if (!file->ops->seek || !file->ops->write || ((flags & 3) == SHARED && (prot & 2))) {
+        if (file->ops->map) {
+            long e = (flags & 3) != SHARED || (prot & 4) || !(prot & 3) ? -EINVAL : file->ops->map(file, off, len, prot & 2, &pa);
+            if (!e && !(dm = kmalloc(sizeof *dm))) e = -ENOMEM;
+            if (e) return file_put(file), e;
+        } else if (!file->ops->seek || !file->ops->write || ((flags & 3) == SHARED && (prot & 2))) {
             file_put(file);
             return -ENODEV;
         }
     }
     long r = 0;
     uint64_t common = (flags & (ANON | SHARED)) == (ANON | SHARED) ? PTE_COMMON : 0;
-    bool mem = file || common || (prot & 7);
+    bool mem = !dm && (file || common || (prot & 7));
     mutex_lock(&s->lock);
     if (mem && len > pmm_free_bytes())
         r = -ENOMEM;
@@ -108,6 +129,8 @@ static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64
             r = -ENOMEM;
         else if (flags & NOREPLACE)
             r = vma_overlap(s, addr, addr + len) ? -EEXIST : 0;
+        else if (devs_in(s, addr, addr + len, true))
+            r = -EINVAL;
         else if (!vma_remove(s, addr, addr + len))
             r = -ENOMEM;
         else
@@ -115,6 +138,11 @@ static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64
     } else if (addr < MMAP_BASE || addr >= MMAP_TOP || len > MMAP_TOP - addr || vma_overlap(s, addr, addr + len)) /* no hint we can follow */
         r = (addr = vma_gap(s, len)) ? 0 : -ENOMEM;
     if (!r && !vma_add(s, addr, addr + len)) r = -ENOMEM;
+    if (!r && dm) {
+        *dm = (DevMap){addr, addr + len, file, s->devs}, s->devs = dm, file = nullptr;
+        if (uvm_device(s->root, addr, pa, len, prot_flags(prot) | PTE_UC)) give_back(s, addr, len), vma_remove(s, addr, addr + len), r = -ENOMEM;
+    } else
+        kfree(dm);
     if (!r && mem) {
         if (uvm_alloc(s->root, addr, len, prot_flags(file ? prot | 3 : prot) | common) || (file && file->ops->read(file, addr, len, off) < 0)) {
             give_back(s, addr, len);
@@ -132,6 +160,7 @@ static long sys_munmap(Space *s, uint64_t addr, uint64_t len)
     if ((addr & (PAGE - 1)) || !len || !urange(addr, len)) return -EINVAL;
     len = UP(len, PAGE);
     mutex_lock(&s->lock);
+    if (devs_in(s, addr, addr + len, true)) return mutex_unlock(&s->lock), -EINVAL;
     bool ok = vma_remove(s, addr, addr + len);
     if (ok) give_back(s, addr, len);
     mutex_unlock(&s->lock);
@@ -143,6 +172,7 @@ static long sys_mprotect(Space *s, uint64_t addr, uint64_t len, uint64_t prot)
     len = UP(len, PAGE);
     long r = 0;
     mutex_lock(&s->lock);
+    if (devs_in(s, addr, addr + len, false)) return mutex_unlock(&s->lock), -EINVAL;
     if (prot & 7) /* what mmap reserved without access gets its memory now that it can be touched */
         for (Vma *v = s->vmas; v && v->end > addr && !r; v = v->next) {
             uint64_t a = MAX(v->start, addr), b = MIN(v->end, addr + len);
@@ -169,6 +199,10 @@ static long sys_mremap(Space *s, uint64_t addr, uint64_t old, uint64_t len, uint
     long r = 0;
     mutex_lock(&s->lock);
     uint64_t keep = MIN(old, len), prot;
+    if (devs_in(s, addr, addr + old, false) || ((flags & FIXED) && devs_in(s, to, to + len, true))) {
+        r = -EINVAL;
+        goto out;
+    }
     if (!vma_covers(s, addr, addr + old)) {
         r = -EFAULT;
         goto out;

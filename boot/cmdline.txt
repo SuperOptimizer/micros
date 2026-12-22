@@ -17,6 +17,7 @@
 #   ip=A.B.C.D/N gw=A.B.C.D   our address, the length of the network's part, and the gateway; without ip=, DHCP
 #   ip=off          no address
 #   ping=A.B.C.D    four echo requests to that machine once there is an address; the log says what came of them
+#   vfio[=VENDOR:DEVICE,...]   PCI devices without a driver here are for programs, and so are these. Such a program can do anything to the machine
 #   clock=hpet|pmtmr|pit|cpuid    measure the processor's clock one way only
 #   x2apic=on|off   the interrupt controller's mode, where the machine would choose otherwise
 test

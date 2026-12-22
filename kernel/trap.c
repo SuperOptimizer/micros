@@ -55,6 +55,15 @@ int irq_alloc(IrqFn fn, void *arg)
     return v <= VEC_DYN_END ? v : -1;
 }
 
+static void gone_by(void *) {}
+void irq_free(int vec)
+{
+    uint64_t f = spin_lock(&lock);
+    handlers[vec].fn = nullptr; /* (not the argument: a processor may be between the two) */
+    spin_unlock(&lock, f);
+    smp_call(gone_by, nullptr); /* every other has left what it was handling when it answers this */
+}
+
 static const char *const names[32] = {
     "divide error", "debug", "NMI", "breakpoint", "overflow", "bound range", "invalid opcode", "device not available",
     "double fault", "", "invalid TSS", "segment not present", "stack fault", "general protection", "page fault", "",
@@ -102,8 +111,9 @@ void trap(Frame *f)
     Cpu *c = this_cpu();
     bool ours = f->vec >= VEC_DYN && f->vec != VEC_SPURIOUS; /* the rest are spurious: no handler, and no EOI is owed */
     c->irqs++;
-    if (handlers[f->vec].fn)
-        handlers[f->vec].fn(f, handlers[f->vec].arg);
+    IrqFn fn = *(IrqFn volatile *)&handlers[f->vec].fn;
+    if (fn)
+        fn(f, handlers[f->vec].arg);
     else if (ours)
         kprintf("cpu%u: interrupt %lu has no handler\n", c->id, f->vec);
     if (ours) lapic_eoi();

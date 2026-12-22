@@ -16,7 +16,8 @@ that nwc and mega need.
     microbuild test :crashtest      # the power goes, well over a thousand times, while a volume is written to
     microbuild :usb                 # build/micros.img: what goes on a USB stick to start a real machine (see "On a real machine")
     microbuild test :usbtest        # QEMU started from such an image, as a machine would be
-    microbuild test -j 1            # those three, one after another
+    microbuild test :vfiotest       # devices driven by programs: QEMU's teaching device and four others
+    microbuild test -j 1            # those four, one after another
     MICROC=../microc MICROBUILD=../microbuild microbuild test //tests:tools   # as root: mcc, microbuild and git at work here, against Linux
     MICROEMU=... microbuild test //tests:linux     # as root: micros in microemu, its TCP against this machine's Linux, on a good line and a bad one
     MICROEMU=... MICROC=../microc microbuild test //tests:git   # as root: git here, clones from and pushes to this machine's Linux
@@ -56,6 +57,11 @@ real machine" is how to try, and what it will and will not do to the machine.
 - **Threads:** kernel threads on per-processor run queues, preemptive, with sleep, join and wait queues; no timer tick
   while a processor has at most one runnable thread.
 - **PCI Express:** every function, from ACPI's MCFG; BARs, capabilities, MSI-X.
+- **Devices for programs:** a program can drive a PCI device itself, which is how the GPUs are to be driven. The interface is Linux's
+  (VFIO, the kind without an I/O MMU): `/dev/vfio`, the device as an open file, its BARs read and written or mapped, up to 64 MSI-X
+  interrupts or one MSI as eventfds, a reset; `/sys/bus/pci/devices` to find it by and `/proc/self/pagemap` to tell it where memory is. It has to be asked for on the command line, as
+  such a program can do anything to the machine: `vfio` for every device the kernel has no driver for, `vfio=1af4:1044,...` to take some from the kernel as well.
+  `gpu` (`user/gpu.c`) finds NVIDIA's cards that way and asks them what they are. See "A GPU in a virtual machine".
 - **NVMe:** every namespace of every controller; reads and writes by interrupt, any number of blocks, a large
   request as many commands at once. Each processor has a queue of its own, where the drive has enough. A command
   that is never answered fails after half a minute, a lost interrupt costs a second, and the drives are told before the power goes.
@@ -239,8 +245,31 @@ part that has only ever run against an emulated card: see below for what to expe
 
 What it cannot do there yet: there is no keyboard driver. That is "Next".
 
+## A GPU in a virtual machine
+The first card that micros meets will be one that a Linux host passes to a virtual machine. The host has to have its I/O MMU on
+and the card, with every other function in its IOMMU group (its sound device, for one), bound to `vfio-pci` and used by nothing. Then, on the host:
+
+    qemu-system-x86_64 -enable-kvm -machine q35 -cpu host -smp 8 -m 16G -no-reboot -net none -vga none -display none -serial stdio \
+        -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd -drive if=pflash,format=raw,file=vars.fd \
+        -drive format=raw,file=fat:rw:build/esp -device isa-debug-exit,iobase=0xf4,iosize=4 \
+        -device pcie-root-port,id=gpu,chassis=1 -device vfio-pci,host=0000:03:00.0,bus=gpu,rombar=0 \
+        -fw_cfg name=opt/ovmf/X-PciMmio64Mb,string=65536 -fw_cfg name=opt/micros/cmdline,string="vfio init=gpu exit "
+
+`vars.fd` is a copy of OVMF_VARS_4M.fd; `03:00.0` is the card's address on the host. The line with `X-PciMmio64Mb` makes room for a BAR of
+many GiB, without which the firmware may leave the card out. `gpu` says how large the card's BARs are, whether it can be reset, and which chip it is; QEMU ends with
+status 1 if a card answered. The host's I/O MMU lets the card reach the virtual machine's memory and nothing else, so nothing that a program in there tells it can harm the host's memory.
+
+This gives a program the card, and no more. nvrm speaks to NVIDIA's kernel driver (`/dev/nvidiactl` and the rest), and micros
+has no such thing: what starts the card's own processor (GSP), and hands out channels and memory, is still to be there. Either NVIDIA's open
+kernel modules' resource manager is made a program here, or nvrm learns to do that part itself.
+
+What there is not: an I/O MMU of our own (`iommu.c` turns it off), so on a machine without a host around it, a device that a program has reaches all
+memory; legacy interrupts (INTx); mappings with write combining (they are uncached, as Linux's are, which is slow for the card's memory); I/O port BARs.
+A mapping is unmapped whole or not at all, a child does not get it, and only the process that opened a device can use it (Linux lets its children, too).
+
 ## Not yet verified
-Nothing has run on real hardware: no real firmware has started the loader, and every device the kernel has driven
+No program here has driven a real device, nor one that a host passed through: only QEMU's `edu`, `virtio-rng-pci`, `ivshmem` and `pci-testdev`. `gpu` has met no GPU, and the command line
+above has not been tried with one. Nothing has run on real hardware: no real firmware has started the loader, and every device the kernel has driven
 was an emulator's. What stands in for a machine so far: QEMU started from the USB image by its UEFI firmware, and
 microemu's desk machine (`microemu -machine desk`, `make desk` there), which is the first machine we mean to use as
 far as its own tables and device lists describe it: the processor's name for itself with no x2APIC, no TSC-deadline
@@ -312,7 +341,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/k.h           one header for the kernel; x86.h: all the inline assembly
     kernel/entry.S       kernel entry, interrupt stubs, context switch; tramp.S: where the other processors start
     kernel/*.c           main, cpu, trap, apic, time, smp, sched; pmm, vm, kmalloc; acpi, pci, nvme; uart, fbcon, printk;
-                         power (off, restart, the button), iommu, report (what the machine is; the pager)
+                         power (off, restart, the button), iommu, vfio (devices for programs), report (what the machine is; the pager)
     kernel/net.c         Ethernet, ARP, IPv4, ICMP, UDP, DHCP and the console over UDP; rtl8126.c, virtio.c: the cards
     kernel/tcp.c         TCP; sock.c: sockets, as Linux's calls see it and UDP
     kernel/proc.c        processes and their threads: clone, exec, exit and wait; image.c: executables, and what of them is shared;
@@ -320,6 +349,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/sig.c         signals and alarms; futex.c: what the C library's locks sleep on
     kernel/fs.c          the file tree, descriptors, pipes and the file system calls; initrd.c: the archive it starts as
     kernel/mfs.c         volumes: the log, free blocks, mounting; cache.c: files' contents on them; part.c: disks and partitions, also as files in /dev
+    user/gpu.c           which GPU is there; include/vfio.h: how a program opens a device; tests/glibc/vfio.c, tests/vfio.sh: devices to try that on
     user/vol.c           volumes from within, for people; tests/glibc/mount.c: what they are put through
     kernel/epoll.c       epoll and eventfd; tty.c: the terminal
     kernel/test.c        the self tests; tests/run.sh runs them; tools/mkdisk.py makes their disk
@@ -364,5 +394,6 @@ GPUs, xHCI controllers with no keyboard on them, a serial header. So, in order:
 2. Network, the rest of it: the card on the real machine, and whether it does checksums and segments well enough to be
    asked to always; TCP at speed, what is left of it (a queue per processor, no copy at all on the way out); TLS 1.3 for our tools.
 3. Storage at speed on the real drives: measured there, and what that shows.
-4. GPUs: PCI passthrough of BARs, DMA memory and interrupts to the process that runs nvrm.
+4. GPUs: `gpu` in a virtual machine with a card; then what stands in for NVIDIA's kernel driver, for nvrm to speak to; and for micros on the machine itself, AMD's I/O MMU,
+   so that a card reaches the memory of its program only.
 5. xHCI and a keyboard; the power button by interrupt.

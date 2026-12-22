@@ -59,6 +59,7 @@ static void init(void *)
     vm_drop_low();
     pci_init();
     iommu_init();
+    vfio_init();
     nvme_init();
     net_init();
     power_init();
