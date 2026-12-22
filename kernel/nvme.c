@@ -1,7 +1,7 @@
 /* NVMe. An admin queue and an I/O queue pair for every processor a controller, if it has that many; what a processor asks for is
    done, and said to be, on its own. Completions come by MSI-X (polled where there is none, or before threads can sleep). A
    request may take several commands, which the disk has all at once; whoever makes it sleeps until they are done, or goes on
-   and is told. Every namespace of a controller is a disk. */
+   and is told. Every namespace of a controller is a disk. A drive without memory of its own is lent some of ours. */
 #include "k.h"
 
 typedef struct {
@@ -40,6 +40,7 @@ typedef struct {
     uint64_t trim_sum;             /* and all of them together */
     bool cached;     /* it keeps writes in memory that forgets, until told to flush */
     bool poll, lost; /* lost: an interrupt has gone missing before */
+    bool lent;       /* it has some of our memory */
     int index;
 } Nvme;
 typedef struct {
@@ -358,6 +359,50 @@ static uint32_t queues_make(Nvme *n, uint32_t want)
     }
     return n->nio;
 }
+/* Memory for a drive that has little or none of its own, in which it keeps its map of what is where; without, it reads that from
+   its flash again and again. It says how much it would like and what is of any use to it (in pages), how long a piece has to be and how many
+   there may be (0: as many as we like). What it gets is its own until it is told to stop: nobody else writes there. Not more than 128 MiB, which is
+   what Linux gives, so no drive has more here than it has been tried with, and not more than a 32nd of all there is (or so: whole MiB). */
+enum { HOST_MEMORY = 0x0d };
+static void lend(Nvme *n, uint32_t want, uint32_t least, uint32_t piece, uint32_t pieces)
+{
+    struct {
+        uint64_t pa;
+        uint32_t pages, rsv;
+    } *list;
+    const char *how = cmdline_get("hmb");
+    if (!want || (how && !strcmp(how, "off"))) return;
+    uint32_t give = (uint32_t)MIN(want, MIN(128 * MiB, UP(pmm_total_bytes() / 32, MiB)) / PAGE), left = give, k = 0, o = MAX_ORDER;
+    uint64_t lpa = give >= least ? page_zalloc(0) : 0;
+    if (!pieces || pieces > PAGE / sizeof *list) pieces = PAGE / sizeof *list;
+    list = P2V(lpa);
+    while (lpa && left && k < pieces) {
+        while (1u << o > left) o--;
+        if (1u << o < piece) break;
+        uint64_t pa = page_zalloc(o); /* (zeroed: what was in it is none of the drive's business) */
+        if (pa)
+            list[k].pa = pa, list[k++].pages = 1u << o, left -= 1u << o;
+        else if (o--) /* no block as large as that is free: smaller ones, then */
+            continue;
+        else
+            break;
+    }
+    give = lpa ? give - left : 0;
+    int e = -1;
+    if (give && give >= least) {
+        Cmd c = {.opc = 9, .cdw10 = HOST_MEMORY, .cdw11 = 1, .cdw12 = give, .cdw13 = (uint32_t)lpa, .cdw14 = (uint32_t)(lpa >> 32), .cdw15 = k};
+        e = submit(n, &n->admin, &c, nullptr, "lending it memory");
+    }
+    if (!e) {
+        n->lent = true;
+        kprintf("nvme%d: %lu KiB of our memory lent to it, in %u piece%s (it would like %lu KiB)\n", n->index, give * PAGE / KiB, k, k == 1 ? "" : "s", want * PAGE / KiB);
+        return;
+    }
+    kprintf("nvme%d: goes without the memory it would like of us (%lu KiB, %lu at least)\n", n->index, want * PAGE / KiB, least * PAGE / KiB);
+    if (e == -2 || !lpa) return; /* no answer: it may have taken it after all, so it is not used for anything else */
+    while (k--) page_free(list[k].pa, (unsigned)__builtin_ctz(list[k].pages));
+    page_free(lpa, 0);
+}
 static void tidy(char *s, const uint8_t *src, int n)
 {
     while (n && src[n - 1] == ' ') n--;
@@ -440,6 +485,9 @@ static void attach(PciDev *d, int index)
     tidy(model, id + 24, 40), tidy(serial, id + 4, 20);
     n->cached = id[525] & 1;
     if (id[520] & 1 << 2) n->trim_runs = BLK_RUNS, n->trim_most = ~0u, n->trim_sum = ~0ull;
+    uint32_t want_mem, least_mem, piece;
+    memcpy(&want_mem, id + 272, 4), memcpy(&least_mem, id + 276, 4), memcpy(&piece, id + 332, 4);
+    lend(n, want_mem, least_mem, piece, id[336] | (uint32_t)id[337] << 8);
     uint64_t max_bytes = id[77] ? PAGE << ((cap >> 48 & 0xf) + id[77]) : ~0ull;
     if (n->trim_runs && r32(n, VS) >= 2 << 16) { /* it may have limits to that, and would have to say so. One that does not know the question has none */
         c = (Cmd){.opc = 6, .prp1 = V2P(id), .cdw10 = 6}; /* identify: the controller, for the commands on blocks */
@@ -471,6 +519,8 @@ void nvme_shutdown(void)
 {
     for (int i = 0; i < nctrls; i++) {
         Nvme *n = ctrls[i];
+        Cmd c = {.opc = 9, .cdw10 = HOST_MEMORY}; /* our memory back first: it puts away what it had in there */
+        if (n->lent && !(r32(n, CSTS) & 2) && !submit(n, &n->admin, &c, nullptr, "taking our memory back")) n->lent = false;
         w32(n, CC, (r32(n, CC) & ~(3u << 14)) | 1 << 14);
         uint64_t end = now_ns() + 10000000000;
         while ((r32(n, CSTS) >> 2 & 3) != 2 && now_ns() < end) cpu_relax();

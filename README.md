@@ -59,6 +59,8 @@ real machine" is how to try, and what it will and will not do to the machine.
 - **NVMe:** every namespace of every controller; reads and writes by interrupt, any number of blocks, a large
   request as many commands at once. Each processor has a queue of its own, where the drive has enough. A command
   that is never answered fails after half a minute, a lost interrupt costs a second, and the drives are told before the power goes.
+  A drive without memory of its own gets some of ours to keep its map of blocks in (the host memory buffer): what it asks for, up to 128 MiB
+  and a 32nd of the machine's memory. It has it until the machine is turned off; `hmb=off` gives none.
 - **Power:** off and restart through ACPI's registers (`poweroff` and `restart` on the command line, the `reboot`
   system call), and the power button, which turns the machine off cleanly. I/O memory management units that firmware left on are turned
   off, so that devices reach the memory they are given.
@@ -247,7 +249,8 @@ registers at their addresses, its PCI tree of 69 functions behind two levels of 
 it the kernel stays in xAPIC mode, measures its clock against the HPET, asks firmware for ACPI mode, passes its
 tests on all 32 processors, leaves the two drives that are not its test disk as they were, and turns the machine off
 by the value it read out of the DSDT; the power button and the restart work. That is the shape of the machine, not
-the machine: the same tables with real firmware and real silicon behind them are still to come.
+the machine: the same tables with real firmware and real silicon behind them are still to come. Its drives are of the kind without memory
+of their own, and there each has some of ours; no real drive has had any yet, and what that gains in speed is not known.
 
 The network card of the first machine is the least certain part. (A virtual machine's is described in the open, and QEMU's own has been driven,
 by itself and against this machine's Linux: `microbuild test //tests:virtio`. Not KVM's in the host's kernel, nor any hoster's; and one that
@@ -360,7 +363,6 @@ GPUs, xHCI controllers with no keyboard on them, a serial header. So, in order:
 1. A first start there from the USB stick, and whatever its report and its failures say.
 2. Network, the rest of it: the card on the real machine, and whether it does checksums and segments well enough to be
    asked to always; TCP at speed, what is left of it (a queue per processor, no copy at all on the way out); TLS 1.3 for our tools.
-3. Storage at speed, the rest of it: a host memory
-   buffer for drives without memory of their own.
+3. Storage at speed on the real drives: measured there, and what that shows.
 4. GPUs: PCI passthrough of BARs, DMA memory and interrupts to the process that runs nvrm.
 5. xHCI and a keyboard; the power button by interrupt.
