@@ -3,17 +3,20 @@
 
    They are files in /dev, for programs that make volumes and tables. Such a file is the disk itself: nothing of it is kept in memory, and a write
    is with the drive when it returns, and there to stay after fsync or when the file is closed. Nobody writes to a disk, or a part of one, that a
-   volume is mounted from, and what somebody has open to write is not mounted. */
+   volume is mounted from, and what somebody has open to write is not mounted. When a program has changed a disk's table it says so (BLKRRPART), and
+   the disk has other partitions from then on; not while anybody has one of the old ones. */
 #include "fs.h"
 
 typedef struct {
     Blk blk, *of;
     uint64_t start;
     bool parted, mounted;
-    int writers;
+    int writers, users; /* users: who has it, to whatever end, apart from a mounted volume */
+    uint64_t rdev;
+    int index, has; /* 0: all of the disk; and that has so many partitions */
 } Part;
-Blk *drives;
-static Mutex taking; /* mounted and writers, of all of them */
+static Blk *drives;
+static Mutex taking; /* the list, and who has what of it; before `tree` */
 static Mutex edges;  /* who changes less than a block reads it first, and nobody may change the rest of it meanwhile */
 typedef struct [[gnu::packed]] {
     char sig[8];
@@ -62,9 +65,10 @@ static int trim(Blk *b, const BlkRun *r, uint32_t n)
 }
 static Blk **add(Blk **tail, Blk *of, int index, uint64_t start, uint64_t n) /* a partition; index 0: all of the disk */
 {
+    static uint32_t minor;
     Part *p = kzalloc(sizeof *p);
     if (!p) return tail;
-    p->blk = (Blk){.nblocks = n, .block_size = of->block_size, .rw = rw, .pages = pages, .begin = begin, .flush = flush, .dev = p}, p->of = of, p->start = start;
+    p->blk = (Blk){.nblocks = n, .block_size = of->block_size, .rw = rw, .pages = pages, .begin = begin, .flush = flush, .dev = p}, p->of = of, p->start = start, p->index = index, p->rdev = DEV(BLK_MAJOR, minor), minor++;
     if (of->trim) p->blk.trim = trim, p->blk.trim_unit = start ? (uint32_t)MIN(of->trim_unit, start & -start) : of->trim_unit; /* (where it starts between two units there is only a smaller one) */
     ksnprintf(p->blk.name, sizeof p->blk.name, index ? "%sp%d" : "%s", of->name, index);
     return *tail = &p->blk, &p->blk.next;
@@ -82,28 +86,59 @@ static Entry *table(Blk *b, uint64_t lba, void *buf, Gpt *h)
     if (h->esize != sizeof(Entry) || !len || len > 64 * KiB || b->rw(b, h->table, (uint32_t)(UP(len, bs) / bs), buf, false)) return nullptr;
     return crc32(0, buf, len) == h->tcrc ? buf : nullptr;
 }
+/* The partitions of `whole`, by the table that is on it now, into the list after it. */
+static void scan(Blk *whole)
+{
+    Part *w = whole->dev;
+    Blk *b = w->of, *rest = whole->next, **tail = &whole->next;
+    uint64_t pa = page_alloc(4);
+    void *buf = P2V(pa);
+    Gpt h;
+    Entry *e = pa && b->nblocks > 2 ? table(b, 1, buf, &h) : nullptr;
+    if (!e && pa && b->nblocks > 2 && (e = table(b, b->nblocks - 1, buf, &h))) kprintf("%s: its partition table is damaged; by the copy at its end\n", b->name);
+    int n = 0;
+    for (uint32_t i = 0; e && i < h.n; i++) {
+        static const uint8_t none[16];
+        if (!memcmp(e[i].type, none, 16) || e[i].first > e[i].last || e[i].last >= b->nblocks) continue;
+        tail = add(tail, b, (int)i + 1, e[i].first, e[i].last - e[i].first + 1), n++;
+    }
+    *tail = rest;
+    if ((e || w->parted) && !(e && w->parted && n == w->has)) kprintf("%s: %d partitions\n", b->name, n);
+    w->parted = e, w->has = n;
+    if (pa) page_free(pa, 4);
+}
 void parts_find(void)
 {
     Blk **tail = &drives;
-    uint64_t pa = page_alloc(4);
-    void *buf = P2V(pa);
-    for (Blk *b = pa ? blks : nullptr; b; b = b->next) {
-        Gpt h;
-        Entry *e = b->nblocks > 2 ? table(b, 1, buf, &h) : nullptr;
-        if (!e && b->nblocks > 2 && (e = table(b, b->nblocks - 1, buf, &h))) kprintf("%s: its partition table is damaged; by the copy at its end\n", b->name);
+    for (Blk *b = blks; b; b = b->next) {
         Blk **whole = tail;
         tail = add(tail, b, 0, 0, b->nblocks);
-        if (!e) continue;
-        if (*whole) ((Part *)(*whole)->dev)->parted = true;
-        int n = 0;
-        for (uint32_t i = 0; i < h.n; i++) {
-            static const uint8_t none[16];
-            if (!memcmp(e[i].type, none, 16) || e[i].first > e[i].last || e[i].last >= b->nblocks) continue;
-            tail = add(tail, b, (int)i + 1, e[i].first, e[i].last - e[i].first + 1), n++;
-        }
-        kprintf("%s: %d partitions\n", b->name, n);
+        if (*whole) scan(*whole);
+        while (*tail) tail = &(*tail)->next;
     }
-    if (pa) page_free(pa, 4);
+}
+Blk *parts_first(void) { return drives; }
+void parts_each(void (*f)(Blk *b, uint64_t rdev, void *arg), void *arg)
+{
+    mutex_lock(&taking);
+    for (Blk *b = drives; b; b = b->next) f(b, ((Part *)b->dev)->rdev, arg);
+    mutex_unlock(&taking);
+}
+static long rescan(Blk *whole)
+{
+    Part *w = whole->dev;
+    if (w->index) return -EINVAL;
+    long r = 0;
+    mutex_lock(&taking);
+    for (Blk *b = whole->next; b && ((Part *)b->dev)->of == w->of; b = b->next)
+        if (((Part *)b->dev)->mounted || ((Part *)b->dev)->users) r = -EBUSY;
+    if (!r) {
+        for (Blk *b; (b = whole->next) && ((Part *)b->dev)->of == w->of;) fs_disk(b, ((Part *)b->dev)->rdev, true), whole->next = b->next, kfree(b->dev);
+        scan(whole);
+        for (Blk *b = whole->next; b && ((Part *)b->dev)->of == w->of; b = b->next) fs_disk(b, ((Part *)b->dev)->rdev, false);
+    }
+    mutex_unlock(&taking);
+    return r;
 }
 bool part_parted(const Blk *b) { return ((const Part *)b->dev)->parted; }
 bool part_take(Blk *b, bool mount)
@@ -131,11 +166,20 @@ void part_leave(Blk *b, bool mount)
 
 /* ---- as files ---- */
 
-Blk *part_of_dev(uint64_t rdev)
+Blk *part_get(uint64_t rdev)
 {
+    mutex_lock(&taking);
     Blk *b = drives;
-    for (uint64_t i = 0; b && rdev != DEV(BLK_MAJOR, i); i++) b = b->next;
+    while (b && ((Part *)b->dev)->rdev != rdev) b = b->next;
+    if (b) ((Part *)b->dev)->users++;
+    mutex_unlock(&taking);
     return b;
+}
+void part_put(Blk *b)
+{
+    mutex_lock(&taking);
+    ((Part *)b->dev)->users--;
+    mutex_unlock(&taking);
 }
 static uint64_t size_of(const Blk *b) { return b->nblocks * b->block_size; }
 static long blk_rw(File *f, uint64_t buf, uint64_t n, uint64_t off, bool write)
@@ -175,6 +219,7 @@ static long blk_ioctl(File *f, uint64_t what, uint64_t arg)
     case 0x80081272: break;                    /* BLKGETSIZE64 */
     case 0x1260: v /= 512; break;              /* BLKGETSIZE */
     case 0x1268: case 0x127b: v = b->block_size; return copy_out(arg, &v, 4) ? -EFAULT : 0; /* BLKSSZGET, BLKPBSZGET */
+    case 0x125f: return rescan(b);             /* BLKRRPART */
     case 0x1261: return flush(b) ? -EIO : 0;   /* BLKFLSBUF */
     default: return -ENOTTY;
     }
@@ -182,21 +227,26 @@ static long blk_ioctl(File *f, uint64_t what, uint64_t arg)
 }
 static void blk_close(File *f)
 {
-    if (!f->priv || !(f->flags & 3)) return;
-    flush(f->priv);
-    part_leave(f->priv, false);
+    if (!f->priv) return;
+    if (f->flags & 3) flush(f->priv), part_leave(f->priv, false);
+    part_put(f->priv);
 }
 const FileOps blk_ops = {.seek = true, .read = blk_read, .write = blk_write, .ioctl = blk_ioctl, .close = blk_close};
 long blk_open(File *f)
 {
-    Blk *b = part_of_dev(f->node->rdev);
+    Blk *b = part_get(f->node->rdev);
     if (!b) return -ENXIO;
-    if ((f->flags & 3) && !part_take(b, false)) return -EBUSY;
+    if ((f->flags & 3) && !part_take(b, false)) {
+        part_put(b);
+        return -EBUSY;
+    }
     f->priv = b;
     return 0;
 }
 long blk_sync(const Node *n)
 {
-    Blk *b = part_of_dev(n->rdev);
-    return b && flush(b) ? -EIO : 0;
+    Blk *b = part_get(n->rdev);
+    long r = b && flush(b) ? -EIO : 0;
+    if (b) part_put(b);
+    return r;
 }

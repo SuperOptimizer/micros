@@ -10,7 +10,7 @@ esp=$1 b=$2 vol=$2/testvol.img again=$2/again.img tools=$(dirname "$0")/../tools
 mfs="python3 $tools/mfs.py"
 $mfs image "$vol" 300 --label test > /dev/null && $mfs put "$vol" "$tools/../tests/root/etc" / > /dev/null || exit 1
 # (300 MiB: more than two of the 128 MiB pieces the kernel keeps account of, so that one of them has never been touched when the first trims come.)
-# A third disk, without partitions, has a volume that tests/glibc/mount.c makes anew over and over, and leaves two files on.
+# A third disk, without partitions, has a volume that tests/glibc/mount.c makes anew over and over, and leaves four files on, two of them the two ends of the disk as it was with partitions.
 rm -f "$again" && truncate -s 96M "$again" && $mfs mkfs "$again" --label again > /dev/null || exit 1
 boot() { # NAME CMDLINE [WHEN KEYS]...: the log, firmware's screen controls out, into $b/NAME.log; the status in $status.
          # Each KEYS is typed at the serial port once the log says WHEN. The port is a pipe we hold open, so it never ends.
@@ -52,6 +52,14 @@ if ! $mfs check "$again" || [ "$($mfs get "$again" /left -)" != "left on it" ] |
     echo "FAIL: the volume that micros made ($again)"
     exit 1
 fi
+# The partitions it had made meanwhile, by a reader of ours that shares no code with vol, and by Linux's own tool where there is one.
+rm -f "$b/gpt.img" && truncate -s 96M "$b/gpt.img" && $mfs get "$again" /first - | dd of="$b/gpt.img" conv=notrunc status=none &&
+    $mfs get "$again" /final - | dd of="$b/gpt.img" conv=notrunc status=none bs=512 seek=$((96 * 2048 - 33))
+if [ "$(PYTHONPATH=$tools python3 -c 'import mfs, sys; print([(i, a >> 20, n >> 20) for i, a, n in mfs.partitions(open(sys.argv[1], "rb"))])' "$b/gpt.img")" != "[(1, 1, 20), (2, 21, 29), (3, 51, 10), (4, 61, 34)]" ] ||
+    { command -v sfdisk > /dev/null && ! sfdisk --verify "$b/gpt.img" | grep -q 'No errors detected'; }; then
+    echo "FAIL: the partitions that micros made ($b/gpt.img)"
+    exit 1
+fi
 printf 'from the host\n' > "$b/host.txt"
 if ! $mfs check "$vol" || [ "$($mfs get "$vol" /etc/hostname -)" != micros ] || ! $mfs put "$vol" "$b/host.txt" "$(dirname "$0")/../kernel" /; then
     echo "FAIL: the volume, as the first start left it ($vol)"
@@ -60,7 +68,7 @@ fi
 boot disk "test=disk $TEST_CMDLINE cache=16"
 grep -a '^disk: \|\] nvme.*volume' "$b/disk.log"
 rm -rf "$b/back"
-if [ "$status" -ne 1 ] || ! grep -aq '^disk: ok, all as it was left' "$b/disk.log" || ! grep -aq 'nvme2n1: volume /again: 2 files, 1 directories' "$b/disk.log" || ! $mfs check "$vol" || ! $mfs get "$vol" / "$b/back" ||
+if [ "$status" -ne 1 ] || ! grep -aq '^disk: ok, all as it was left' "$b/disk.log" || ! grep -aq 'nvme2n1: volume /again: 4 files, 1 directories' "$b/disk.log" || ! $mfs check "$vol" || ! $mfs get "$vol" / "$b/back" ||
     ! diff -r "$(dirname "$0")/../kernel" "$b/back/kernel" || [ "$(ls "$b/back" | tr '\n' ' ')" != "etc host.txt kernel " ]; then
     echo "FAIL: the disk after a restart (qemu status $status; the log: $b/disk.log)"
     exit 1

@@ -1,6 +1,6 @@
 /* Volumes that come and go: mount DEVICE, a disk with a volume that is at /again and that nobody will miss. It is unmounted (not
-   while anybody uses it), read and written as a file, made anew by /bin/vol, mounted at other places, and taken away in the
-   middle of much writing, with others looking on. At the end it is at /again once more, with two files. Says "mount: ok". */
+   while anybody uses it), read and written as a file, made anew by /bin/vol, cut into partitions, mounted at other places, and taken away in the
+   middle of much writing, with others looking on. At the end it is at /again once more, with four files. Says "mount: ok". */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -184,6 +184,82 @@ static void others(void) /* what is refused, and mounting over a directory */
     CHECK(!unlink("/tmp/m/under") && !rmdir("/tmp/m"));
 }
 
+enum { REREAD = 0x125f, HEADS = 34 * 512, TAILS = 33 * 512, DISK = 96 << 20 };
+static char first[HEADS], final[TAILS]; /* a table as vol left it, for tests/run.sh to have looked at from Linux */
+static long blocks_of(const char *part) /* of 512 bytes; -1: there is no such file */
+{
+    int fd = open(part, O_RDONLY);
+    long n = fd < 0 ? -1 : (long)(lseek(fd, 0, SEEK_END) / 512);
+    if (fd >= 0) close(fd);
+    return n;
+}
+static int spoil(off_t at, size_t n) /* noise there */
+{
+    char b[512];
+    for (size_t i = 0; i < n; i++) b[i] = (char)(rnd() | 1);
+    int fd = open(dev, O_RDWR), ok = fd >= 0 && pwrite(fd, b, n, at) == (ssize_t)n && !ioctl(fd, REREAD);
+    if (fd >= 0) close(fd);
+    return ok;
+}
+static void tables(void) /* partitions */
+{
+    enum { MIB = 2048 };
+    char p[6][32];
+    struct stat st, now;
+    int fd, whole;
+    for (int i = 0; i < 6; i++) snprintf(p[i], sizeof p[i], "%sp%d", dev, i);
+    CHECK(vol("add", dev, "all", 0, 1) == 1); /* no table */
+    CHECK(vol("table", dev, 0, 0, 1) == 1 && vol("table", dev, "--force", 0, 0) == 0);
+    FAILS(mount(dev, "/tmp", "mfs", 0, 0), EINVAL); /* the volume it was is gone */
+    CHECK(blocks_of(p[1]) == -1 && vol("add", dev, "20M", 0, 0) == 0 && blocks_of(p[1]) == 20 * MIB && vol("table", dev, 0, 0, 1) == 1);
+    CHECK(vol("add", dev, "30M", "second", 0) == 0 && vol("add", dev, "10M", "third", 0) == 0);
+    CHECK(blocks_of(p[2]) == 30 * MIB && blocks_of(p[3]) == 10 * MIB && says("/proc/partitions", p[3] + 5));
+    CHECK(vol("add", dev, "36M", 0, 1) == 1 && vol("add", dev, "0M", 0, 1) == 1 && vol("add", dev, "5", 0, 1) == 1 && vol("add", dev, "-5M", 0, 1) == 1);
+    CHECK(vol("add", p[1], "1M", 0, 1) == 1 && vol("table", p[1], "--force", 0, 1) == 1 && blocks_of(p[1]) == 20 * MIB); /* one in another: no */
+    /* three volumes side by side; what one has is not another's */
+    static char big[8 << 20];
+    CHECK(!mkdir("/tmp/a", 0755) && !mkdir("/tmp/b", 0755));
+    CHECK(vol("make", p[1], "one", "--force", 0) == 0 && vol("make", p[2], "two", "--force", 0) == 0 && vol("make", p[3], "three", "--force", 0) == 0);
+    CHECK(!mount(p[1], "/tmp/a", "mfs", 0, 0) && !mount(p[2], "/tmp/b", "mfs", 0, 0) && vol("mount", p[3], 0, 0, 0) == 0);
+    memset(big, 1, sizeof big);
+    CHECK(put("/tmp/a/f", big, sizeof big));
+    memset(big, 2, sizeof big);
+    CHECK(put("/tmp/b/f", big, sizeof big));
+    memset(big, 3, sizeof big);
+    CHECK(put("/three/f", big, 4 << 20));
+    /* nothing of the disk's table while one is mounted, or open */
+    CHECK(vol("add", dev, "1M", 0, 1) == 1 && vol("remove", p[3], "--force", 0, 1) == 1 && vol("make", dev, "x", "--force", 1) == 1);
+    CHECK((whole = open(dev, O_RDONLY)) >= 0);
+    FAILS(ioctl(whole, REREAD), EBUSY);
+    CHECK(!umount("/tmp/a") && !umount("/tmp/b") && vol("unmount", "/three", 0, 0, 0) == 0);
+    CHECK((fd = open(p[2], O_RDONLY)) >= 0);
+    FAILS(ioctl(fd, REREAD), EINVAL);
+    FAILS(ioctl(whole, REREAD), EBUSY);
+    CHECK(vol("remove", p[2], "--force", 0, 1) == 1 && !close(fd) && !stat(p[2], &st));
+    CHECK(!ioctl(whole, REREAD) && !stat(p[2], &now) && now.st_rdev != st.st_rdev && !close(whole)); /* another file; the old one's number is nobody's */
+    /* the second goes, and its place is given again: to what fits best, under the first number that is free */
+    CHECK(vol("remove", p[2], 0, 0, 1) == 1 && vol("remove", p[2], "--force", 0, 0) == 0 && blocks_of(p[2]) == -1 && vol("remove", p[2], "--force", 0, 1) == 1);
+    CHECK(vol("remove", p[5], "--force", 0, 1) == 1);
+    CHECK(vol("add", dev, "29M", 0, 0) == 0 && blocks_of(p[2]) == 29 * MIB && vol("make", p[2], "new", 0, 1) == 1); /* the old volume begins there */
+    CHECK(vol("make", p[2], "new", "--force", 0) == 0 && vol("add", dev, "all", "rest", 0) == 0 && blocks_of(p[4]) == 34 * MIB);
+    CHECK(vol("add", dev, "2M", 0, 1) == 1 && vol("add", dev, "1M", 0, 0) == 0 && blocks_of(p[5]) == MIB && vol("add", dev, "all", 0, 1) == 1);
+    /* either copy of the table is enough, and the next change makes both whole */
+    CHECK(spoil(512 + 24, 8) && blocks_of(p[4]) == 34 * MIB);
+    CHECK(vol("remove", p[5], "--force", 0, 0) == 0 && spoil(DISK - 512 + 24, 8) && blocks_of(p[4]) == 34 * MIB && blocks_of(p[5]) == -1);
+    CHECK(vol("add", dev, "1M", 0, 0) == 0 && spoil(1024 + 200, 100) && blocks_of(p[5]) == MIB && blocks_of(p[2]) == 29 * MIB);
+    CHECK(vol("remove", p[5], "--force", 0, 0) == 0);
+    memset(big, 1, sizeof big);
+    CHECK(!mount(p[1], "/tmp/a", "mfs", 0, 0) && is("/tmp/a/f", big, sizeof big) && !umount("/tmp/a"));
+    memset(big, 3, sizeof big);
+    CHECK(!mount(p[3], "/tmp/a", "mfs", 0, 0) && is("/tmp/a/f", big, 4 << 20) && !umount("/tmp/a"));
+    CHECK(!rmdir("/tmp/a") && !rmdir("/tmp/b"));
+    CHECK((fd = open(dev, O_RDONLY)) >= 0 && pread(fd, first, HEADS, 0) == HEADS && pread(fd, final, TAILS, DISK - TAILS) == TAILS && !close(fd));
+    /* both gone: no partitions. And a volume on all of the disk ends them as well */
+    CHECK(spoil(512 + 24, 8) && spoil(DISK - 512 + 24, 8) && blocks_of(p[1]) == -1 && vol("add", dev, "1M", 0, 1) == 1);
+    CHECK(vol("table", dev, "--force", 0, 0) == 0 && vol("add", dev, "all", 0, 0) == 0 && blocks_of(p[1]) == 94 * MIB);
+    CHECK(vol("make", dev, "again", "--force", 0) == 0 && blocks_of(p[1]) == -1);
+}
+
 static atomic_int stop;
 static void *onlooker(void *x) /* goes in and out of it, so that at any moment there may be somebody */
 {
@@ -306,12 +382,13 @@ int main(int argc, char **argv)
     in_use();
     raw();
     others();
+    tables();
     storm();
     synced();
     static char big[3000001];
     for (size_t i = 0; i < sizeof big; i++) big[i] = (char)(i * 2654435761u >> 11);
     CHECK(vol("make", dev, "again", "--force", 0) == 0 && vol("mount", dev, 0, 0, 0) == 0);
-    CHECK(!mkdir("/again/a dir", 0755) && put("/again/a dir/big", big, sizeof big) && put("/again/left", "left on it", 10));
+    CHECK(!mkdir("/again/a dir", 0755) && put("/again/a dir/big", big, sizeof big) && put("/again/left", "left on it", 10) && put("/again/first", first, HEADS) && put("/again/final", final, TAILS));
     CHECK(vol("unmount", dev, 0, 0, 0) == 0 && vol("mount", dev, 0, 0, 0) == 0 && is("/again/a dir/big", big, sizeof big));
     if (failed) printf("mount: %d FAILED\n", failed);
     else printf("mount: ok\n");

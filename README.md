@@ -101,11 +101,17 @@ real machine" is how to try, and what it will and will not do to the machine.
   all of it (`user/vol.c`):
 
       vol                                 # every disk and partition, and what is on it
-      vol make nvme0n1p4 work             # an empty volume; if there is something already it refuses, and --force is how to insist
+      vol table nvme0n1                   # a partition table with nothing in it, for a new disk
+      vol add nvme0n1 200G                # a partition of so much, or of `all`: where there is room, under the first number that is free
+      vol remove nvme0n1p4                # it gives its place back
+      vol make nvme0n1p4 work             # an empty volume; if there is something already it refuses (as do table and remove), and --force is how to insist
       vol mount nvme0n1p4                 # at /work
       vol unmount /work
 
   A disk that fails while a volume on it is unmounted: that says so (`EIO`), and the volume is still there to be read; asked again it goes as it is.
+  No partition is moved or altered by adding or removing another, whoever made it; a power cut leaves the table from before or the one after. While a volume
+  on a disk is mounted, or somebody has a partition of it open, its table stays as it is. A program that writes a table itself tells the kernel as on
+  Linux (`BLKRRPART`).
 - **Files in memory:** a tree filled from the initrd (a tar archive inside the loader, read in place until a file is
   written): directories, symbolic and hard links, rename, truncate, stat, the `*at` calls; descriptors with dup, fcntl
   and close-on-exec; pipes; `/dev/null`, `zero`, `random`, `tty`; poll, select and epoll (level, edge, one-shot), eventfd. Mapping a file gives a private copy
@@ -143,7 +149,7 @@ The clock knows the date, from the machine's real-time clock at boot (taken to b
 `microbuild test :selftest` checks all of that on 1 to 32 processors and 512 MiB to 6 GiB in QEMU; the programs in `tests/glibc` give
 the same answers on Linux. The disk tests read every disk and write only to one that holds `tools/mkdisk.py`'s
 pattern in the very blocks to be written; the file system's write only to a volume labelled `test`, and a disk or partition with one labelled `again` is
-made anew many times over. `microbuild test :usbtest` runs them beside a disk of noise and checks that not a bit
+made anew many times over, that disk's partitions with it. `microbuild test :usbtest` runs them beside a disk of noise and checks that not a bit
 of it changed. Beyond the tests, a static busybox is a usable shell here, typed at or from scripts:
 pipelines, substitutions, redirections, background jobs, traps, ^C (`ROOT=` puts it in the initrd, `init=/bin/sh`
 starts it).
@@ -188,8 +194,8 @@ Not there yet: stopping and continuing a process (^Z does nothing), moving a thr
 (`sched_setaffinity` is accepted and ignored), an epoll inside an epoll,
 IPv6, sockets within the machine (`AF_UNIX`), the rest of `/proc` (so `ps`
 has nothing to show), `flock`, executables that need a dynamic linker, a keyboard; shared mappings of
-files, locks on them, devices on a volume, a volume mounted on a directory of another or only for reading, making partitions from within
-(a table that a program writes counts from the next start). What is not under a volume's name is gone at reboot.
+files, locks on them, devices on a volume, a volume mounted on a directory of another or only for reading, changing the partitions
+of a disk that has a volume mounted. What is not under a volume's name is gone at reboot.
 System calls return through `iretq`; the `sysretq` fast path is not written.
 
 ## On a real machine
@@ -213,7 +219,7 @@ tests only read one that is not their own image), unless a program there is told
 writes to the disk. It sets no firmware variable and leaves the firmware's settings alone; it does reset each NVMe controller,
 as any system does when it starts. With the stick out, the machine starts what it started before.
 
-For files that stay, give it a partition, there (`vol make`, above) or from Linux, on that machine or with the drive in another. All that is on
+For files that stay, give it a partition, there (`vol add` and `vol make`, above) or from Linux, on that machine or with the drive in another. All that is on
 that partition goes; if something is there already the first line refuses, and `--force` is how to insist:
 
     tools/mfs.py mkfs /dev/nvme0n1p4 --label work           # micros will have it as /work
@@ -355,6 +361,6 @@ GPUs, xHCI controllers with no keyboard on them, a serial header. So, in order:
 2. Network, the rest of it: the card on the real machine, and whether it does checksums and segments well enough to be
    asked to always; TCP at speed, what is left of it (a queue per processor, no copy at all on the way out); TLS 1.3 for our tools.
 3. Storage at speed, the rest of it: a host memory
-   buffer for drives without memory of their own; making partitions from within.
+   buffer for drives without memory of their own.
 4. GPUs: PCI passthrough of BARs, DMA memory and interrupts to the process that runs nvrm.
 5. xHCI and a keyboard; the power button by interrupt.

@@ -60,6 +60,8 @@ long fs_mount_at(Vol *v, Node *over); /* or in the place of a directory, which i
 void fs_unmount(Vol *v);              /* (tree) nobody is in it */
 size_t fs_mounts(char *t, size_t cap); /* what is mounted where, for /proc */
 
+void fs_disk(const Blk *b, uint64_t rdev, bool gone); /* a disk or a partition has come, or is gone: so in /dev */
+
 /* part.c: a disk or a partition as a file */
 extern const FileOps blk_ops;
 long blk_open(File *f);

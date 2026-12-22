@@ -424,13 +424,15 @@ typedef struct Blk {
 } Blk;
 extern Blk *blks;
 /* part.c: every disk, each followed by its partitions if it has a table of them (GPT), as a list of their own; they are what /dev has */
-extern Blk *drives;
 void parts_find(void);
+Blk *parts_first(void); /* the list itself: at the start only, when nobody changes it */
+void parts_each(void (*f)(Blk *b, uint64_t rdev, void *arg), void *arg);
 bool part_parted(const Blk *b); /* a disk that has a table */
 bool part_take(Blk *b, bool mount); /* for a volume to be mounted from, or for a program to write to as it likes. false: something else has a part of it */
 void part_leave(Blk *b, bool mount);
-enum { BLK_MAJOR = 259 }; /* Linux's for such disks; the minor number is the place in the list */
-Blk *part_of_dev(uint64_t rdev);
+enum { BLK_MAJOR = 259 }; /* Linux's for such disks. No minor number is ever used again, so what an old one names is gone, and not another */
+Blk *part_get(uint64_t rdev); /* or null. It stays until part_put, or as long as it is taken */
+void part_put(Blk *b);
 void nvme_init(void);
 void nvme_shutdown(void); /* the controllers told that the power is about to go */
 

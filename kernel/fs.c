@@ -1335,14 +1335,13 @@ static long sys_mount(Proc *p, uint64_t usource, uint64_t utarget, uint64_t utyp
     if (utype && ((err = copy_str(type, utype, sizeof type)) < 0 || strcmp(type, "mfs"))) return err == -EFAULT ? err : -ENODEV;
     Node *d = resolve(p, (uint64_t)AT_FDCWD, usource, true, nullptr, &err);
     if (!d) return err;
-    Blk *b = TYPE(d) == S_IFBLK ? part_of_dev(d->rdev) : nullptr;
+    Blk *b = TYPE(d) == S_IFBLK ? part_get(d->rdev) : nullptr;
     err = TYPE(d) != S_IFBLK ? -ENOTBLK : -ENXIO;
     node_put(d);
     if (!b) return err;
     Node *over = resolve(p, (uint64_t)AT_FDCWD, utarget, true, nullptr, &err);
-    if (!over) return err;
-    err = TYPE(over) != S_IFDIR ? -ENOTDIR : vol_mount(b, over);
-    node_put(over);
+    if (over) err = TYPE(over) != S_IFDIR ? -ENOTDIR : vol_mount(b, over), node_put(over);
+    part_put(b);
     return err;
 }
 static long sys_umount(Proc *p, uint64_t utarget, uint64_t flags)
@@ -1471,6 +1470,21 @@ static Node *make(Node *dir, const char *name, uint32_t mode) /* tree not needed
     if (!n) panic("no memory for the first files");
     return n;
 }
+void fs_disk(const Blk *b, uint64_t rdev, bool gone)
+{
+    Node *dev, *n;
+    mutex_lock(&tree);
+    if ((dev = find(root, "dev")) && TYPE(dev) == S_IFDIR && !dev->vol) {
+        n = find(dev, b->name);
+        if (gone && n && n->rdev == rdev) ent_remove(dev, ent_find(dev, b->name, strlen(b->name)));
+        if (!gone && !n && (n = node_new(S_IFBLK | 0600, nullptr))) { /* (no memory for it, or a file of a program's in its place: it can be had after the next start) */
+            n->rdev = rdev, n->size = b->nblocks * b->block_size;
+            link(dev, b->name, n), node_put(n);
+        }
+    }
+    mutex_unlock(&tree);
+}
+static void disk_node(Blk *b, uint64_t rdev, void *) { fs_disk(b, rdev, false); }
 void fs_init(void)
 {
     uint64_t pos = 0, files = 0, bytes = 0;
@@ -1506,11 +1520,7 @@ void fs_init(void)
     Node *dev = make(root, "dev", S_IFDIR | 0755);
     for (unsigned i = 0; i < countof(devs); i++) make(dev, devs[i].name, S_IFCHR | 0666)->rdev = devs[i].rdev;
     if (blks) parts_find();
-    unsigned minor = 0;
-    for (Blk *b = drives; b; b = b->next) {
-        Node *n = make(dev, b->name, S_IFBLK | 0600);
-        n->rdev = DEV(BLK_MAJOR, minor), n->size = b->nblocks * b->block_size, minor++;
-    }
+    parts_each(disk_node, nullptr);
     make(root, "tmp", S_IFDIR | 01777);
     Node *proc = make(root, "proc", S_IFDIR | 0555);
     make(proc, "cpuinfo", S_IFREG | 0444)->made = PROC_CPUINFO, make(proc, "meminfo", S_IFREG | 0444)->made = PROC_MEMINFO;

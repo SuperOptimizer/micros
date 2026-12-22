@@ -64,13 +64,34 @@ static size_t cpu_text(char *t, size_t cap) /* all but its number, which is all 
 #undef SAY
     return n;
 }
+typedef struct {
+    char *t; /* null: only how much it is */
+    size_t cap, n;
+} Text;
+static void part_line(Blk *b, uint64_t rdev, void *arg)
+{
+    Text *x = arg;
+    if (!x->t) x->cap += 64;
+    else if (x->cap - x->n >= 64)
+        x->n += (size_t)ksnprintf(x->t + x->n, 64, "%4d %8lu %10lu %s\n", BLK_MAJOR, (rdev & 0xff) | (rdev >> 12 & ~0xfful), b->nblocks * b->block_size / KiB, b->name);
+}
+static char *parts_text(size_t *len)
+{
+    Text x = {.cap = 512}; /* (and some more, should there be more by then) */
+    parts_each(part_line, &x);
+    if (!(x.t = kmalloc(x.cap))) return nullptr;
+    x.n = (size_t)ksnprintf(x.t, x.cap, "major minor  #blocks  name\n\n");
+    parts_each(part_line, &x);
+    *len = x.n;
+    return x.t;
+}
 char *proc_text(int which, size_t *len) /* the caller's to free; null: no memory */
 {
     enum { CPU = 4096 }; /* room for one processor: all the names above are under 2 KiB */
     size_t cap = which == PROC_CPUINFO ? (size_t)(ncpu + 1) * CPU : CPU, n = 0;
     if (which == PROC_MOUNTS) rw_lock(&vols_lock, false);
     for (Vol *v = which == PROC_MOUNTS ? vols : nullptr; v; v = v->next) cap += 4 * PATH_MAX + 128;
-    for (Blk *b = which == PROC_PARTITIONS ? drives : nullptr; b; b = b->next) cap += 64;
+    if (which == PROC_PARTITIONS) return parts_text(len);
     char *t = kmalloc(cap);
     if (which == PROC_MOUNTS && t) n = fs_mounts(t, cap);
     if (which == PROC_MOUNTS) rw_unlock(&vols_lock);
@@ -82,10 +103,6 @@ char *proc_text(int which, size_t *len) /* the caller's to free; null: no memory
             if (cpus[i] && atomic_load(&cpus[i]->online)) n += (size_t)ksnprintf(t + n, 32, "processor\t: %d\n", i), memmove(t + n, one, l), n += l;
     } else if (which == PROC_PNP) {
         n = net_names(t, cap);
-    } else if (which == PROC_PARTITIONS) {
-        unsigned i = 0;
-        n = (size_t)ksnprintf(t, cap, "major minor  #blocks  name\n\n");
-        for (Blk *b = drives; b; b = b->next) n += (size_t)ksnprintf(t + n, cap - n, "%4d %8u %10lu %s\n", BLK_MAJOR, i++, b->nblocks * b->block_size / KiB, b->name);
     } else if (which == PROC_MOUNTS) {
     } else {
         uint64_t total = pmm_total_bytes() / KiB, left = pmm_free_bytes() / KiB; /* the cache keeps what it has: it is not available */

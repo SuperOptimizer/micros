@@ -876,7 +876,7 @@ void vols_mount(void)
 {
     const char *m = cmdline_get("mount");
     if (m && !strcmp(m, "off")) return;
-    for (Blk *b = drives; b; b = b->next)
+    for (Blk *b = parts_first(); b; b = b->next)
         if (!part_parted(b)) mount(b, nullptr);
 }
 long vol_mount(Blk *b, Node *over)
