@@ -306,6 +306,7 @@ char *proc_text(const Node *n, size_t *len) /* the caller's to free; null: no me
         if (n->link) say(&x, "%s", n->link);
         mutex_unlock(&knob);
         break;
+    case NET_KNOB6: say(&x, "%d\n", net_knob6((int)(n->rdev >> 8), (int)(n->rdev & 0xff))); break;
     case PID_STAT: pid_stat(&x, &i); break;
     case PID_STATM: all = count(i.pid, &there), say(&x, "%lu %lu 0 0 0 %lu 0\n", all, there, all); break;
     case PID_STATUS: pid_status(&x, &i); break;
@@ -319,7 +320,7 @@ char *proc_text(const Node *n, size_t *len) /* the caller's to free; null: no me
     case PID_MOUNTINFO: mounts(&x, i.pid, true); break;
     case PID_OOM: say(&x, "%d\n", i.adj); break;
     case PID_LOGINUID: say(&x, "%u", i.loginuid); break;
-    case NET_TCP: case NET_UDP: case NET_UNIX: case NET_DEV: case NET_ROUTE: case NET_ARP: case NET_SOCKSTAT: net_text(&x, n->made); break;
+    case NET_TCP: case NET_UDP: case NET_UNIX: case NET_DEV: case NET_ROUTE: case NET_ARP: case NET_SOCKSTAT: case NET_TCP6: case NET_UDP6: case NET_ADDR6: case NET_ROUTE6: net_text(&x, n->made); break;
     case SYS_TEXT: case SYS_UEVENT: case SYS_NET: case SYS_SEQNUM: case SYS_VT: sys_text(&x, n); break;
     default: cgroup_text(&x, n);
     }
@@ -338,6 +339,13 @@ long proc_write(const Node *n, const char *t) /* what may be told to a file here
         if (n->link) memset(n->link, 0, KNOB), memcpy(n->link, t, MIN(strlen(t), KNOB - 1));
         mutex_unlock(&knob);
         return 0;
+    }
+    if (n->made == NET_KNOB6) {
+        while (*t == ' ') t++;
+        if (*t == '-') sign = -1, t++;
+        if (*t < '0' || *t > '9') return -EINVAL;
+        while (*t >= '0' && *t <= '9' && v < 100000000) v = v * 10 + *t++ - '0';
+        return net_knob6_set((int)(n->rdev >> 8), (int)(n->rdev & 0xff), sign * v);
     }
     if (n->made == PROC_HOSTNAME || n->made == PROC_DOMAINNAME) {
         size_t len = 0;
@@ -469,6 +477,7 @@ static Node *make_path(Node *(*make)(Node *dir, const char *name, uint32_t mode)
     }
     return dir;
 }
+Node *proc_conf6;
 void proc_files_init(Node *(*make)(Node *dir, const char *name, uint32_t mode), Node *proc)
 {
     static const struct {
@@ -512,8 +521,21 @@ void proc_files_init(Node *(*make)(Node *dir, const char *name, uint32_t mode), 
     make(proc, "swaps", S_IFREG | 0444)->made = PROC_SWAPS, make(proc, "kmsg", S_IFREG | 0400)->made = PROC_KMSG;
     make(rnd, "boot_id", S_IFREG | 0444)->made = PROC_BOOT_ID, make(rnd, "uuid", S_IFREG | 0444)->made = PROC_UUID;
     make(proc, "self", S_IFLNK | 0777)->made = PROC_SELF, make(proc, "thread-self", S_IFLNK | 0777)->made = PROC_THREAD_SELF;
-    static const char *const nets[] = {"tcp", "udp", "unix", "dev", "route", "arp", "sockstat"};
+    static const char *const nets[] = {"tcp", "udp", "unix", "dev", "route", "arp", "sockstat", "tcp6", "udp6", "if_inet6", "ipv6_route"};
     Node *net = make(proc, "net", S_IFDIR | 0555);
     make(net, "pnp", S_IFREG | 0444)->made = PROC_PNP;
     for (unsigned i = 0; i < countof(nets); i++) make(net, nets[i], S_IFREG | 0444)->made = (uint8_t)(NET_TCP + i);
+    static const char *const six[K6_COUNT] = {[K6_DISABLE] = "disable_ipv6", [K6_ACCEPT_RA] = "accept_ra", [K6_AUTOCONF] = "autoconf", [K6_GEN] = "addr_gen_mode", [K6_DAD] = "dad_transmits", [K6_ACCEPT_DAD] = "accept_dad",
+        [K6_MTU] = "mtu", [K6_FORWARD] = "forwarding", [K6_DEFRTR] = "accept_ra_defrtr", [K6_PINFO] = "accept_ra_pinfo", [K6_RA_MTU] = "accept_ra_mtu", /* the rest is only kept: */
+        [K6_INERT] = "use_tempaddr", "proxy_ndp", "accept_redirects", "accept_source_route", "hop_limit", "router_solicitations", "keep_addr_on_down", "accept_ra_rt_info_max_plen", "ndisc_notify", "optimistic_dad", "use_optimistic", "accept_ra_min_hop_limit"};
+    Node *v6 = make_path(make, sys, "net/ipv6");
+    proc_conf6 = make(v6, "conf", S_IFDIR | 0555);
+    n = make(v6, "bindv6only", S_IFREG | 0644), n->made = NET_KNOB6, n->rdev = K6_ALL << 8 | K6_ONLY;
+    for (int c = 0; c <= K6_DEFAULT; c++) {
+        NetIf i;
+        if (c != K6_ALL && c != K6_DEFAULT && !net_if(c, &i)) continue;
+        Node *d = make(proc_conf6, c == K6_ALL ? "all" : c == K6_DEFAULT ? "default" : i.name, S_IFDIR | 0555);
+        for (int k = 0; k < K6_COUNT; k++)
+            if (six[k]) n = make(d, six[k], S_IFREG | 0644), n->made = NET_KNOB6, n->rdev = (uint64_t)c << 8 | (uint64_t)k;
+    }
 }

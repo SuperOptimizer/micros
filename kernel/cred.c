@@ -71,6 +71,7 @@ long node_asked(const Node *n, uint32_t want)
     if (!t->proc) return 0;
     bool dir = TYPE(n) == S_IFDIR;
     uint64_t c = caps(t);
+    if (n->made == NET_KNOB6 && (c & CAP(CAP_NET_ADMIN))) return 0; /* (as Linux has it: who may set up the network) */
     if ((c & CAP(CAP_DAC_OVERRIDE)) && (dir || !(want & 1) || (mode & 0111))) return 0;
     if ((c & CAP(CAP_DAC_READ_SEARCH)) && (dir ? !(want & 2) : want == 4)) return 0;
     if ((n->made == PID_FDS || n->made == PID_FDINFOS) && n->pid == t->proc->pid) return 0; /* one's own, whoever one has become */

@@ -332,6 +332,7 @@ static void test_net(void)
     for (bool settled = false; rounds < ROUNDS && !settled;) {
         net_loop_bad = rounds ? 40 : 0;
         CHECK(run("net", rounds ? "bad" : "all") == 0);
+        CHECK(run("net", rounds % 2 ? "bad" : "six") == 0 && run("six", "all") == 0); /* and over IPv6 */
         CHECK(run("locks", "all") == 0); /* (files, but whatever keeps memory shows here) */
         CHECK(run("local", "all") == 0);  /* and those within the machine */
         CHECK(run("events", "all") == 0); /* epoll and eventfd, with a server of many connections */

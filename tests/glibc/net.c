@@ -2,7 +2,7 @@
    network card: datagrams there and back, a stream of three megabytes checked byte by byte, many small exchanges, a
    connection made without waiting, a reader that takes its time, and the refusals (nobody listening, a port taken, a
    datagram too long), and many threads that make, share and drop connections at once; "bad" says that the line loses things,
-   and asks for fewer of the exchanges that wait for it; "throng N": only the threads, for N rounds each. With none
+   and asks for fewer of the exchanges that wait for it; "six": all of it over IPv6; "throng N": only the threads, for N rounds each. With none
    (as init, under microemu's tests/net.sh): the same kinds of thing with the machine at the other end of the cable. */
 #include <arpa/inet.h>
 #include <errno.h>
@@ -11,12 +11,14 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "six.h"
 
 #define CHECK(x) \
     do { \
@@ -27,18 +29,30 @@
     } while (0)
 #define BIG (3 << 20)
 static unsigned char pattern(size_t i) { return (unsigned char)(i * 31 + (i >> 9) + 7); }
-static struct sockaddr_in at(const char *ip, int port)
+static int family = AF_INET;
+typedef union { /* (the port is at the same place in both) */
+    struct sockaddr_in four;
+    struct sockaddr_in6 six;
+} Addr;
+#define SIZE  (socklen_t)(family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6))
+#define LOCAL (family == AF_INET ? "127.0.0.1" : "::1")
+static Addr at(const char *ip, int port)
 {
-    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
-    inet_pton(AF_INET, ip, &a.sin_addr);
+    Addr a = {.six = {.sin6_port = htons((uint16_t)port)}};
+    if (family == AF_INET) a.four.sin_family = AF_INET, inet_pton(AF_INET, ip, &a.four.sin_addr);
+    else a.six.sin6_family = AF_INET6, inet_pton(AF_INET6, ip, &a.six.sin6_addr);
     return a;
+}
+static bool local(const Addr *a)
+{
+    return family == AF_INET ? a->four.sin_family == AF_INET && a->four.sin_addr.s_addr == htonl(INADDR_LOOPBACK) : a->six.sin6_family == AF_INET6 && IN6_IS_ADDR_LOOPBACK(&a->six.sin6_addr) && !a->six.sin6_scope_id;
 }
 static int port_of(int fd)
 {
-    struct sockaddr_in a;
+    Addr a;
     socklen_t l = sizeof a;
-    CHECK(!getsockname(fd, (struct sockaddr *)&a, &l) && l == sizeof a);
-    return ntohs(a.sin_port);
+    CHECK(!getsockname(fd, (struct sockaddr *)&a, &l) && l == SIZE);
+    return ntohs(a.six.sin6_port);
 }
 static void write_all(int fd, const void *p, size_t n)
 {
@@ -67,42 +81,42 @@ static void send_pattern(int fd, size_t total)
 
 static void datagrams(void)
 {
-    struct sockaddr_in a = at("127.0.0.1", 0), from;
+    Addr a = at(LOCAL, 0), from;
     socklen_t l = sizeof from;
     static char buf[70000]; /* more than any datagram holds */
-    int s1 = socket(AF_INET, SOCK_DGRAM, 0), s2 = socket(AF_INET, SOCK_DGRAM, 0);
-    CHECK(s1 >= 0 && s2 >= 0 && !bind(s1, (struct sockaddr *)&a, sizeof a));
-    a.sin_port = htons((uint16_t)port_of(s1));
+    int s1 = socket(family, SOCK_DGRAM, 0), s2 = socket(family, SOCK_DGRAM, 0);
+    CHECK(s1 >= 0 && s2 >= 0 && !bind(s1, (struct sockaddr *)&a, SIZE));
+    a.six.sin6_port = htons((uint16_t)port_of(s1));
     CHECK(recv(s1, buf, sizeof buf, MSG_DONTWAIT) < 0 && errno == EAGAIN);
     CHECK(poll(&(struct pollfd){s1, POLLIN, 0}, 1, 0) == 0);
-    CHECK(sendto(s2, "marco", 5, 0, (struct sockaddr *)&a, sizeof a) == 5);
+    CHECK(sendto(s2, "marco", 5, 0, (struct sockaddr *)&a, SIZE) == 5);
     CHECK(poll(&(struct pollfd){s1, POLLIN, 0}, 1, 2000) == 1);
     CHECK(recvfrom(s1, buf, sizeof buf, 0, (struct sockaddr *)&from, &l) == 5 && !memcmp(buf, "marco", 5));
-    CHECK(l == sizeof from && from.sin_family == AF_INET && from.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && ntohs(from.sin_port) == port_of(s2));
-    CHECK(!connect(s2, (struct sockaddr *)&a, sizeof a));
+    CHECK(l == SIZE && local(&from) && ntohs(from.six.sin6_port) == port_of(s2));
+    CHECK(!connect(s2, (struct sockaddr *)&a, SIZE));
     CHECK(sendto(s1, "polo!", 5, 0, (struct sockaddr *)&from, l) == 5);
     CHECK(read(s2, buf, sizeof buf) == 5 && !memcmp(buf, "polo!", 5));
     for (int i = 0; i < 100; i++) CHECK(write(s2, &i, sizeof i) == sizeof i); /* a hundred, read in the order sent */
     for (int i = 0, v; i < 100; i++) CHECK(read(s1, &v, sizeof v) == sizeof v && v == i);
-    CHECK(sendto(s2, buf, sizeof buf, 0, (struct sockaddr *)&a, sizeof a) < 0 && errno == EMSGSIZE);
+    CHECK(sendto(s2, buf, sizeof buf, 0, (struct sockaddr *)&a, SIZE) < 0 && errno == EMSGSIZE);
     CHECK(!close(s1) && !close(s2));
 }
 static void stream(unsigned exchanges)
 {
-    struct sockaddr_in a = at("127.0.0.1", 0), peer;
+    Addr a = at(LOCAL, 0), peer;
     socklen_t l = sizeof peer;
-    int ls = socket(AF_INET, SOCK_STREAM, 0), one = 1, status;
+    int ls = socket(family, SOCK_STREAM, 0), one = 1, status;
     CHECK(ls >= 0 && !setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one));
-    CHECK(!bind(ls, (struct sockaddr *)&a, sizeof a) && !listen(ls, 8));
-    a.sin_port = htons((uint16_t)port_of(ls));
-    int again = socket(AF_INET, SOCK_STREAM, 0); /* the port is taken */
-    CHECK(bind(again, (struct sockaddr *)&a, sizeof a) < 0 && errno == EADDRINUSE && !close(again));
+    CHECK(!bind(ls, (struct sockaddr *)&a, SIZE) && !listen(ls, 8));
+    a.six.sin6_port = htons((uint16_t)port_of(ls));
+    int again = socket(family, SOCK_STREAM, 0); /* the port is taken */
+    CHECK(bind(again, (struct sockaddr *)&a, SIZE) < 0 && errno == EADDRINUSE && !close(again));
     pid_t pid = fork();
     CHECK(pid >= 0);
     if (!pid) { /* the client: everything out, then the sum the server made of it back */
         unsigned long sum = 0, theirs = 0;
-        int c = socket(AF_INET, SOCK_STREAM, 0);
-        CHECK(c >= 0 && !connect(c, (struct sockaddr *)&a, sizeof a));
+        int c = socket(family, SOCK_STREAM, 0);
+        CHECK(c >= 0 && !connect(c, (struct sockaddr *)&a, SIZE));
         send_pattern(c, BIG);
         CHECK(!shutdown(c, SHUT_WR));
         for (size_t i = 0; i < BIG; i++) sum += pattern(i) * (i % 251 + 1);
@@ -110,8 +124,8 @@ static void stream(unsigned exchanges)
         _exit(close(c) ? 1 : 0);
     }
     int c = accept(ls, (struct sockaddr *)&peer, &l);
-    CHECK(c >= 0 && l == sizeof peer && peer.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && peer.sin_port);
-    CHECK(!getpeername(c, (struct sockaddr *)&peer, &l) && port_of(c) == ntohs(a.sin_port));
+    CHECK(c >= 0 && l == SIZE && local(&peer) && peer.six.sin6_port);
+    CHECK(!getpeername(c, (struct sockaddr *)&peer, &l) && port_of(c) == ntohs(a.six.sin6_port));
     static unsigned char buf[100000];
     unsigned long sum = 0;
     size_t total = 0;
@@ -126,9 +140,9 @@ static void stream(unsigned exchanges)
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
 
     /* a connection made without waiting, then many questions and answers of a few bytes */
-    int n = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0), err = -1;
+    int n = socket(family, SOCK_STREAM | SOCK_NONBLOCK, 0), err = -1;
     socklen_t el = sizeof err;
-    CHECK(n >= 0 && connect(n, (struct sockaddr *)&a, sizeof a) < 0 && errno == EINPROGRESS);
+    CHECK(n >= 0 && connect(n, (struct sockaddr *)&a, SIZE) < 0 && errno == EINPROGRESS);
     /* (on a bad line all of a handshake's first tries can be lost: the next are after 1, 3, 7 and 15 seconds) */
     CHECK(poll(&(struct pollfd){n, POLLOUT, 0}, 1, 20000) == 1);
     CHECK(!getsockopt(n, SOL_SOCKET, SO_ERROR, &err, &el) && !err);
@@ -160,19 +174,18 @@ static void stream(unsigned exchanges)
     CHECK(read(n, buf, sizeof buf) == 0); /* the other end is gone: the end, and no error */
     CHECK(!close(n) && !close(ls));
 
-    int r = socket(AF_INET, SOCK_STREAM, 0); /* nobody listens there any more */
-    CHECK(r >= 0 && connect(r, (struct sockaddr *)&a, sizeof a) < 0 && errno == ECONNREFUSED && !close(r));
-    CHECK(socket(AF_INET6, SOCK_STREAM, 0) < 0 && errno == EAFNOSUPPORT);
+    int r = socket(family, SOCK_STREAM, 0); /* nobody listens there any more */
+    CHECK(r >= 0 && connect(r, (struct sockaddr *)&a, SIZE) < 0 && errno == ECONNREFUSED && !close(r));
 }
 static void nothing(int sig) { (void)sig; }
 /* Looking at what has come, which leaves it there: a stream's, in one piece and in several, all of what was asked for; and a datagram's. */
 static void look(void)
 {
-    int ls = socket(AF_INET, SOCK_STREAM, 0), s = socket(AF_INET, SOCK_STREAM, 0), c, d = socket(AF_INET, SOCK_DGRAM, 0);
+    int ls = socket(family, SOCK_STREAM, 0), s = socket(family, SOCK_STREAM, 0), c, d = socket(family, SOCK_DGRAM, 0);
     char b[64] = "", b2[8] = "";
     CHECK(ls >= 0 && s >= 0 && d >= 0 && !listen(ls, 1));
-    struct sockaddr_in a = at("127.0.0.1", port_of(ls)), from = {0};
-    CHECK(!connect(s, (struct sockaddr *)&a, sizeof a) && (c = accept(ls, NULL, NULL)) >= 0 && !close(ls));
+    Addr a = at(LOCAL, port_of(ls)), from = {0};
+    CHECK(!connect(s, (struct sockaddr *)&a, SIZE) && (c = accept(ls, NULL, NULL)) >= 0 && !close(ls));
     CHECK(recv(c, b, 9, MSG_PEEK | MSG_DONTWAIT) < 0 && errno == EAGAIN);
     write_all(s, "abcdef", 6);
     CHECK(recv(c, b, 3, MSG_PEEK) == 3 && !memcmp(b, "abc", 3)); /* (it waits for something to come) */
@@ -200,12 +213,12 @@ static void look(void)
     CHECK(recv(c, b, 20, MSG_PEEK | MSG_WAITALL) == 6 && recv(c, b, 20, 0) == 6 && !memcmp(b, "efghij", 6)); /* (the end has come, there will be no more) */
     CHECK(recv(c, b, 20, MSG_PEEK) == 0 && recv(c, b, 20, 0) == 0 && !close(c));
 
-    a = at("127.0.0.1", 0);
-    CHECK(!bind(d, (struct sockaddr *)&a, sizeof a));
-    a.sin_port = htons((uint16_t)port_of(d));
-    CHECK(sendto(d, "marco", 5, 0, (struct sockaddr *)&a, sizeof a) == 5 && sendto(d, "polo", 4, 0, (struct sockaddr *)&a, sizeof a) == 4);
+    a = at(LOCAL, 0);
+    CHECK(!bind(d, (struct sockaddr *)&a, SIZE));
+    a.six.sin6_port = htons((uint16_t)port_of(d));
+    CHECK(sendto(d, "marco", 5, 0, (struct sockaddr *)&a, SIZE) == 5 && sendto(d, "polo", 4, 0, (struct sockaddr *)&a, SIZE) == 4);
     socklen_t l = sizeof from;
-    CHECK(recvfrom(d, b, 3, MSG_PEEK, (struct sockaddr *)&from, &l) == 3 && !memcmp(b, "mar", 3) && from.sin_port == a.sin_port);
+    CHECK(recvfrom(d, b, 3, MSG_PEEK, (struct sockaddr *)&from, &l) == 3 && !memcmp(b, "mar", 3) && from.six.sin6_port == a.six.sin6_port);
     CHECK(recv(d, NULL, 0, MSG_PEEK | MSG_TRUNC) == 5);
     m.msg_iovlen = 1;
     CHECK(recvmsg(d, &m, MSG_PEEK) == 2 && (m.msg_flags & MSG_TRUNC) && recvmsg(d, &m, MSG_PEEK | MSG_TRUNC) == 5);
@@ -217,11 +230,11 @@ static void look(void)
 /* recv and recvmsg that wait for all they asked for, which comes in pieces: until it is there, the end has come, or they were not to wait. */
 static void whole(void)
 {
-    int ls = socket(AF_INET, SOCK_STREAM, 0), s = socket(AF_INET, SOCK_STREAM, 0), c;
+    int ls = socket(family, SOCK_STREAM, 0), s = socket(family, SOCK_STREAM, 0), c;
     unsigned char buf[3000];
     CHECK(ls >= 0 && s >= 0 && !listen(ls, 1));
-    struct sockaddr_in a = at("127.0.0.1", port_of(ls));
-    CHECK(!connect(s, (struct sockaddr *)&a, sizeof a) && (c = accept(ls, NULL, NULL)) >= 0 && !close(ls));
+    Addr a = at(LOCAL, port_of(ls));
+    CHECK(!connect(s, (struct sockaddr *)&a, SIZE) && (c = accept(ls, NULL, NULL)) >= 0 && !close(ls));
     write_all(s, "abc", 3);
     while (recv(c, buf, 3, MSG_PEEK) < 3) usleep(1000);
     CHECK(recv(c, buf, 9, MSG_WAITALL | MSG_DONTWAIT) == 3 && recv(c, buf, 9, MSG_WAITALL | MSG_DONTWAIT) < 0 && errno == EAGAIN);
@@ -278,10 +291,10 @@ static void *caller(void *arg)
     unsigned luck = (unsigned)(long)arg * 7919 + 1;
     static _Thread_local unsigned char buf[150000];
     for (int i = 0; i < throng_rounds; i++) {
-        struct sockaddr_in a = at("127.0.0.1", port_of(doors[rand_r(&luck) % SERVERS]));
-        int how = rand_r(&luck) % 6, s = socket(AF_INET, SOCK_STREAM | (how == 5 ? SOCK_NONBLOCK : 0), 0);
+        Addr a = at(LOCAL, port_of(doors[rand_r(&luck) % SERVERS]));
+        int how = rand_r(&luck) % 6, s = socket(family, SOCK_STREAM | (how == 5 ? SOCK_NONBLOCK : 0), 0);
         CHECK(s >= 0);
-        CHECK(!connect(s, (struct sockaddr *)&a, sizeof a) || (how == 5 && errno == EINPROGRESS));
+        CHECK(!connect(s, (struct sockaddr *)&a, SIZE) || (how == 5 && errno == EINPROGRESS));
         if (how < 3) {
             unsigned long n = (unsigned long)rand_r(&luck) % sizeof buf, got = 0;
             for (size_t k = 0; k < n; k++) buf[k] = pattern(k);
@@ -299,12 +312,12 @@ static void *caller(void *arg)
 static void *closer(void *arg)
 {
     for (int i = 0; i < throng_rounds / 2; i++) {
-        int ls = socket(AF_INET, SOCK_STREAM, 0), c[4];
+        int ls = socket(family, SOCK_STREAM, 0), c[4];
         CHECK(ls >= 0 && !listen(ls, 3));
-        struct sockaddr_in a = at("127.0.0.1", port_of(ls));
+        Addr a = at(LOCAL, port_of(ls));
         for (int k = 0; k < 4; k++) {
-            CHECK((c[k] = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0)) >= 0);
-            CHECK(!connect(c[k], (struct sockaddr *)&a, sizeof a) || errno == EINPROGRESS || errno == ECONNREFUSED);
+            CHECK((c[k] = socket(family, SOCK_STREAM | SOCK_NONBLOCK, 0)) >= 0);
+            CHECK(!connect(c[k], (struct sockaddr *)&a, SIZE) || errno == EINPROGRESS || errno == ECONNREFUSED);
         }
         usleep((useconds_t)(i % 3) * 300);
         CHECK(!close(ls));
@@ -336,13 +349,13 @@ static void throng(int rounds)
     unsigned long sums[2] = {0}, want = 0;
     throng_rounds = rounds;
     for (long i = 0; i < SERVERS; i++) {
-        CHECK((doors[i] = socket(AF_INET, SOCK_STREAM, 0)) >= 0 && !listen(doors[i], 32));
+        CHECK((doors[i] = socket(family, SOCK_STREAM, 0)) >= 0 && !listen(doors[i], 32));
         CHECK(!pthread_create(&s[i], NULL, server, (void *)i));
     }
-    int ls = socket(AF_INET, SOCK_STREAM, 0);
-    CHECK(ls >= 0 && !listen(ls, 1) && (shared[0] = socket(AF_INET, SOCK_STREAM, 0)) >= 0);
-    struct sockaddr_in a = at("127.0.0.1", port_of(ls));
-    CHECK(!connect(shared[0], (struct sockaddr *)&a, sizeof a) && (shared[1] = accept(ls, NULL, NULL)) >= 0 && !close(ls));
+    int ls = socket(family, SOCK_STREAM, 0);
+    CHECK(ls >= 0 && !listen(ls, 1) && (shared[0] = socket(family, SOCK_STREAM, 0)) >= 0);
+    Addr a = at(LOCAL, port_of(ls));
+    CHECK(!connect(shared[0], (struct sockaddr *)&a, SIZE) && (shared[1] = accept(ls, NULL, NULL)) >= 0 && !close(ls));
     for (long i = 0; i < CALLERS; i++) CHECK(!pthread_create(&c[i], NULL, caller, (void *)i));
     CHECK(!pthread_create(&z, NULL, closer, NULL));
     for (long i = 0; i < 2; i++) CHECK(!pthread_create(&w[i], NULL, share_write, (void *)(i + 1)) && !pthread_create(&r[i], NULL, share_read, &sums[i]));
@@ -354,9 +367,9 @@ static void throng(int rounds)
     for (int i = 0; i < CALLERS; i++) pthread_join(c[i], NULL);
     pthread_join(z, NULL);
     for (int i = 0; i < SERVERS; i++) {
-        struct sockaddr_in d = at("127.0.0.1", port_of(doors[i]));
-        int q = socket(AF_INET, SOCK_STREAM, 0);
-        CHECK(q >= 0 && !connect(q, (struct sockaddr *)&d, sizeof d) && write(q, "q", 1) == 1);
+        Addr d = at(LOCAL, port_of(doors[i]));
+        int q = socket(family, SOCK_STREAM, 0);
+        CHECK(q >= 0 && !connect(q, (struct sockaddr *)&d, SIZE) && write(q, "q", 1) == 1);
         pthread_join(s[i], NULL);
         CHECK(!close(q) && !close(doors[i]));
     }
@@ -366,21 +379,21 @@ static void throng(int rounds)
 static void wire(void)
 {
     enum { LEN = 300000 };
-    struct sockaddr_in t = at("192.0.2.2", 7777), u = at("192.0.2.2", 7778);
+    Addr t = at("192.0.2.2", 7777), u = at("192.0.2.2", 7778);
     static unsigned char buf[LEN + 1];
     char word[8] = "";
-    int c = socket(AF_INET, SOCK_STREAM, 0), d = socket(AF_INET, SOCK_DGRAM, 0);
-    CHECK(c >= 0 && d >= 0 && !connect(c, (struct sockaddr *)&t, sizeof t));
+    int c = socket(family, SOCK_STREAM, 0), d = socket(family, SOCK_DGRAM, 0);
+    CHECK(c >= 0 && d >= 0 && !connect(c, (struct sockaddr *)&t, SIZE));
     send_pattern(c, LEN);
     CHECK(!shutdown(c, SHUT_WR));
     CHECK(read_all(c, buf, sizeof buf) == LEN);
     for (size_t i = 0; i < LEN; i++) CHECK(buf[i] == (pattern(i) ^ 0x5a));
     CHECK(!close(c));
-    CHECK(sendto(d, "marco", 5, 0, (struct sockaddr *)&u, sizeof u) == 5);
+    CHECK(sendto(d, "marco", 5, 0, (struct sockaddr *)&u, SIZE) == 5);
     CHECK(poll(&(struct pollfd){d, POLLIN, 0}, 1, 5000) == 1 && recv(d, word, sizeof word, 0) == 4 && !memcmp(word, "polo", 4));
-    int r = socket(AF_INET, SOCK_STREAM, 0); /* a port the other machine refuses */
-    t.sin_port = htons(7779);
-    CHECK(r >= 0 && connect(r, (struct sockaddr *)&t, sizeof t) < 0 && errno == ECONNREFUSED);
+    int r = socket(family, SOCK_STREAM, 0); /* a port the other machine refuses */
+    t.six.sin6_port = htons(7779);
+    CHECK(r >= 0 && connect(r, (struct sockaddr *)&t, SIZE) < 0 && errno == ECONNREFUSED);
     printf("net: wire ok\n");
 }
 
@@ -396,6 +409,7 @@ int main(int argc, char **argv)
         printf("net: throng ok\n");
         return 0;
     }
+    if (!strcmp(argv[1], "six")) family = AF_INET6;
     throng(strcmp(argv[1], "bad") ? 8 : 4);
     whole();
     look();

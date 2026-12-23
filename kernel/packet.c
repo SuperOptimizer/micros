@@ -1,11 +1,11 @@
 /* Sockets that see more than a connection's data. Of three kinds: whole frames, as they come from a card and go to it (AF_PACKET), which is how a
-   program asks for an address when there is none yet, and how one watches; whole datagrams of one protocol (SOCK_RAW); and echo requests with their
-   answers, for whom nothing else is allowed (SOCK_DGRAM with ICMP).
+   program asks for an address when there is none yet, and how one watches; whole datagrams of one protocol (SOCK_RAW; of IPv6's without their head, as
+   Linux has it); and echo requests with their answers, for whom nothing else is allowed (SOCK_DGRAM with ICMP).
 
    What a socket is given it can choose by a small program (BPF, the first kind of it), which is looked through before it runs: it only goes forward, and ends. */
 #include "fs.h"
 
-enum { AF_INET = 2, AF_PACKET = 17, O_NONBLOCK = 0x800, O_CLOEXEC = 0x80000, MSG_PEEK = 2, MSG_CTRUNC = 8, MSG_DONTWAIT = 0x40, MSG_ERRQUEUE = 0x2000, FRAMES = 1, RAW, ECHO, ICMP = 1, EVERY = 3 /* any protocol */, OPS = 4096, HEAD = 14 };
+enum { AF_INET = 2, AF_INET6 = 10, AF_PACKET = 17, O_NONBLOCK = 0x800, O_CLOEXEC = 0x80000, MSG_PEEK = 2, MSG_CTRUNC = 8, MSG_DONTWAIT = 0x40, MSG_ERRQUEUE = 0x2000, FRAMES = 1, RAW, ECHO, ICMP = 1, ICMP6 = 58, EVERY = 3 /* any protocol */, OPS = 4096, HEAD = 14 };
 typedef struct {
     uint16_t code;
     uint8_t yes, no;
@@ -21,18 +21,22 @@ typedef struct {
     uint16_t kind;
     uint8_t whose, halen, mac[8];
 } Link;
-typedef struct {
-    uint16_t family, port;
-    uint8_t ip[4], zero[8];
-} Inet;
+typedef struct { /* whom a datagram is from */
+    Ip ip;
+} From;
 typedef struct Sock {
     struct Sock *next; /* (socks) */
     int kind, card;    /* card 0: any */
     bool bare;         /* of a frame the part after its head (SOCK_DGRAM) */
+    bool six;          /* IPv6 */
     uint16_t proto;    /* 0: nothing comes */
     uint16_t id;       /* ECHO: what its requests are marked with */
-    uint32_t ip, to;   /* its own address, and where it is connected; 0: any, nowhere */
-    uint8_t ttl;
+    Ip ip, to;         /* its own address, and where it is connected; any, nowhere */
+    uint8_t ttl, ttl_wide; /* to one, to a group */
+    int wide;          /* the card by which what goes to a group leaves */
+    int sum;           /* where in what it sends the checksum goes that is made for it; -1: none */
+    uint32_t deaf[8];  /* of ICMPv6's kinds those that it does not want */
+    Joined joined;
     bool whole, aux, says_ttl, says_where; /* whole: it writes the datagram's head, too */
     uint64_t patience;
     Filter *filter; /* (socks) */
@@ -163,14 +167,14 @@ static long filter_in(Sock *s, uint64_t at, uint64_t len)
 /* ---- what comes ---- */
 
 /* p, len: what it gets; from: whose address goes with it. A lot's who[] says the rest: how long it was, what is known of its checksum and how far it could still go, whom it was for. */
-static void give(Sock *s, const Seen *n, const void *from, uint32_t fromlen, uint32_t state, uint32_t dst)
+static void give(Sock *s, const Seen *n, const void *from, uint32_t fromlen, uint32_t state, Ip dst)
 {
     uint32_t want = s->filter ? run(s->filter, n) : ~0u;
     if (!want) return;
     uint32_t len = (uint32_t)MIN(want, n->len);
     Lot *q = lot_new(len, from, fromlen);
     if (!q) return;
-    memcpy(q->data, n->p, len), q->who[0] = (uint32_t)n->len, q->who[1] = state, q->who[2] = dst;
+    memcpy(q->data, n->p, len), q->who[0] = (uint32_t)n->len, q->who[1] = state, q->to = dst;
     if (tray_put(&s->tray, q, false, 0)) lot_put(q), s->lost++;
 }
 static void frame(int card, const uint8_t *f, size_t len, bool good, uint8_t whose)
@@ -195,28 +199,29 @@ void packet_loop(const uint8_t *ip, size_t len)
 {
     uint8_t *f = kzalloc(HEAD + len);
     if (!f) return;
-    f[12] = 8, memcpy(f + HEAD, ip, len);
+    f[12] = ip[0] >> 4 == 6 ? 0x86 : 8, f[13] = ip[0] >> 4 == 6 ? 0xdd : 0, memcpy(f + HEAD, ip, len);
     frame(1, f, HEAD + len, false, 0);
     kfree(f);
 }
-void packet_ip(uint32_t src, uint32_t dst, const uint8_t *ip, size_t len)
+void packet_ip(Ip src, Ip dst, uint8_t proto, uint8_t ttl, const uint8_t *ip, size_t hl, size_t len)
 {
-    size_t hl = (ip[0] & 15) * 4u;
-    Inet from = {.family = AF_INET};
-    memcpy(from.ip, ip + 12, 4);
+    From from = {src};
+    bool six = !is4(dst);
     uint64_t fl = spin_lock(&socks);
     for (Sock *s = all; s; s = s->next) {
-        if (s->kind == FRAMES || s->proto != ip[9] || (s->ip && s->ip != dst) || (s->to && s->to != src)) continue;
+        if (s->kind == FRAMES || s->six != six || s->proto != proto || (!ip_any(s->ip) && s->ip != dst) || (!ip_any(s->to) && s->to != src) || (s->card && six && ip_card(src) && ip_card(src) != s->card)) continue;
         bool echo = s->kind == ECHO;
-        if (echo && (len < hl + 8 || ip[hl] || get16(ip + hl + 4) != s->id)) continue;
-        give(s, &(Seen){ip + (echo ? hl : 0), len - (echo ? hl : 0), 0x800, 0, 0}, &from, sizeof from, ip[8], dst);
+        if (echo && (len < hl + 8 || ip[hl] != (six ? 129 : 0) || get16(ip + hl + 4) != s->id)) continue;
+        if (six && proto == ICMP6 && (s->deaf[ip[hl] >> 5] >> (ip[hl] & 31) & 1)) continue;
+        size_t skip = echo || six ? hl : 0;
+        give(s, &(Seen){ip + skip, len - skip, six ? 0x86dd : 0x800, 0, 0}, &from, sizeof from, ttl, dst);
     }
     spin_unlock(&socks, fl);
 }
 
 /* ---- the sockets ---- */
 
-static long send(File *f, Where *w, uint64_t total, const void *to) /* to: a Link or an Inet, or null */
+static long send(File *f, Where *w, uint64_t total, const void *to) /* to: a Link or a From, or null */
 {
     Sock *s = f->priv;
     uint8_t *t;
@@ -240,25 +245,33 @@ static long send(File *f, Where *w, uint64_t total, const void *to) /* to: a Lin
             r = net_frame(i.nic, d, total + (s->bare ? HEAD : 0)) ? -ENOBUFS : 0;
         }
     } else {
-        uint32_t dst = to ? get32(((const Inet *)to)->ip) : s->to, src = s->ip;
-        uint8_t proto = (uint8_t)s->proto, ttl = s->ttl;
+        Ip dst = to ? ((const From *)to)->ip : s->to, src = s->ip;
+        uint8_t proto = (uint8_t)s->proto, ttl = ip_wide(dst) ? s->ttl_wide : s->ttl;
+        const size_t il = s->six ? 40 : 20;
         size_t skip = 0;
-        r = !dst ? -EDESTADDRREQ : 0;
+        if (to && ip_any(dst)) dst = s->six ? 1 : ip4(0x7f000001);
+        r = ip_any(dst) ? -EDESTADDRREQ : is4(dst) == s->six ? -ENETUNREACH : 0;
         if (!r && s->whole) {
-            if (total < 20 || (skip = (d[0] & 15) * 4u) < 20 || skip > total) r = -EINVAL;
-            else if (skip != 20) r = -EOPNOTSUPP; /* (what is in a head besides) */
-            else proto = d[9], ttl = d[8], src = get32(d + 12);
+            if (total < il || (skip = s->six ? 40 : (d[0] & 15) * 4u) < 20 || skip > total) r = -EINVAL;
+            else if (skip != il) r = -EOPNOTSUPP; /* (what is in a head besides) */
+            else proto = d[s->six ? 6 : 9], ttl = d[s->six ? 7 : 8], src = s->six ? ip_on(ip_load(d + 8), ip_card(dst)) : ip4(get32(d + 12));
         }
         if (!r && s->kind == ECHO) {
-            if (total < 8 || d[0] != 8 || d[1]) r = -EINVAL;
+            if (total < 8 || d[0] != (s->six ? 128 : 8) || d[1]) r = -EINVAL;
+            else d[4] = (uint8_t)(s->id >> 8), d[5] = (uint8_t)s->id;
+        }
+        if (!r && ip_any(src) && !(src = net_src(dst))) r = -ENETUNREACH;
+        if (!r && !net_src(dst)) r = -ENETUNREACH;
+        int at = s->six ? s->sum : s->kind == ECHO ? 2 : -1;
+        if (!r && at >= 0 && !s->whole) {
+            if (total < (size_t)at + 2) r = -EINVAL;
             else {
-                d[4] = (uint8_t)(s->id >> 8), d[5] = (uint8_t)s->id, d[2] = d[3] = 0;
-                uint16_t sum = net_fold(net_sum(d, total, 0));
-                d[2] = (uint8_t)(sum >> 8), d[3] = (uint8_t)sum;
+                d[at] = d[at + 1] = 0;
+                uint16_t sum = net_fold(net_sum(d, total, s->six ? net_pseudo(src, dst, proto, total) : 0));
+                d[at] = (uint8_t)(sum >> 8), d[at + 1] = (uint8_t)sum;
             }
         }
-        if (!r && !net_src(dst)) r = -ENETUNREACH;
-        if (!r && total - skip > net_mtu(dst) - 20) r = -EMSGSIZE;
+        if (!r && total - skip > net_mtu(dst) - il) r = -EMSGSIZE;
         if (!r && net_proto(src, dst, proto, ttl, d + skip, total - skip)) r = -EHOSTUNREACH;
     }
     kfree(t);
@@ -299,6 +312,7 @@ static void pk_close(File *f)
         }
     spin_unlock(&socks, fl);
     tray_close(&s->tray);
+    joined_end(&s->joined);
     kfree(s->filter), kfree(s);
 }
 static long pk_ioctl(File *f, uint64_t cmd, uint64_t arg)
@@ -319,14 +333,14 @@ bool packet_is(File *f) { return f->ops == &pk_ops; }
 long packet_open(Proc *p, uint64_t family, uint64_t type, uint64_t protocol)
 {
     int t = (int)(type & 0xf);
-    bool echo = family == AF_INET && t == 2;
-    if (family == AF_PACKET ? t != 2 && t != 3 : echo ? protocol != ICMP : t != 3) return -ESOCKTNOSUPPORT;
+    bool six = family == AF_INET6, echo = family != AF_PACKET && t == 2;
+    if (family == AF_PACKET ? t != 2 && t != 3 : echo ? protocol != (six ? ICMP6 : ICMP) : t != 3) return -ESOCKTNOSUPPORT;
     if (!echo && !can(CAP_NET_RAW)) return -EPERM;
-    if (family == AF_INET && (!protocol || protocol > 255)) return -EPROTONOSUPPORT;
+    if (family != AF_PACKET && (!protocol || protocol > 255)) return -EPROTONOSUPPORT;
     Sock *s = kzalloc(sizeof *s);
     File *f = s ? file_new(&pk_ops, 2 | (type & O_NONBLOCK), nullptr) : nullptr;
     if (!f) return kfree(s), -ENOMEM;
-    s->kind = family == AF_PACKET ? FRAMES : echo ? ECHO : RAW, s->bare = t == 2, s->ttl = 64, s->whole = s->kind == RAW && protocol == 255 /* IPPROTO_RAW: only to send */;
+    s->kind = family == AF_PACKET ? FRAMES : echo ? ECHO : RAW, s->bare = t == 2, s->ttl = 64, s->ttl_wide = 1, s->six = six, s->ip = s->to = six ? 0 : ip4(0), s->sum = six && protocol == ICMP6 ? 2 : -1, s->whole = s->kind == RAW && protocol == 255 /* IPPROTO_RAW: only to send */;
     s->proto = family == AF_PACKET ? swap16((uint16_t)protocol) : protocol == 255 ? 0 : (uint16_t)protocol, f->priv = s;
     tray_init(&s->tray, 1024);
     uint64_t fl = spin_lock(&socks);
@@ -335,7 +349,7 @@ long packet_open(Proc *p, uint64_t family, uint64_t type, uint64_t protocol)
             static uint16_t next;
             if (!(s->id = ++next)) continue;
             taken = false;
-            for (const Sock *o = all; o; o = o->next) taken |= o->kind == ECHO && o->id == s->id;
+            for (const Sock *o = all; o; o = o->next) taken |= o->kind == ECHO && o->six == six && o->id == s->id;
         }
     s->next = all, all = s;
     spin_unlock(&socks, fl);
@@ -344,24 +358,28 @@ long packet_open(Proc *p, uint64_t family, uint64_t type, uint64_t protocol)
     if (r < 0) file_put(f);
     return r;
 }
-static long addr_in(const Sock *s, void *a, uint64_t at, uint64_t len)
+typedef union {
+    Link link;
+    From inet;
+} Any;
+static long addr_in(const Sock *s, Any *a, uint16_t *port, uint64_t at, uint64_t len)
 {
-    uint64_t need = s->kind == FRAMES ? 12 : sizeof(Inet);
-    memset(a, 0, sizeof(Link));
-    if (len < need) return -EINVAL;
-    if (copy_in(a, at, MIN(len, s->kind == FRAMES ? sizeof(Link) : sizeof(Inet)))) return -EFAULT;
-    uint16_t family = *(uint16_t *)a;
-    return family == (s->kind == FRAMES ? AF_PACKET : AF_INET) || (!family && s->kind != FRAMES) ? 0 : -EAFNOSUPPORT;
+    memset(a, 0, sizeof *a);
+    if (s->kind != FRAMES) return inet_in(s->six ? AF_INET6 : AF_INET, s->card ? s->card : s->wide, at, len, &a->inet.ip, port);
+    if (len < 12) return -EINVAL;
+    if (copy_in(a, at, MIN(len, sizeof(Link)))) return -EFAULT;
+    return a->link.family == AF_PACKET ? 0 : -EAFNOSUPPORT;
 }
-static long addr_out(uint64_t at, uint64_t ulen, const void *a, uint32_t is)
+static long addr_out(const Sock *s, uint64_t at, uint64_t ulen, const Any *a, uint16_t port)
 {
-    uint32_t len;
+    uint32_t len, is = sizeof(Link);
     if (!at) return 0;
+    if (s->kind != FRAMES) return inet_out(s->six ? AF_INET6 : AF_INET, at, ulen, a->inet.ip, port);
     return copy_in(&len, ulen, 4) || copy_out(at, a, MIN(len, is)) || copy_out(ulen, &is, 4) ? -EFAULT : 0;
 }
 static long option(Sock *s, bool set, uint64_t level, uint64_t opt, uint64_t uval, uint64_t ulen)
 {
-    enum { SOCKET = 1, IP = 0, PACKET = 263 };
+    enum { SOCKET = 1, IP = 0, IP6 = 41, PACKET = 263 };
     uint64_t v[2] = {0};
     uint32_t len, n = 4;
     if (set) {
@@ -377,7 +395,27 @@ static long option(Sock *s, bool set, uint64_t level, uint64_t opt, uint64_t uva
             if (*name && !i) return -ENODEV;
             s->card = i;
         }
+        if (level == SOCKET && opt == 62) s->card = (int)x; /* BINDTOIFINDEX */
+        if ((level == IP6 || level == ICMP6) && !s->six) return -ENOPROTOOPT;
+        if (level == IP6) {
+            NetIf i;
+            if (opt == 20 || opt == 21) return joined_set(&s->joined, opt, uval, ulen, s->wide ? s->wide : s->card);
+            if (opt == 7) { /* CHECKSUM */
+                if (s->proto == ICMP6) return -EINVAL;
+                if ((int)x > 0 && x % 2) return -EINVAL;
+                s->sum = (int)x < 0 ? -1 : (int)x;
+            }
+            if (opt == 16) s->ttl = (uint8_t)(x > 255 ? 64 : x);
+            if (opt == 17 && x && !net_if((int)x, &i)) return -ENODEV;
+            if (opt == 17) s->wide = (int)x;
+            if (opt == 18) s->ttl_wide = (uint8_t)(x > 255 ? 1 : x);
+            if (opt == 36) s->whole = x;
+            if (opt == 49) s->says_where = x;
+            if (opt == 51) s->says_ttl = x;
+        }
+        if (level == ICMP6 && opt == 1) return copy_in(s->deaf, uval, MIN(ulen, sizeof s->deaf)) ? -EFAULT : 0; /* ICMP6_FILTER */
         if (level == IP && s->kind != FRAMES) {
+            if (opt == 33) s->ttl_wide = (uint8_t)x;
             if (opt == 2) s->ttl = (uint8_t)(x > 255 || !x ? 64 : x);
             if (opt == 3) s->whole = x;
             if (opt == 8) s->says_where = x;
@@ -392,8 +430,10 @@ static long option(Sock *s, bool set, uint64_t level, uint64_t opt, uint64_t uva
         if (opt == 3) v[0] = s->bare ? 2 : 3;
         if (opt == 7 || opt == 8) v[0] = 1 * MiB;
         if (opt == 38) v[0] = s->proto;
-        if (opt == 39) v[0] = s->kind == FRAMES ? AF_PACKET : AF_INET;
-    } else if (level == IP && opt == 2) v[0] = s->ttl;
+        if (opt == 39) v[0] = s->kind == FRAMES ? AF_PACKET : s->six ? AF_INET6 : AF_INET;
+    } else if (level == ICMP6 && s->six && opt == 1) return n = MIN(len, sizeof s->deaf), copy_out(uval, s->deaf, n) || copy_out(ulen, &n, 4) ? -EFAULT : 0;
+    else if (level == IP6 && s->six) v[0] = opt == 16 ? s->ttl : opt == 18 ? s->ttl_wide : opt == 7 ? (uint32_t)s->sum : opt == 24 ? net_mtu(s->to) : opt == 49 ? s->says_where : opt == 51 ? s->says_ttl : 0;
+    else if (level == IP && opt == 2) v[0] = s->ttl;
     else if (level == PACKET && opt == 6) { /* STATISTICS, since the last time */
         uint64_t fl = spin_lock(&socks);
         uint32_t w[2] = {s->tray.came + s->lost, s->lost};
@@ -404,7 +444,7 @@ static long option(Sock *s, bool set, uint64_t level, uint64_t opt, uint64_t uva
     n = MIN(n, len);
     return copy_out(uval, v, n) || copy_out(ulen, &n, 4) ? -EFAULT : 0;
 }
-static long extras(const Sock *s, const Msg *m, const Lot *q, const Link *from, uint64_t *used, uint32_t *said) /* what is said beside a message, to who asked for it */
+static long extras(const Sock *s, const Msg *m, const Lot *q, const Any *from, uint64_t *used, uint32_t *said) /* what is said beside a message, to who asked for it */
 {
     struct {
         uint64_t len;
@@ -416,17 +456,23 @@ static long extras(const Sock *s, const Msg *m, const Lot *q, const Link *from, 
             } aux;
             uint32_t ttl;
             uint32_t where[3];
+            struct {
+                uint8_t ip[16];
+                uint32_t card;
+            } where6;
         };
         uint32_t pad;
     } c;
     for (int i = 0; i < 3; i++) {
         memset(&c, 0, sizeof c);
         if (i == 0 && s->aux) c.len = 16 + 20, c.level = 263, c.type = 8, c.aux.state = q->who[1], c.aux.len = q->who[0], c.aux.snap = q->len, c.aux.net = s->bare ? 0 : HEAD;
-        if (i == 1 && s->says_ttl) c.len = 16 + 4, c.type = 2, c.ttl = q->who[1];
+        if (i == 1 && s->says_ttl) c.len = 16 + 4, c.level = s->six ? 41 : 0, c.type = s->six ? 52 : 2, c.ttl = q->who[1];
         if (i == 2 && s->says_where) {
             NetWay w;
-            uint32_t to = q->who[2], wire = to << 24 | (to & 0xff00) << 8 | (to >> 8 & 0xff00) | to >> 24;
-            c.len = 16 + 12, c.type = 8, c.where[0] = net_way(get32(((const Inet *)from)->ip), &w) ? (uint32_t)w.card : 0, c.where[1] = c.where[2] = wire;
+            uint32_t to = (uint32_t)q->to, wire = to << 24 | (to & 0xff00) << 8 | (to >> 8 & 0xff00) | to >> 24;
+            int card = ip_card(from->inet.ip) ? ip_card(from->inet.ip) : net_way(from->inet.ip, &w) ? w.card : 0;
+            if (s->six) c.len = 16 + 20, c.level = 41, c.type = 50, ip_store(c.where6.ip, ip_bare(q->to)), c.where6.card = (uint32_t)card;
+            else c.len = 16 + 12, c.type = 8, c.where[0] = (uint32_t)card, c.where[1] = c.where[2] = wire;
         }
         if (!c.len) continue;
         if (*used + c.len > m->controllen) {
@@ -442,9 +488,9 @@ static long extras(const Sock *s, const Msg *m, const Lot *q, const Link *from, 
 long packet_call(Proc *, File *f, uint64_t nr, const uint64_t a[6])
 {
     Sock *s = f->priv;
-    Link to, from;
-    Inet *in = (Inet *)&to;
-    const uint32_t size = s->kind == FRAMES ? sizeof(Link) : sizeof(Inet);
+    Any to, from;
+    uint16_t port = 0;
+    const uint32_t size = s->kind == FRAMES ? sizeof(Link) : sizeof(From);
     Msg m;
     Where w = {.at = a[1], .left = a[2]};
     uint64_t total, used = 0, fl;
@@ -455,62 +501,60 @@ long packet_call(Proc *, File *f, uint64_t nr, const uint64_t a[6])
     switch (nr) {
     case 42: /* connect */
         if (s->kind == FRAMES) return -EOPNOTSUPP;
-        if ((r = addr_in(s, &to, a[1], a[2]))) return r;
-        return s->to = in->family ? get32(in->ip) : 0, 0;
+        if (a[2] >= 2 && !copy_in(&port, a[1], 2) && !port) to.inet.ip = s->six ? 0 : ip4(0); /* AF_UNSPEC: to nobody more than to others */
+        else if ((r = addr_in(s, &to, &port, a[1], a[2]))) return r;
+        else if (ip_any(to.inet.ip)) to.inet.ip = s->six ? 1 : ip4(0x7f000001);
+        return ip_any(to.inet.ip) || net_src(to.inet.ip) ? s->to = to.inet.ip, 0 : -ENETUNREACH;
     case 49: /* bind */
-        if ((r = addr_in(s, &to, a[1], a[2]))) return r;
+        if ((r = addr_in(s, &to, &port, a[1], a[2]))) return r;
         if (s->kind != FRAMES) {
-            uint32_t ip = get32(in->ip);
-            if (ip && net_to(ip) != 2) return -EADDRNOTAVAIL;
+            Ip ip = to.inet.ip;
+            if (!ip_any(ip) && net_to(ip) != 2) return -EADDRNOTAVAIL;
             fl = spin_lock(&socks);
             bool taken = false;
-            for (const Sock *o = all; s->kind == ECHO && in->port && o; o = o->next) taken |= o != s && o->kind == ECHO && o->id == swap16(in->port);
+            for (const Sock *o = all; s->kind == ECHO && port && o; o = o->next) taken |= o != s && o->kind == ECHO && o->six == s->six && o->id == port;
             if (!taken) s->ip = ip;
-            if (!taken && s->kind == ECHO && in->port) s->id = swap16(in->port);
+            if (!taken && s->kind == ECHO && port) s->id = port;
             spin_unlock(&socks, fl);
             return taken ? -EADDRINUSE : 0;
         }
-        if (to.card && !net_if(to.card, &i)) return -ENODEV;
+        if (to.link.card && !net_if(to.link.card, &i)) return -ENODEV;
         fl = spin_lock(&socks);
-        s->card = to.card;
-        if (to.proto) s->proto = swap16(to.proto);
+        s->card = to.link.card;
+        if (to.link.proto) s->proto = swap16(to.link.proto);
         spin_unlock(&socks, fl);
         return 0;
     case 51: /* getsockname */
         memset(&to, 0, sizeof to);
         if (s->kind == FRAMES) {
-            to = (Link){.family = AF_PACKET, .proto = swap16(s->proto), .card = s->card};
-            if (s->card && net_if(s->card, &i)) to.kind = i.loop ? 772 : 1, to.halen = 6, memcpy(to.mac, i.mac, 6);
-        } else {
-            in->family = AF_INET, in->port = s->kind == ECHO ? swap16(s->id) : 0;
-            for (int k = 0; k < 4; k++) in->ip[k] = (uint8_t)(s->ip >> (24 - 8 * k));
-        }
-        return addr_out(a[1], a[2], &to, size);
+            to.link = (Link){.family = AF_PACKET, .proto = swap16(s->proto), .card = s->card};
+            if (s->card && net_if(s->card, &i)) to.link.kind = i.loop ? 772 : 1, to.link.halen = 6, memcpy(to.link.mac, i.mac, 6);
+        } else to.inet.ip = ip_any(s->ip) && !ip_any(s->to) ? net_src(s->to) : s->ip;
+        return addr_out(s, a[1], a[2], &to, s->kind == ECHO ? s->id : 0);
     case 52: /* getpeername */
-        if (s->kind == FRAMES || !s->to) return s->kind == FRAMES ? -EOPNOTSUPP : -ENOTCONN;
-        memset(&to, 0, sizeof to), in->family = AF_INET;
-        for (int k = 0; k < 4; k++) in->ip[k] = (uint8_t)(s->to >> (24 - 8 * k));
-        return addr_out(a[1], a[2], &to, size);
+        if (s->kind == FRAMES || ip_any(s->to)) return s->kind == FRAMES ? -EOPNOTSUPP : -ENOTCONN;
+        to.inet.ip = s->to;
+        return addr_out(s, a[1], a[2], &to, 0);
     case 44: /* sendto */
-        if (a[4] && (r = addr_in(s, &to, a[4], a[5]))) return r;
+        if (a[4] && (r = addr_in(s, &to, &port, a[4], a[5]))) return r;
         return send(f, &w, a[2], a[4] ? &to : nullptr);
     case 46:
-        if ((r = msg_in(a[1], &m, &w, &total)) || (m.name && (r = addr_in(s, &to, m.name, m.namelen)))) return r;
+        if ((r = msg_in(a[1], &m, &w, &total)) || (m.name && (r = addr_in(s, &to, &port, m.name, m.namelen)))) return r;
         return send(f, &w, total, m.name ? &to : nullptr);
     case 45: /* recvfrom */
         if ((r = get(f, a[3], &q)) || !q) return r;
         memcpy(&from, q->data + q->len, size);
         r = lot_out(q, &w, a[2], a[3], &said);
-        return r >= 0 && a[4] && addr_out(a[4], a[5], &from, size) ? -EFAULT : r;
+        return r >= 0 && a[4] && addr_out(s, a[4], a[5], &from, 0) ? -EFAULT : r;
     case 47:
         if ((r = msg_in(a[1], &m, &w, &total)) || (r = get(f, a[2], &q))) return r;
         if (!q) return msg_done(a[1], 0, 0);
         memcpy(&from, q->data + q->len, size);
         if ((r = extras(s, &m, q, &from, &used, &said))) return lot_put(q), r;
         if ((r = lot_out(q, &w, total, a[2], &said)) < 0) return r;
-        if (m.name && addr_out(m.name, a[1] + 8, &from, size)) return -EFAULT;
+        if (m.name && addr_out(s, m.name, a[1] + 8, &from, 0)) return -EFAULT;
         return msg_done(a[1], used, said) ? -EFAULT : r;
-    case 48: return s->to ? 0 : -ENOTCONN;
+    case 48: return !ip_any(s->to) ? 0 : -ENOTCONN;
     case 54: return option(s, true, a[1], a[2], a[3], a[4]);
     case 55: return option(s, false, a[1], a[2], a[3], a[4]);
     }

@@ -383,6 +383,7 @@ void sys_net_named(int index, const char *was) /* it has another name from now o
         links(d, false);
     } else d = nullptr;
     mutex_unlock(&listed);
+    if (proc_conf6 && (e = ent_find(proc_conf6, was, strlen(was))) && (fresh = ent_new(i.name, strlen(i.name)))) ent_attach(proc_conf6, fresh, e->node), ent_remove(proc_conf6, e), fresh->node->parent = proc_conf6;
     mutex_unlock(&tree);
     ksnprintf(more, sizeof more, "DEVPATH_OLD=%s\n", old);
     if (d) event(d, "move", more); /* (names change one at a time: ifaces.c) */

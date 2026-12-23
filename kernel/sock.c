@@ -1,64 +1,130 @@
-/* Sockets: what a process opens to use the network, through Linux's calls (those within the machine are local.c's). Internet addresses only (IPv4), of two
-   kinds: datagrams (UDP) and streams (TCP, in tcp.c). A socket is an open file, so read, write, poll, dup and close
+/* Sockets: what a process opens to use the network, through Linux's calls (those within the machine are local.c's). Internet addresses, of IPv4
+   or, for a socket of IPv6's, of both (IPv4's as ::ffff:a.b.c.d); two kinds: datagrams (UDP) and streams (TCP, in tcp.c). A socket is an open file, so read, write, poll, dup and close
    work on it as on any other. Of options only those mean something here that are looked at below; of a message's flags "do not
    wait", "wait for all of it", "only look", "no signal" and, for a datagram, "say how long it really was" are known. */
 #include "fs.h"
 
-enum { O_NONBLOCK = 0x800, O_CLOEXEC = 0x80000, MSG_DONTWAIT = 0x40, MSG_WAITALL = 0x100, MSG_PEEK = 2, MSG_TRUNC = 0x20, MSG_NOSIGNAL = 0x4000, AF_UNIX = 1, AF_INET = 2, STREAM = 1, DGRAM = 2 };
+enum { O_NONBLOCK = 0x800, O_CLOEXEC = 0x80000, MSG_DONTWAIT = 0x40, MSG_WAITALL = 0x100, MSG_PEEK = 2, MSG_TRUNC = 0x20, MSG_NOSIGNAL = 0x4000, AF_UNIX = 1, AF_INET = 2, AF_INET6 = 10, STREAM = 1, DGRAM = 2 };
 #define UDP_MAX   65507
 #define UDP_QUEUE (1 * MiB) /* of datagrams waiting to be read; more are dropped, as UDP may */
 typedef struct Dgram {
     struct Dgram *next;
-    uint32_t src, dst, len;
+    Ip src, dst;
+    uint32_t len;
     uint16_t sport;
     uint8_t data[];
 } Dgram;
 typedef struct Sock {
     struct Sock *next, **prev; /* the datagram sockets (mine) */
     int type;
+    bool six, only; /* of IPv6's; and only for that (IPV6_V6ONLY) */
     Tcp *tcp;
+    Joined joined;
+    int card;       /* the one it is about: SO_BINDTODEVICE; 0: any */
+    int wide;       /* ... that what goes to a group leaves by */
+    uint8_t ttl, ttl_wide; /* how far what it sends may go, to one and to a group */
     /* a datagram socket: */
     Spin lock;
     WaitQ wait;
     uint16_t port, rport; /* port 0: not bound yet; rport 0: not connected */
-    uint32_t ip, rip; /* ip 0: any of ours */
+    Ip ip, rip; /* ip 0, ip4(0): any of ours */
     bool early /* it may have an address that is not here yet: IP_FREEBIND */;
-    bool shares, refused, says_where; /* the last it sent, or some before, found nobody; what comes is said to have come to which address (IP_PKTINFO) */
+    bool shares, refused, says_where, says_where6; /* the last it sent, or some before, found nobody; what comes is said to have come to which address (IP_PKTINFO) */
     Dgram *head, **tail;
     uint64_t queued;
     uint32_t came; /* for poll's stamp */
     uint32_t uid;
     uint64_t ino; /* its file's number */
 } Sock;
-typedef struct {
-    uint16_t family, port; /* the port and the address as they go on the wire */
-    uint8_t addr[4], zero[8];
+typedef union {
+    struct {
+        uint16_t family, port; /* the port and the address as they go on the wire */
+        uint8_t addr[4], zero[8];
+    };
+    struct {
+        uint16_t family6, port6;
+        uint32_t flow;
+        uint8_t addr6[16];
+        uint32_t card;
+    };
 } Addr;
 
 static Spin mine;
 static Sock *dgrams;
 
-static uint32_t addr_ip(const Addr *a) { return (uint32_t)a->addr[0] << 24 | (uint32_t)a->addr[1] << 16 | (uint32_t)a->addr[2] << 8 | a->addr[3]; }
 static uint32_t swap32(uint32_t v) { return v << 24 | (v & 0xff00) << 8 | (v >> 8 & 0xff00) | v >> 24; }
 static uint16_t swap16(uint16_t v) { return (uint16_t)(v << 8 | v >> 8); }
-static long addr_in(Addr *a, uint64_t uaddr, uint64_t len)
+long inet_in(int family, int card, uint64_t uaddr, uint64_t len, Ip *ip, uint16_t *port) /* an address of that family; card: where it is meant, if it does not say and it matters */
 {
-    if (len < sizeof *a) return -EINVAL;
-    if (copy_in(a, uaddr, sizeof *a)) return -EFAULT;
-    return a->family == AF_INET ? 0 : -EAFNOSUPPORT;
+    Addr a = {0};
+    if (len < 2) return -EINVAL;
+    if (copy_in(&a, uaddr, MIN(len, sizeof a))) return -EFAULT;
+    if (a.family != family) return -EAFNOSUPPORT;
+    if (len < (family == AF_INET ? 16 : 24)) return -EINVAL;
+    *port = swap16(a.port);
+    if (family == AF_INET) return *ip = ip4((uint32_t)a.addr[0] << 24 | (uint32_t)a.addr[1] << 16 | (uint32_t)a.addr[2] << 8 | a.addr[3]), 0;
+    *ip = ip_load(a.addr6);
+    if (!ip_local(*ip)) return 0;
+    if (len >= 28 && a.card) card = (int)a.card;
+    NetIf i;
+    if (!card || !net_if(card, &i)) return -EINVAL; /* such an address means nothing without a card */
+    *ip = ip_on(*ip, card);
+    return 0;
 }
-static long addr_out(uint64_t uaddr, uint64_t ulen, uint32_t ip, uint16_t port)
+long inet_out(int family, uint64_t uaddr, uint64_t ulen, Ip ip, uint16_t port)
 {
-    Addr a = {AF_INET, swap16(port), {(uint8_t)(ip >> 24), (uint8_t)(ip >> 16), (uint8_t)(ip >> 8), (uint8_t)ip}, {0}};
-    uint32_t len;
+    Addr a = {0};
+    uint32_t len, is = family == AF_INET ? 16 : 28;
     if (!uaddr) return 0;
+    a.family = (uint16_t)family, a.port = swap16(port);
+    if (family == AF_INET) memcpy(a.addr, &(uint32_t){swap32((uint32_t)ip)}, 4);
+    else ip_store(a.addr6, ip_bare(ip)), a.card = (uint32_t)ip_card(ip);
     if (copy_in(&len, ulen, 4)) return -EFAULT;
-    if (copy_out(uaddr, &a, MIN(len, sizeof a))) return -EFAULT;
-    len = sizeof a;
-    return copy_out(ulen, &len, 4);
+    if (copy_out(uaddr, &a, MIN(len, is))) return -EFAULT;
+    return copy_out(ulen, &is, 4);
+}
+static int family(const Sock *s) { return s->six ? AF_INET6 : AF_INET; }
+static Ip any(const Sock *s) { return s->six ? 0 : ip4(0); }
+static long addr_in(const Sock *s, uint64_t uaddr, uint64_t len, Ip *ip, uint16_t *port, bool either /* an address of IPv4's as such will do, too */)
+{
+    uint16_t f;
+    if (s->six && either && len >= 16 && !copy_in(&f, uaddr, 2) && f == AF_INET) return s->only ? -EAFNOSUPPORT : inet_in(AF_INET, 0, uaddr, len, ip, port);
+    return inet_in(family(s), s->card ? s->card : s->wide, uaddr, len, ip, port);
+}
+/* The groups that a socket is in, which it leaves when it is closed: from anybody's, whatever is sent to them comes to all who listen at that port. */
+long joined_set(Joined *j, uint64_t opt, uint64_t uval, uint64_t ulen, int card) /* IPV6_JOIN_GROUP, IPV6_LEAVE_GROUP */
+{
+    struct {
+        uint8_t ip[16];
+        int32_t card;
+    } q;
+    if (ulen < sizeof q) return -EINVAL;
+    if (copy_in(&q, uval, sizeof q)) return -EFAULT;
+    bool in = opt == 20;
+    Ip ip = ip_load(q.ip);
+    if (q.card) card = q.card;
+    NetIf n;
+    for (int i = 2; !card && net_if(i, &n); i++)
+        if (n.on) card = i;
+    if (is4(ip) || !ip_wide(ip)) return -EINVAL;
+    if (!card || !net_if(card, &n)) return -ENODEV;
+    ip = ip_on(ip, card);
+    int at = 0;
+    while (at < j->n && !(j->ip[at] == ip && j->card[at] == card)) at++;
+    if (in ? at < j->n : at == j->n) return in ? -EADDRINUSE : -EADDRNOTAVAIL;
+    if (in && at == countof(j->ip)) return -ENOBUFS;
+    long r = net_join(ip, card, in);
+    if (r) return r;
+    if (in) j->ip[at] = ip, j->card[at] = card, j->n++;
+    else j->n--, j->ip[at] = j->ip[j->n], j->card[at] = j->card[j->n];
+    return 0;
+}
+void joined_end(Joined *j)
+{
+    while (j->n) j->n--, net_join(j->ip[j->n], j->card[j->n], false);
 }
 
-static void udp_arrived(void *arg, uint32_t src, uint16_t sport, const uint8_t *data, size_t len, uint32_t dst) /* in an interrupt */
+static void udp_arrived(void *arg, Ip src, uint16_t sport, const uint8_t *data, size_t len, Ip dst) /* in an interrupt */
 {
     Sock *s = arg;
     if (!data) { /* told only to a socket that is connected there: another would not know what of */
@@ -68,6 +134,7 @@ static void udp_arrived(void *arg, uint32_t src, uint16_t sport, const uint8_t *
         poll_notify();
         return;
     }
+    if (s->card && ip_card(src) && ip_card(src) != s->card) return;
     Dgram *d = s->queued + len <= UDP_QUEUE ? kmalloc(sizeof *d + len) : nullptr;
     if (!d) return;
     d->next = nullptr, d->src = src, d->dst = dst, d->sport = sport, d->len = (uint32_t)len;
@@ -83,10 +150,10 @@ static void udp_arrived(void *arg, uint32_t src, uint16_t sport, const uint8_t *
     spin_release(&s->lock);
     poll_notify();
 }
-static long udp_bind(Sock *s, uint32_t ip, uint16_t port)
+static long udp_bind(Sock *s, Ip ip, uint16_t port)
 {
     if (s->port) return -EINVAL;
-    int p = udp_listen(ip, port, udp_arrived, s, s->shares);
+    int p = udp_listen(ip, port, udp_arrived, s, s->shares, s->only);
     if (p < 0) return -EADDRINUSE;
     s->ip = ip, s->port = (uint16_t)p;
     return 0;
@@ -99,20 +166,22 @@ static long refusal(Sock *s) /* said once */
     spin_unlock(&s->lock, f);
     return r;
 }
-static long udp_tx(Sock *s, Where *w, uint64_t n, uint32_t ip, uint16_t port)
+static long udp_tx(Sock *s, Where *w, uint64_t n, Ip ip, uint16_t port, Ip from /* any: its own */)
 {
     uint8_t few[1472], *data = few;
     if (!port) ip = s->rip, port = s->rport;
     if (!port) return -EDESTADDRREQ;
-    if (n > UDP_MAX || n > net_mtu(ip) - 28) return -EMSGSIZE;
-    if (!net_src(ip)) return -ENETUNREACH;
+    if (ip_any(ip)) ip = ip ? ip4(0x7f000001) : 1;
+    if (ip_any(from)) from = s->ip;
+    if (n > UDP_MAX || n > net_mtu(ip) - (is4(ip) ? 28 : 48)) return -EMSGSIZE;
+    if (!net_src(ip) || (s->only && is4(ip)) || (!ip_any(from) && is4(from) != is4(ip))) return -ENETUNREACH;
     if (n > sizeof few && !(data = kmalloc(n))) return -ENOBUFS;
-    long r = where_move(w, data, n, false) ? -EFAULT : s->refused ? refusal(s) : s->port ? 0 : udp_bind(s, 0, 0);
-    if (!r) r = udp_send(s->ip, ip, s->port, port, data, n, true) ? -EHOSTUNREACH : (long)n;
+    long r = where_move(w, data, n, false) ? -EFAULT : s->refused ? refusal(s) : s->port ? 0 : udp_bind(s, any(s), 0);
+    if (!r) r = udp_send(from, ip, s->port, port, data, n, ip_wide(ip) ? s->ttl_wide : s->ttl, true) ? -EHOSTUNREACH : (long)n;
     if (data != few) kfree(data);
     return r;
 }
-static long udp_rx(Sock *s, Where *w, uint64_t n, bool nonblock, uint64_t flags, uint64_t uaddr, uint64_t ulen, uint32_t *dst)
+static long udp_rx(Sock *s, Where *w, uint64_t n, bool nonblock, uint64_t flags, uint64_t uaddr, uint64_t ulen, Ip *dst)
 {
     uint64_t f = spin_lock(&s->lock);
     while (!s->head)
@@ -135,16 +204,16 @@ static long udp_rx(Sock *s, Where *w, uint64_t n, bool nonblock, uint64_t flags,
     }
     spin_unlock(&s->lock, f);
     if (!d) return -ENOBUFS;
-    long r = where_move(w, d->data, MIN(n, d->len), true) ? -EFAULT : addr_out(uaddr, ulen, d->src, d->sport); /* what does not fit is lost, as it is said to be */
+    long r = where_move(w, d->data, MIN(n, d->len), true) ? -EFAULT : inet_out(family(s), uaddr, ulen, d->src, d->sport); /* what does not fit is lost, as it is said to be */
     if (!r) r = (long)(flags & MSG_TRUNC ? d->len : MIN(n, d->len));
     kfree(d);
     return r;
 }
 
-static long sock_tx(File *f, uint64_t ubuf, uint64_t n, uint64_t flags, uint32_t ip, uint16_t port)
+static long sock_tx(File *f, uint64_t ubuf, uint64_t n, uint64_t flags, Ip ip, uint16_t port)
 {
     Sock *s = f->priv;
-    if (s->type == DGRAM) return udp_tx(s, &(Where){.at = ubuf, .left = n}, n, ip, port);
+    if (s->type == DGRAM) return udp_tx(s, &(Where){.at = ubuf, .left = n}, n, ip, port, 0);
     long r = tcp_write(s->tcp, ubuf, n, (f->flags & O_NONBLOCK) || (flags & MSG_DONTWAIT));
     Thread *t = this_thread();
     if (r == -EPIPE && !(flags & MSG_NOSIGNAL)) sig_send(t->proc, t->tid, 13 /* SIGPIPE */, nullptr);
@@ -163,7 +232,7 @@ static long sock_many(File *f, void *w, uint64_t total, bool write)
 {
     Sock *s = f->priv;
     if (s->type == STREAM) return -ENOSYS;
-    return write ? udp_tx(s, w, total, 0, 0) : udp_rx(s, w, total, f->flags & O_NONBLOCK, 0, 0, 0, nullptr);
+    return write ? udp_tx(s, w, total, 0, 0, 0) : udp_rx(s, w, total, f->flags & O_NONBLOCK, 0, 0, 0, nullptr);
 }
 static uint32_t sock_poll(File *f, uint32_t *stamp)
 {
@@ -184,6 +253,7 @@ static void sock_close(File *f)
         if ((*s->prev = s->next)) s->next->prev = s->prev;
         spin_unlock(&mine, fl);
     }
+    joined_end(&s->joined);
     if (s->port) udp_unlisten(s, s->port);
     for (Dgram *d = s->head, *next; d; d = next) next = d->next, kfree(d);
     kfree(s);
@@ -199,6 +269,7 @@ static long sock_ioctl(File *f, uint64_t cmd, uint64_t arg)
         spin_unlock(&s->lock, fl);
         return copy_out(arg, &v, 4) ? -EFAULT : 0;
     }
+    if (((Sock *)f->priv)->six && (cmd == 0x8916 || cmd == 0x8936 || cmd == 0x890b || cmd == 0x890c)) return -EOPNOTSUPP; /* (an address and a route of IPv6's the old way) */
     if (cmd != 0x5421) return net_ioctl(cmd, arg); /* FIONBIO: wait or do not, the old way to say it */
     if (copy_in(&v, arg, 4)) return -EFAULT;
     f->flags = (f->flags & ~(uint32_t)O_NONBLOCK) | (v ? O_NONBLOCK : 0);
@@ -211,18 +282,20 @@ size_t udp_list(SockInfo *to, size_t room)
     size_t n = 0;
     uint64_t f = spin_lock(&mine);
     for (const Sock *s = dgrams; s; s = s->next)
-        if (s->port && n++ < room) to[n - 1] = (SockInfo){.type = DGRAM, .state = s->rport ? 1 : 7, .lip = s->ip, .rip = s->rip, .lport = s->port, .rport = s->rport, .in = (uint32_t)s->queued, .uid = s->uid, .ino = s->ino};
+        if (s->port && n++ < room) to[n - 1] = (SockInfo){.type = DGRAM, .state = s->rport ? 1 : 7, .six = s->six, .only = s->only, .lip = s->ip, .rip = s->rip, .lport = s->port, .rport = s->rport, .in = (uint32_t)s->queued, .uid = s->uid, .ino = s->ino};
     spin_unlock(&mine, f);
     return n;
 }
-static long sock_open(Proc *p, int type, Tcp *tcp, uint64_t flags) /* a socket and a number for it; tcp: a connection it is to be of */
+static long sock_open(Proc *p, int type, bool six, Tcp *tcp, uint64_t flags) /* a socket and a number for it; tcp: a connection it is to be of */
 {
     Sock *s = kzalloc(sizeof *s);
     File *f = s ? file_new(&sock_ops, 2 /* read and write */ | (flags & O_NONBLOCK), nullptr) : nullptr;
-    if (f && type == STREAM && !tcp) tcp = tcp_new();
+    bool came = tcp;
+    if (f && type == STREAM && !tcp) tcp = tcp_new(six);
     long r = !f || (type == STREAM && !tcp) ? -ENOMEM : 0;
     if (!r) {
-        s->type = type, s->tcp = tcp, s->tail = &s->head, f->priv = s, s->ino = (uint64_t)f >> 6, s->uid = p->cred.uid;
+        s->type = type, s->six = six, s->ip = any(s), s->ttl = 64, s->ttl_wide = 1, s->only = six && !came && net_knob6(K6_ALL, K6_ONLY), s->tcp = tcp, s->tail = &s->head, f->priv = s, s->ino = (uint64_t)f >> 6, s->uid = p->cred.uid;
+        if (s->only && tcp) tcp_only(tcp, true);
         if (tcp) tcp_owned(tcp, s->ino, s->uid);
         else {
             uint64_t fl = spin_lock(&mine);
@@ -239,30 +312,58 @@ static long sock_open(Proc *p, int type, Tcp *tcp, uint64_t flags) /* a socket a
     kfree(f), kfree(s);
     return r;
 }
+/* What a message says beside its data: from which address of ours it is to go, or by which card. */
+static long said_in(const Sock *s, const Msg *m, Ip *from, int *card)
+{
+    struct {
+        uint64_t len;
+        int32_t level, type;
+        uint8_t v[20];
+        uint32_t pad;
+    } c;
+    for (uint64_t at = 0; m->control && at + 16 <= m->controllen; at += UP(c.len, 8)) {
+        memset(&c, 0, sizeof c);
+        if (copy_in(&c, m->control + at, MIN(m->controllen - at, sizeof c))) return -EFAULT;
+        if (c.len < 16 || c.len > m->controllen - at) return -EINVAL;
+        uint32_t w[3];
+        memcpy(w, c.v, 12);
+        if (c.level == 0 && c.type == 8 && c.len >= 28) *card = (int)w[0], *from = ip4(swap32(w[1]));
+        if (c.level == 41 && c.type == 50 && c.len >= 36 && s->six) memcpy(card, c.v + 16, 4), *from = ip_on(ip_load(c.v), *card);
+    }
+    if (!ip_any(*from) && !s->early && net_to(*from) != 2) return -EINVAL;
+    return 0;
+}
 /* sendmsg and recvmsg: the same as sendto and recvfrom, with the address and the pieces of the buffer in a structure.
    They are one datagram; a stream takes or gives them in turn. */
 static long sock_msg(File *f, uint64_t umsg, uint64_t flags, bool send)
 {
     Sock *s = f->priv;
     Msg m;
-    Addr a = {0};
+    Ip to = 0, dst = 0, from = 0;
+    uint16_t port = 0;
     uint64_t v[2];
     long r, total = 0;
-    uint32_t dst = 0;
     bool cut = false;
+    int card = 0;
     if (copy_in(&m, umsg, sizeof m)) return -EFAULT;
-    if (send && m.name && (r = addr_in(&a, m.name, m.namelen))) return r;
+    if (send && s->type == DGRAM && (r = said_in(s, &m, &from, &card))) return r;
+    if (send && s->type == DGRAM && m.name) {
+        int was = s->wide; /* (the card may be told only here) */
+        if (card) s->wide = card;
+        r = addr_in(s, m.name, m.namelen, &to, &port, true), s->wide = was;
+        if (r) return r;
+    }
     if (s->type == DGRAM) {
         Where w;
         uint64_t room;
         if ((r = msg_in(umsg, &m, &w, &room))) return r;
-        if (send) return udp_tx(s, &w, room, addr_ip(&a), swap16(a.port));
+        if (send) return udp_tx(s, &w, room, to, port, from);
         r = udp_rx(s, &w, room, (f->flags & O_NONBLOCK) || (flags & MSG_DONTWAIT), flags | MSG_TRUNC, m.name, umsg + 8, &dst);
         if (r < 0) return r;
         cut = (uint64_t)r > room, total = cut && !(flags & MSG_TRUNC) ? (long)room : r;
     } else for (uint64_t i = 0; i < m.iovlen; i++) {
         if (copy_in(v, m.iov + 16 * i, 16)) return total ? total : -EFAULT;
-        r = send ? sock_tx(f, v[0], v[1], flags, addr_ip(&a), swap16(a.port)) : sock_rx(f, v[0], v[1], flags | MSG_TRUNC | (total && !(flags & MSG_WAITALL) ? MSG_DONTWAIT : 0), m.name, umsg + 8, (uint64_t)total);
+        r = send ? sock_tx(f, v[0], v[1], flags, 0, 0) : sock_rx(f, v[0], v[1], flags | MSG_TRUNC | (total && !(flags & MSG_WAITALL) ? MSG_DONTWAIT : 0), m.name, umsg + 8, (uint64_t)total);
         if (r < 0 && !total) return r;
         if (r < 0) break;
         total += r;
@@ -272,21 +373,58 @@ static long sock_msg(File *f, uint64_t umsg, uint64_t flags, bool send)
         struct {
             uint64_t len;
             int32_t level, type;
-            uint32_t index, spec, to, pad;
-        } c = {28, 0, 8 /* IP_PKTINFO */, 0, swap32(dst), swap32(dst), 0};
+            union {
+                uint32_t at[3]; /* the card, our address there, where it was sent */
+                struct {
+                    uint8_t to[16];
+                    uint32_t card;
+                } six;
+            };
+            uint32_t pad;
+        } c = {0};
         NetAddr at;
-        bool where = s->says_where && dst && m.control && m.controllen >= sizeof c;
-        for (int i = 0; where && net_addr(i, &at); i++)
-            if (at.ip == dst || at.bcast == dst || (!c.index && at.card > 1)) c.index = (uint32_t)at.card; /* (for one to everybody everywhere: some card) */
-        if (dst >> 24 == 127) c.index = 1;
-        if (where && copy_out(m.control, &c, sizeof c)) return -EFAULT;
-        m.controllen = where ? sizeof c : 0, m.flags = cut ? MSG_TRUNC : 0;
+        bool six = s->says_where6, where = (six || (s->says_where && is4(dst))) && dst && m.control && m.controllen >= (six ? 36 : 28);
+        card = ip_self(dst) ? 1 : ip_card(dst);
+        for (int i = 0; where && !ip_self(dst) && !ip_card(dst) && net_addr(i, &at); i++)
+            if (at.ip == dst || at.bcast == dst || (!card && at.card > 1)) card = at.card; /* (for one to everybody everywhere: some card) */
+        if (six) c.len = 36, c.level = 41, c.type = 50 /* IPV6_PKTINFO */, ip_store(c.six.to, ip_bare(dst)), c.six.card = (uint32_t)card;
+        else c.len = 28, c.type = 8 /* IP_PKTINFO */, c.at[0] = (uint32_t)card, c.at[1] = c.at[2] = swap32((uint32_t)dst);
+        uint64_t n = MIN(UP(c.len, 8), m.controllen);
+        if (where && copy_out(m.control, &c, n)) return -EFAULT;
+        m.controllen = where ? n : 0, m.flags = cut ? MSG_TRUNC : 0;
         if (copy_out(umsg + 40, &m.controllen, 8) || copy_out(umsg + 48, &m.flags, 4)) return -EFAULT;
     }
     return total;
 }
 
 bool sock_is(File *f) { return f->ops == &sock_ops || f->ops == &local_ops || netlink_is(f) || packet_is(f); }
+static long option6(Sock *s, uint64_t opt, uint64_t uval, uint64_t ulen) /* setsockopt's, level IPPROTO_IPV6; one that is not known does nothing */
+{
+    int v = 0;
+    if (opt == 20 || opt == 21) return joined_set(&s->joined, opt, uval, ulen, s->wide ? s->wide : s->card);
+    if (ulen >= 4 && copy_in(&v, uval, 4)) return -EFAULT;
+    bool known = opt == 26 || opt == 16 || opt == 17 || opt == 18 || opt == 49 || opt == 78;
+    if (known && ulen < 4) return -EINVAL;
+    NetIf i;
+    switch (opt) {
+    case 26: /* V6ONLY */
+        if (s->tcp ? tcp_bound(s->tcp) : s->port) return -EINVAL;
+        s->only = v;
+        if (s->tcp) tcp_only(s->tcp, v);
+        break;
+    case 16: case 18: /* UNICAST_HOPS, MULTICAST_HOPS */
+        if (v < -1 || v > 255) return -EINVAL;
+        *(opt == 16 ? &s->ttl : &s->ttl_wide) = (uint8_t)(v < 0 ? opt == 16 ? 64 : 1 : v);
+        break;
+    case 17: /* MULTICAST_IF */
+        if (v && !net_if(v, &i)) return -ENODEV;
+        s->wide = v;
+        break;
+    case 49: s->says_where6 = v; break; /* RECVPKTINFO */
+    case 78: s->early = v; break; /* FREEBIND */
+    }
+    return 0;
+}
 bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
 {
     if (nr == 307) { /* sendmmsg: several messages, until one does not go */
@@ -312,11 +450,12 @@ bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
     if (!(nr >= 41 && nr <= 55) && nr != 288) return false;
     if (nr == 41) { /* socket */
         int type = (int)(a[1] & 0xf);
-        *r = a[0] == AF_UNIX ? local_open(p, a[1]) : a[0] == 16 /* AF_NETLINK */ ? netlink_open(p, a[1], a[2]) : a[0] == 17 /* AF_PACKET */ || (a[0] == AF_INET && (type == 3 || (type == DGRAM && a[2] == 1))) ? packet_open(p, a[0], a[1], a[2]) : a[0] != AF_INET ? -EAFNOSUPPORT : (type != STREAM && type != DGRAM) || (a[2] && a[2] != (type == STREAM ? 6 : 17)) ? -EPROTONOSUPPORT : sock_open(p, type, nullptr, a[1]);
+        bool six = a[0] == AF_INET6;
+        *r = a[0] == AF_UNIX ? local_open(p, a[1]) : a[0] == 16 /* AF_NETLINK */ ? netlink_open(p, a[1], a[2]) : a[0] == 17 /* AF_PACKET */ || ((a[0] == AF_INET || six) && (type == 3 || (type == DGRAM && a[2] == (six ? 58 : 1)))) ? packet_open(p, a[0], a[1], a[2]) : a[0] != AF_INET && !six ? -EAFNOSUPPORT : (type != STREAM && type != DGRAM) || (a[2] && a[2] != (type == STREAM ? 6 : 17)) ? -EPROTONOSUPPORT : sock_open(p, type, six, nullptr, a[1]);
         return true;
     }
     if (nr == 53) { /* socketpair */
-        *r = a[0] == AF_UNIX ? local_pair(p, a[1], a[3]) : a[0] == AF_INET ? -EOPNOTSUPP : -EAFNOSUPPORT;
+        *r = a[0] == AF_UNIX ? local_pair(p, a[1], a[3]) : a[0] == AF_INET || a[0] == AF_INET6 ? -EOPNOTSUPP : -EAFNOSUPPORT;
         return true;
     }
     File *f = fd_get(p, a[0]);
@@ -332,19 +471,22 @@ bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
     }
     Sock *s = f->priv;
     bool tcp = s->type == STREAM, nonblock = f->flags & O_NONBLOCK;
-    Addr ad = {0};
-    uint32_t lip = 0, rip = 0, len;
-    uint16_t lport = 0, rport = 0;
+    Ip ip = 0, lip = 0, rip = 0;
+    uint32_t len;
+    uint16_t port = 0, lport = 0, rport = 0;
     int v = 0;
     Tcp *c;
     switch (nr) {
     case 42: /* connect */
-        if ((*r = addr_in(&ad, a[1], a[2]))) break;
+        if (!tcp && a[2] >= 2 && !copy_in(&port, a[1], 2) && !port) *r = 0; /* AF_UNSPEC: not any more */
+        else if ((*r = addr_in(s, a[1], a[2], &ip, &port, !tcp))) break;
+        if (ip_any(ip) && port) ip = ip ? ip4(0x7f000001) : 1;
         if (tcp)
-            *r = tcp_connect(s->tcp, addr_ip(&ad), swap16(ad.port), nonblock);
-        else if (!(*r = s->port ? 0 : udp_bind(s, 0, 0))) {
+            *r = tcp_connect(s->tcp, ip, port, nonblock);
+        else if (ip && (!net_src(ip) || (s->only && is4(ip)) || (!ip_any(s->ip) && is4(s->ip) != is4(ip)))) *r = -ENETUNREACH; /* (who asks for a name's addresses finds out so which of them will do) */
+        else if (!(*r = s->port ? 0 : udp_bind(s, any(s), 0))) {
             uint64_t fl = spin_lock(&s->lock);
-            s->rip = addr_ip(&ad), s->rport = swap16(ad.port);
+            s->rip = ip, s->rport = port;
             spin_unlock(&s->lock, fl);
         }
         break;
@@ -355,11 +497,11 @@ bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
         }
         if (!(c = tcp_accept(s->tcp, nonblock, r))) break;
         tcp_names(c, &lip, &lport, &rip, &rport);
-        if ((*r = sock_open(p, STREAM, c, nr == 288 ? a[3] : 0)) >= 0 && addr_out(a[1], a[2], rip, rport)) *r = -EFAULT; /* (the socket stays: it was accepted) */
+        if ((*r = sock_open(p, STREAM, s->six, c, nr == 288 ? a[3] : 0)) >= 0 && inet_out(family(s), a[1], a[2], rip, rport)) *r = -EFAULT; /* (the socket stays: it was accepted) */
         break;
     case 44: /* sendto */
-        if (a[4] && (*r = addr_in(&ad, a[4], a[5]))) break;
-        *r = sock_tx(f, a[1], a[2], a[3], addr_ip(&ad), swap16(ad.port));
+        if (a[4] && !tcp && (*r = addr_in(s, a[4], a[5], &ip, &port, true))) break;
+        *r = sock_tx(f, a[1], a[2], a[3], ip, port);
         break;
     case 45: *r = sock_rx(f, a[1], a[2], a[3], a[4], a[5], 0); break; /* recvfrom */
     case 46: *r = sock_msg(f, a[1], a[2], true); break;
@@ -369,16 +511,16 @@ bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
         *r = 0;
         break;
     case 49: /* bind */
-        if ((*r = addr_in(&ad, a[1], a[2]))) break;
-        *r = ad.port && swap16(ad.port) < 1024 && !can(CAP_NET_BIND_SERVICE) ? -EACCES : tcp ? tcp_bind(s->tcp, addr_ip(&ad), swap16(ad.port), s->early) : addr_ip(&ad) && !s->early && !net_to(addr_ip(&ad)) && addr_ip(&ad) >> 28 != 14 ? -EADDRNOTAVAIL : udp_bind(s, addr_ip(&ad), swap16(ad.port));
+        if ((*r = addr_in(s, a[1], a[2], &ip, &port, false))) break;
+        *r = port && port < 1024 && !can(CAP_NET_BIND_SERVICE) ? -EACCES : s->only && is4(ip) ? -EINVAL : tcp ? tcp_bind(s->tcp, ip, port, s->early) : !ip_any(ip) && !s->early && !net_to(ip) && !ip_wide(ip) ? -EADDRNOTAVAIL : udp_bind(s, ip, port);
         break;
     case 50: *r = tcp ? tcp_listen(s->tcp, (int)a[1]) : -EOPNOTSUPP; break;
     case 51: case 52: /* getsockname, getpeername */
         if (tcp)
             tcp_names(s->tcp, &lip, &lport, &rip, &rport);
         else
-            lip = s->ip ? s->ip : s->rip ? net_src(s->rip) : 0, lport = s->port, rip = s->rip, rport = s->rport;
-        *r = nr == 52 && !rport ? -ENOTCONN : addr_out(a[1], a[2], nr == 51 ? lip : rip, nr == 51 ? lport : rport);
+            lip = !ip_any(s->ip) ? s->ip : s->rip ? net_src(s->rip) : s->ip, lport = s->port, rip = s->rip, rport = s->rport;
+        *r = nr == 52 && !rport ? -ENOTCONN : inet_out(family(s), a[1], a[2], nr == 51 ? lip : rip, nr == 51 ? lport : rport);
         break;
     case 54: /* setsockopt: whatever it was, as far as anybody can tell it was done */
         *r = 0;
@@ -387,7 +529,11 @@ bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
         if (a[1] == 1 && a[2] == 25) { /* BINDTODEVICE: there has to be such a card */
             char name[16] = {0};
             *r = copy_in(name, a[3], MIN(a[4], 15)) ? -EFAULT : *name && !net_named(name) ? -ENODEV : 0;
+            if (!*r) s->card = *name ? net_named(name) : 0;
         }
+        if (a[1] == 1 && a[2] == 62 && a[4] >= 4 && !(*r = copy_in(&v, a[3], 4) ? -EFAULT : 0)) s->card = v; /* BINDTOIFINDEX */
+        if (a[1] == 0 && (a[2] == 2 || a[2] == 33) && a[4] && !(*r = copy_in(&v, a[3], MIN(a[4], 4)) ? -EFAULT : v < -1 || v > 255 || (!v && a[2] == 2) ? -EINVAL : 0)) *(a[2] == 2 ? &s->ttl : &s->ttl_wide) = (uint8_t)(v < 0 ? a[2] == 2 ? 64 : 1 : v); /* IP_TTL, IP_MULTICAST_TTL */
+        if (a[1] == 41) *r = s->six ? option6(s, a[2], a[3], a[4]) : -ENOPROTOOPT;
         if (a[1] == 0 && a[2] == 8 && !tcp && a[4] >= 4 && !(*r = copy_in(&v, a[3], 4) ? -EFAULT : 0)) s->says_where = v; /* IP_PKTINFO */
         break;
     case 55: /* getsockopt: the error a connection ended with (read once) and the socket's kind are real; the rest are 0 */
@@ -396,10 +542,16 @@ bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
         if (a[1] == 1 && (a[2] == 2 || a[2] == 15)) v = s->shares;
         if (a[1] == 1 && (a[2] == 7 || a[2] == 8)) v = tcp ? 1 * MiB : UDP_QUEUE;
         if (a[1] == 1 && a[2] == 38) v = tcp ? 6 : 17;
-        if (a[1] == 1 && a[2] == 39) v = AF_INET;
-        if (a[1] == 0 && a[2] == 2) v = 64;
+        if (a[1] == 1 && a[2] == 39) v = family(s);
+        if (a[1] == 0 && a[2] == 2) v = s->ttl;
+        if (a[1] == 0 && a[2] == 33) v = s->ttl_wide;
+        if (a[1] == 41 && !s->six) {
+            *r = -ENOPROTOOPT;
+            break;
+        }
+        if (a[1] == 41) v = a[2] == 26 ? s->only : a[2] == 16 ? s->ttl : a[2] == 18 ? s->ttl_wide : a[2] == 17 ? s->wide : a[2] == 19 ? 1 : a[2] == 49 ? s->says_where6 : a[2] == 78 ? s->early : 0;
         if (a[1] == 0 && a[2] == 15) v = s->early;
-        if (a[1] == 0 && a[2] == 14) { /* IP_MTU, on the way to its other end */
+        if ((a[1] == 0 && a[2] == 14) || (a[1] == 41 && a[2] == 24)) { /* IP_MTU, on the way to its other end */
             if (tcp) tcp_names(s->tcp, &lip, &lport, &rip, &rport);
             else rip = s->rip;
             v = (int)net_mtu(rip);

@@ -24,9 +24,9 @@ enum {
     SEEN = 1, DRIVER = 2, READY = 4, AGREED = 8, BROKEN = 0x40, FAILED = 0x80,
     /* a network card's own */
     NET_MAC = 0, NET_LINK = 6, NET_MTU = 10, NET_SPEED = 12,
-    F_SUM = 0, F_SUM_IN = 1, F_CUT_IN = 7, F_CUT = 11, F_MERGE = 15, /* checksums and cutting, by the device and, "in", by us; a frame in several buffers */
+    F_SUM = 0, F_SUM_IN = 1, F_CUT_IN = 7, F_CUT6_IN = 8, F_CUT = 11, F_CUT6 = 12, F_MERGE = 15, /* checksums and cutting, by the device and, "in", by us; a frame in several buffers */
     F_MTU = 3, F_MAC = 5, F_LINK = 16, F_VERSION_1 = 32, F_IOMMU = 33, F_ORDER = 36, F_SPEED = 63,
-    TO_SUM = 1, SUM_SEEN = 2, CUT_TCP4 = 1, /* a Head's flags, and its `cut` */
+    TO_SUM = 1, SUM_SEEN = 2, CUT_TCP4 = 1, CUT_TCP6 = 4, /* a Head's flags, and its `cut` */
     LONGER = 1, TO_WRITE = 2,        /* a descriptor: the frame goes on in the one that `next` says; the device writes there */
     QUIET = 1,                       /* in what we hand over: no interrupts, please; in what comes back: no need to tell me */
     NBUF = 256, SIZE = 2048, HEAD = 12, NONE = 0xffff,
@@ -143,7 +143,7 @@ static int virtio_send(Nic *nic, const Piece *p, int np, const Rest *rest, bool 
     if (len <= (rest && rest->mss ? WHOLE : 1514) && (HEAD + len + SIZE - 1) / SIZE <= n->nfree) {
         uint16_t first = n->free[--n->nfree], id = first;
         uint8_t *b = q->buf + (size_t)id * SIZE;
-        Head h = rest ? (Head){TO_SUM, rest->mss ? CUT_TCP4 : 0, rest->head, rest->mss, rest->at, rest->sum, 0} : (Head){};
+        Head h = rest ? (Head){TO_SUM, !rest->mss ? 0 : rest->at == 54 ? CUT_TCP6 : CUT_TCP4 /* (a longer head before it) */, rest->head, rest->mss, rest->at, rest->sum, 0} : (Head){};
         memcpy(b, &h, HEAD);
         size_t used = HEAD;
         for (int i = 0; i < np; i++)
@@ -317,11 +317,13 @@ static const char *attach(Virtio *n) /* what is wrong with it, or null */
     for (uint32_t i = 0; i < 2; i++) w32(n, FEATURES_SEL, i), n->features |= (uint64_t)r32(n, FEATURES) << 32 * i;
     uint32_t mtu = has(n, F_MTU) && n->net_len >= NET_MTU + 2 ? *(volatile uint16_t *)(n->net + NET_MTU) : 1500;
     const char *offload = cmdline_get("offload");
-    if (offload && !strcmp(offload, "off")) n->features &= ~(BIT(F_SUM) | BIT(F_SUM_IN) | BIT(F_CUT) | BIT(F_CUT_IN) | BIT(F_MERGE));
+    if (offload && !strcmp(offload, "off")) n->features &= ~(BIT(F_SUM) | BIT(F_SUM_IN) | BIT(F_CUT) | BIT(F_CUT_IN) | BIT(F_CUT6) | BIT(F_CUT6_IN) | BIT(F_MERGE));
     if (!has(n, F_SUM)) n->features &= ~BIT(F_CUT);
     if (!has(n, F_SUM_IN) || !has(n, F_MERGE)) n->features &= ~BIT(F_CUT_IN);
+    if (!has(n, F_CUT)) n->features &= ~BIT(F_CUT6);
+    if (!has(n, F_CUT_IN)) n->features &= ~BIT(F_CUT6_IN);
     if (!has(n, F_CUT_IN)) n->features &= ~BIT(F_MERGE); /* (no other frame needs more than one buffer) */
-    n->features &= BIT(F_SUM) | BIT(F_SUM_IN) | BIT(F_CUT) | BIT(F_CUT_IN) | BIT(F_MERGE) |
+    n->features &= BIT(F_SUM) | BIT(F_SUM_IN) | BIT(F_CUT) | BIT(F_CUT_IN) | BIT(F_CUT6) | BIT(F_CUT6_IN) | BIT(F_MERGE) |
                    BIT(F_MAC) | BIT(F_LINK) | BIT(F_VERSION_1) | BIT(F_IOMMU) | BIT(F_ORDER) | (n->net_len >= NET_SPEED + 4 ? BIT(F_SPEED) : 0);
     if (!has(n, F_VERSION_1)) return "it is of the kind before version 1";
     for (uint32_t i = 0; i < 2; i++) w32(n, ACCEPT_SEL, i), w32(n, ACCEPT, (uint32_t)(n->features >> 32 * i));
@@ -346,7 +348,7 @@ static const char *attach(Virtio *n) /* what is wrong with it, or null */
     static_assert(PARTS * SIZE <= PAGE << 5);
     if (has(n, F_MERGE) && !whole) return "there is no memory for it";
     if (whole) n->whole = P2V(whole);
-    n->nic.sums = has(n, F_SUM), n->nic.most = has(n, F_CUT) ? MOST : 0;
+    n->nic.sums = has(n, F_SUM), n->nic.most = has(n, F_CUT) ? MOST : 0, n->nic.six = has(n, F_CUT6) || !has(n, F_CUT);
     for (; n->nfree < n->out.size; n->nfree++) n->free[n->nfree] = n->nfree;
     w8(n, STATUS, SEEN | DRIVER | AGREED | READY);
     uint64_t f = spin_lock(&n->in.lock);

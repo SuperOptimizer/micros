@@ -54,7 +54,7 @@ c_binaries(
     name = "programs",
     cc = HOSTCC,
     srcs = glob(["tests/glibc/*.c"]),
-    inputs = ["tests/glibc/lacks.h", "include/vfio.h"],
+    inputs = ["tests/glibc/lacks.h", "tests/glibc/six.h", "include/vfio.h"],
     out_dir = P + "programs",
     copts = ["-static", "-O2", "-Wall", "-Wextra"],
     linkopts = ["-lm", "-pthread"],
@@ -134,6 +134,8 @@ test(name = "usbtest", cmd = ["sh", "tests/usb.sh", B], data = [":image"] + HELP
 test(name = "keyboardtest", cmd = ["python3", "tests/keyboard.py", B], data = [":image"] + HELP, env = MACHINE, cache = False)
 # the terminals on the screen: typed at, and read from pictures of it
 test(name = "screentest", cmd = ["python3", "tests/screens.py", B], data = [":image"] + HELP, env = MACHINE, cache = False)
+# IPv6 on a wire, with a router and two machines made of frames at the other end
+test(name = "sixtest", cmd = ["python3", "tests/six.py", B], data = [":image"] + HELP, env = MACHINE, cache = False)
 # devices for programs: QEMU's teaching device and others, driven by tests/glibc/vfio.c
 test(name = "vfiotest", cmd = ["sh", "tests/vfio.sh", B], data = [":image"] + HELP, env = MACHINE, cache = False)
 # the power goes, hundreds of times, while a volume is written to

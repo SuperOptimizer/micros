@@ -28,7 +28,7 @@ typedef struct {
     uint32_t seq, port;
 } Head;
 enum { ERROR = 2, DONE = 3, NEWLINK = 16, DELLINK, GETLINK, SETLINK, NEWADDR, DELADDR, GETADDR, NEWROUTE = 24, DELROUTE, GETROUTE, NEWNEIGH = 28, GETNEIGH = 30, NEWRULE = 32, GETRULE = 34, F_MULTI = 2, F_ACK = 4, F_DUMP = 0x300,
-       G_LINK = 1, G_ADDR = 1 << 4, G_ROUTE = 1 << 6, PART = 4000 /* of a long list, at a time: what a small buffer holds */ };
+       G_LINK = 1, G_ADDR = 1 << 4, G_ROUTE = 1 << 6, G_ADDR6 = 1 << 8, G_ROUTE6 = 1 << 10, INET = 2, INET6 = 10, PART = 4000 /* of a long list, at a time: what a small buffer holds */ };
 typedef struct {
     uint8_t *t;
     size_t n, cap, msg; /* msg: where the message begins that is being written */
@@ -65,13 +65,23 @@ static void hand(Out *o, size_t room) /* what is written goes to who asked, if t
     else o->cap = 0;
 }
 static uint32_t swap(uint32_t v) { return v << 24 | (v & 0xff00) << 8 | (v >> 8 & 0xff00) | v >> 24; }
-static uint8_t bits(uint32_t mask)
+static uint8_t bits(Ip mask, bool four) /* of those that an address of that kind has */
 {
     uint8_t n = 0;
-    for (; mask; mask <<= 1) n++;
-    return n;
+    for (; mask >> 127; mask <<= 1) n++;
+    return four ? n - 96 : n;
 }
-static uint32_t mask_of(uint8_t bits) { return bits ? ~0u << (32 - MIN(bits, 32)) : 0; }
+static Ip mask_of(unsigned bits, bool four)
+{
+    bits += four ? 96 : 0;
+    return bits ? ~(Ip)0 << (128 - MIN(bits, 128)) : 0;
+}
+static void attr_ip(Out *o, uint16_t type, Ip a)
+{
+    uint8_t six[16];
+    if (is4(a)) attr32(o, type, swap((uint32_t)a));
+    else ip_store(six, ip_bare(a)), attr(o, type, six, 16);
+}
 static void say_link(Out *o, const Head *re, uint16_t flags, const NetIf *n)
 {
     struct {
@@ -94,20 +104,27 @@ static void say_link(Out *o, const Head *re, uint16_t flags, const NetIf *n)
     if (!n->loop) attr(o, 54, n->mac, 6);                    /* PERM_ADDRESS */
     uint64_t count[24] = {n->count[NET_INS], n->count[NET_OUTS], n->count[NET_IN], n->count[NET_OUT]};
     attr(o, 23, count, sizeof count);                        /* STATS64 */
+    struct {
+        uint16_t len, family, len1, flags, value[2], len2, mode;
+        uint8_t is, pad[3];
+    } six = {20, INET6, 8, 1, {0}, 5, 8, (uint8_t)net_knob6(n->index, K6_GEN), {0}}; /* AF_SPEC: IFLA_INET6_FLAGS, how it makes its own address */
+    attr(o, 26, &six, sizeof six);
     end(o);
 }
 static void say_addr(Out *o, const Head *re, uint16_t type, uint16_t flags, const NetAddr *a)
 {
+    bool four = is4(a->ip);
+    uint32_t was = (uint32_t)((now_ns() - a->since) / 1000000000), at = (uint32_t)(a->since / 10000000), is = a->flags | (a->preferred != ~0u && was >= a->preferred ? 0x20 /* DEPRECATED */ : 0);
     struct {
         uint8_t family, bits, flags, scope;
         uint32_t index;
-    } b = {2, bits(a->mask), (uint8_t)a->flags, a->scope, (uint32_t)a->card};
-    uint32_t was = (uint32_t)((now_ns() - a->since) / 1000000000), at = (uint32_t)(a->since / 10000000);
+    } b = {four ? INET : INET6, bits(a->mask, four), (uint8_t)is, a->scope, (uint32_t)a->card};
     begin(o, type, flags, re, &b, sizeof b);
-    attr32(o, 1, swap(a->ip)), attr32(o, 2, swap(a->ip));
-    if (a->bcast) attr32(o, 4, swap(a->bcast));
-    if (*a->label) attr(o, 3, a->label, strlen(a->label) + 1);
-    attr32(o, 8, a->flags);
+    attr_ip(o, 1, a->ip);
+    if (four) attr_ip(o, 2, a->ip);
+    if (a->bcast) attr_ip(o, 4, a->bcast);
+    if (*a->label && four) attr(o, 3, a->label, strlen(a->label) + 1);
+    attr32(o, 8, is);
     if (a->proto) attr(o, 11, &a->proto, 1);
     if (a->metric) attr32(o, 9, a->metric);
     attr(o, 6, (uint32_t[4]){a->preferred == ~0u ? ~0u : a->preferred - MIN(was, a->preferred), a->valid == ~0u ? ~0u : a->valid - MIN(was, a->valid), at, at}, 16); /* CACHEINFO */
@@ -115,17 +132,23 @@ static void say_addr(Out *o, const Head *re, uint16_t type, uint16_t flags, cons
 }
 static void say_route(Out *o, const Head *re, uint16_t type, uint16_t flags, const NetRoute *r)
 {
+    bool four = is4(r->dst);
     struct {
         uint8_t family, dst, src, tos, table, protocol, scope, type;
         uint32_t flags;
-    } b = {.family = 2, .dst = bits(r->mask), .table = (uint8_t)(r->table < 256 ? r->table : 252), .protocol = r->proto, .scope = r->scope, .type = r->type, .flags = r->flags};
+    } b = {.family = four ? INET : INET6, .dst = bits(r->mask, four), .table = (uint8_t)(r->table < 256 ? r->table : 252), .protocol = r->proto, .scope = r->scope, .type = r->type, .flags = r->flags};
     begin(o, type, flags, re, &b, sizeof b);
     attr32(o, 15, r->table);
-    if (r->mask) attr32(o, 1, swap(r->dst));
+    if (b.dst) attr_ip(o, 1, r->dst);
     if (r->metric) attr32(o, 6, r->metric);
-    if (r->gw) attr32(o, 5, swap(r->gw));
-    if (r->src) attr32(o, 7, swap(r->src));
+    if (r->gw) attr_ip(o, 5, r->gw);
+    if (r->src) attr_ip(o, 7, r->src);
     if (r->type == 1) attr32(o, 4, (uint32_t)r->card);
+    if (!four) {
+        uint64_t t = now_ns();
+        attr(o, 12, (uint32_t[8]){0, 0, r->until > t ? (uint32_t)MIN((r->until - t) / 10000000, 0x7fffffff) : 0}, 32); /* CACHEINFO: how long yet, in hundredths */
+        attr(o, 20, &r->pref, 1);
+    }
     end(o);
 }
 static const uint8_t *attr_of(const uint8_t *m, size_t len, size_t at, uint16_t type, size_t *n)
@@ -141,7 +164,12 @@ static uint32_t word_of(const uint8_t *m, size_t len, size_t at, uint16_t type, 
     if (p && n >= 4) memcpy(&without, p, 4);
     return without;
 }
-static uint32_t ip_of(const uint8_t *m, size_t len, size_t at, uint16_t type) { return swap(word_of(m, len, at, type, 0)); }
+static Ip ip_of(const uint8_t *m, size_t len, size_t at, uint16_t type, bool four, int card) /* 0: it is not said, or not one of that kind */
+{
+    size_t n;
+    const uint8_t *p = attr_of(m, len, at, type, &n);
+    return !p || n != (four ? 4 : 16) ? 0 : four ? ip4((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]) : ip_on(ip_load(p), card);
+}
 static bool name_of(const uint8_t *m, size_t len, size_t at, uint16_t type, char to[16])
 {
     size_t n;
@@ -175,6 +203,9 @@ static long ask_link(Out *o, const uint8_t *m, const Head *h) /* about one card,
     const uint8_t *mac = attr_of(m, h->len, AT, 1, &n);
     if (mac && (n != 6 || memcmp(mac, i.mac, 6))) return -EOPNOTSUPP;
     if (word_of(m, h->len, AT, 10, 0)) return -EOPNOTSUPP; /* MASTER */
+    size_t l, l6;
+    const uint8_t *spec = attr_of(m, h->len, AT, 26, &l), *six = spec ? attr_of(spec, l, 0, INET6, &l6) : nullptr, *mode = six ? attr_of(six, l6, 0, 8, &n) : nullptr; /* AF_SPEC, ADDR_GEN_MODE */
+    if (mode && n && (*mode > 1 || net_knob6_set(index, K6_GEN, *mode))) return -EOPNOTSUPP;
     uint32_t change = b.change ? b.change : b.flags ? ~0u : 0;
     return net_if_set(index, b.index > 0 && named ? name : nullptr, change & 1 ? (int)(b.flags & 1) : -1, word_of(m, h->len, AT, 4, 0));
 }
@@ -190,12 +221,13 @@ static long set_addr(const uint8_t *m, const Head *h)
     if (!can(CAP_NET_ADMIN)) return -EPERM;
     if (h->len < AT) return -EINVAL;
     memcpy(&b, m + sizeof *h, sizeof b);
-    if (b.family != 2) return b.family == 10 ? -EOPNOTSUPP : -EINVAL;
-    if (b.bits > 32) return -EINVAL;
+    bool four = b.family == INET;
+    if ((!four && b.family != INET6) || b.bits > (four ? 32 : 128)) return -EINVAL;
     if (!net_if(b.index, &i)) return -ENODEV;
-    NetAddr a = {.ip = ip_of(m, h->len, AT, 2), .mask = mask_of(b.bits), .bcast = ip_of(m, h->len, AT, 4), .metric = word_of(m, h->len, AT, 9, 0), .flags = word_of(m, h->len, AT, 8, b.flags),
+    NetAddr a = {.ip = ip_of(m, h->len, AT, 2, four, b.index), .mask = mask_of(b.bits, four), .bcast = four ? ip_of(m, h->len, AT, 4, true, 0) : 0, .metric = word_of(m, h->len, AT, 9, 0), .flags = word_of(m, h->len, AT, 8, b.flags),
                  .valid = ~0u, .preferred = ~0u, .card = b.index, .scope = b.scope};
-    uint32_t peer = ip_of(m, h->len, AT, 1);
+    Ip peer = ip_of(m, h->len, AT, 1, four, b.index);
+    if (!four) a.scope = ip_local(peer ? peer : a.ip) ? 253 : 0;
     if (!a.ip) a.ip = peer;
     if (h->type == DELADDR) return net_addr_drop(a.card, a.ip, a.mask);
     if (peer && peer != a.ip) return -EOPNOTSUPP; /* the two ends of a line */
@@ -204,7 +236,8 @@ static long set_addr(const uint8_t *m, const Head *h)
     if (time) memcpy(&a.preferred, time, 4), memcpy(&a.valid, time + 4, 4);
     if (proto) a.proto = *proto;
     a.flags = a.valid == ~0u ? a.flags | 0x80 : a.flags & ~0x80u; /* PERMANENT */
-    return net_addr_set(&a, h->flags);
+    if (!a.ip || (!four && is4(a.ip))) return -EINVAL;
+    return net_addr_set(&a, h->flags & 0xf00);
 }
 static bool route_in(const uint8_t *m, const Head *h, NetRoute *r)
 {
@@ -216,15 +249,24 @@ static bool route_in(const uint8_t *m, const Head *h, NetRoute *r)
     size_t n;
     if (h->len < AT) return false;
     memcpy(&b, m + sizeof *h, sizeof b);
-    if (b.family != 2 || b.dst > 32) return false;
-    *r = (NetRoute){.dst = ip_of(m, h->len, AT, 1), .mask = mask_of(b.dst), .gw = ip_of(m, h->len, AT, 5), .src = ip_of(m, h->len, AT, 7), .metric = word_of(m, h->len, AT, 6, 0),
-                    .table = word_of(m, h->len, AT, 15, b.table), .card = (int)word_of(m, h->len, AT, 4, 0), .proto = b.protocol, .scope = b.scope, .type = b.type, .flags = (uint8_t)(b.flags & 4)};
+    bool four = b.family == INET;
+    if ((!four && b.family != INET6) || b.dst > (four ? 32 : 128)) return false;
+    int card = (int)word_of(m, h->len, AT, 4, 0);
+    *r = (NetRoute){.dst = ip_of(m, h->len, AT, 1, four, card), .mask = mask_of(b.dst, four), .gw = ip_of(m, h->len, AT, 5, four, card), .src = ip_of(m, h->len, AT, 7, four, card), .metric = word_of(m, h->len, AT, 6, 0),
+                    .table = word_of(m, h->len, AT, 15, b.table), .card = card, .proto = b.protocol, .scope = b.scope, .type = b.type, .flags = (uint8_t)(b.flags & 4)};
+    if (four && !r->dst) r->dst = ip4(0); /* all of its kind */
+    if (ip_any(r->gw)) r->gw = 0;
+    if (ip_any(r->src)) r->src = 0;
+    const uint8_t *pref = attr_of(m, h->len, AT, 20, &n);
+    if (pref && n) r->pref = *pref & 3;
+    uint32_t secs = word_of(m, h->len, AT, 23, 0); /* EXPIRES */
+    if (secs && secs != ~0u && !four) r->until = now_ns() + secs * 1000000000ull;
     const uint8_t *hop = attr_of(m, h->len, AT, 9, &n); /* MULTIPATH: a list of ways, of which one can be had */
     if (hop && n >= 8) {
         uint16_t l;
         memcpy(&l, hop, 2);
         if (l < 8 || l != n) return false;
-        memcpy(&r->card, hop + 4, 4), r->gw = ip_of(hop, l, 8, 5), r->flags |= hop[2] & 4;
+        memcpy(&r->card, hop + 4, 4), r->gw = ip_of(hop, l, 8, 5, four, r->card), r->flags |= hop[2] & 4;
     }
     return true;
 }
@@ -233,52 +275,58 @@ static long ask_route(Out *o, const uint8_t *m, const Head *h)
     NetRoute r;
     NetWay w;
     if (h->type != GETROUTE && !can(CAP_NET_ADMIN)) return -EPERM;
-    if (!route_in(m, h, &r)) return h->len > sizeof *h && m[sizeof *h] == 2 ? -EINVAL : -EOPNOTSUPP;
+    if (!route_in(m, h, &r)) return h->len > sizeof *h && (m[sizeof *h] == INET || m[sizeof *h] == INET6) ? -EINVAL : -EOPNOTSUPP;
     if (h->type == NEWROUTE) return net_route_set(r, h->flags);
     if (h->type == DELROUTE) return net_route_drop(&r);
     if (!net_way(r.dst, &w) || !w.src) return -ENETUNREACH; /* how one gets there */
-    r = (NetRoute){.dst = r.dst, .mask = ~0u, .gw = w.hop == r.dst ? 0 : w.hop, .src = w.src, .table = w.nic ? 254 : 255, .card = w.card, .type = 1};
-    begin(o, NEWROUTE, 0, h, &(uint8_t[12]){2, 32, 0, 0, (uint8_t)r.table, 0, 0, w.all ? 3 : w.nic ? 1 : 2}, 12);
-    attr32(o, 15, r.table), attr32(o, 1, swap(r.dst));
-    if (r.gw) attr32(o, 5, swap(r.gw));
-    attr32(o, 4, (uint32_t)w.card), attr32(o, 7, swap(w.src));
+    bool four = is4(r.dst);
+    r = (NetRoute){.dst = r.dst, .mask = ~(Ip)0, .gw = w.hop == r.dst ? 0 : w.hop, .src = w.src, .table = w.nic ? 254 : 255, .card = w.card, .type = 1};
+    begin(o, NEWROUTE, 0, h, &(uint8_t[12]){four ? INET : INET6, four ? 32 : 128, 0, 0, (uint8_t)r.table, 0, 0, w.all ? 3 : ip_wide(r.dst) ? 5 : w.nic ? 1 : 2}, 12);
+    attr32(o, 15, r.table), attr_ip(o, 1, r.dst);
+    if (r.gw) attr_ip(o, 5, r.gw);
+    attr32(o, 4, (uint32_t)w.card), attr_ip(o, 7, w.src);
     end(o);
     return 0;
 }
 static void dump(Out *o, const uint8_t *m, const Head *h)
 {
     uint8_t family = h->len > sizeof *h ? m[sizeof *h] : 0;
-    bool four = !family || family == 2;
+    bool four = !family || family == INET, six = !family || family == INET6;
     NetIf n;
     NetAddr a;
     NetRoute r;
     enum { ROOM = 600 };
     if (h->type == GETLINK)
         for (int i = 1; net_if(i, &n); i++) hand(o, ROOM), say_link(o, h, F_MULTI, &n);
-    if (h->type == GETADDR && four)
-        for (int i = 0; net_addr(i, &a); i++) hand(o, ROOM), say_addr(o, h, NEWADDR, F_MULTI, &a);
-    if (h->type == GETROUTE && four)
-        for (int i = 0; net_route(i, &r); i++) hand(o, ROOM), say_route(o, h, NEWROUTE, F_MULTI, &r);
-    if (h->type == GETRULE && four)
-        for (uint8_t i = 0; i < 3; i++) { /* the tables that are asked, in their order */
-            hand(o, ROOM), begin(o, NEWRULE, F_MULTI, h, &(uint8_t[12]){2, 0, 0, 0, (uint8_t)(255 - i), 0, 0, 1}, 12);
+    if (h->type == GETADDR)
+        for (int i = 0; net_addr(i, &a); i++)
+            if (is4(a.ip) ? four : six) hand(o, ROOM), say_addr(o, h, NEWADDR, F_MULTI, &a);
+    if (h->type == GETROUTE)
+        for (int i = 0; net_route(i, &r); i++)
+            if (is4(r.dst) ? four : six) hand(o, ROOM), say_route(o, h, NEWROUTE, F_MULTI, &r);
+    if (h->type == GETRULE)
+        for (uint8_t k = 0, i; k < 5; k++) { /* the tables that are asked, in their order: three for IPv4, two for IPv6 */
+            if (k < 3 ? !four : !six) continue;
+            i = k % 3;
+            hand(o, ROOM), begin(o, NEWRULE, F_MULTI, h, &(uint8_t[12]){k < 3 ? INET : INET6, 0, 0, 0, (uint8_t)(255 - i), 0, 0, 1}, 12);
             attr32(o, 15, 255u - i);
             if (i) attr32(o, 6, i == 1 ? 32766 : 32767);
             attr32(o, 14, ~0u), attr(o, 21, &(uint8_t){2}, 1);
             end(o);
         }
-    if (h->type == GETNEIGH && four) {
-        uint32_t ip;
+    if (h->type == GETNEIGH) {
+        Ip ip;
         uint8_t mac[6];
         int card;
         for (int i = 0; arp_list(i, &ip, mac, &card); i++) {
+            if (is4(ip) ? !four : !six) continue;
             struct {
                 uint8_t family, pad[3];
                 int32_t index;
                 uint16_t state;
                 uint8_t flags, type;
-            } b = {.family = 2, .index = card, .state = 2 /* reachable */, .type = 1};
-            hand(o, ROOM), begin(o, NEWNEIGH, F_MULTI, h, &b, sizeof b), attr32(o, 1, swap(ip)), attr(o, 2, mac, 6), end(o);
+            } b = {.family = is4(ip) ? INET : INET6, .index = card, .state = 2 /* reachable */, .type = 1};
+            hand(o, ROOM), begin(o, NEWNEIGH, F_MULTI, h, &b, sizeof b), attr_ip(o, 1, ip), attr(o, 2, mac, 6), end(o);
         }
     }
     hand(o, ROOM);
@@ -320,6 +368,7 @@ static void diag_one(void *arg, const void *t, size_t n, const char *path, const
         if (*at == '@') *at = 0;
         attr(d->o, 0, at, l + (*at != 0));
     }
+    if (n != 16 && s->six) attr(d->o, 11, &(uint8_t){s->only}, 1); /* INET_DIAG_SKV6ONLY */
     if (n == 16) attr(d->o, 4, (uint32_t[2]){s->in, s->out}, 8); /* (one within the machine: UNIX_DIAG_RQLEN) */
     end(d->o);
 }
@@ -402,13 +451,13 @@ void netlink_addr(bool gone, const NetAddr *a)
 {
     uint8_t t[256];
     Out o = {.t = t, .cap = sizeof t};
-    say_addr(&o, &(Head){0}, gone ? DELADDR : NEWADDR, 0, a), tell(G_ADDR, &o);
+    say_addr(&o, &(Head){0}, gone ? DELADDR : NEWADDR, 0, a), tell(is4(a->ip) ? G_ADDR : G_ADDR6, &o);
 }
 void netlink_route(bool gone, const NetRoute *r)
 {
     uint8_t t[256];
     Out o = {.t = t, .cap = sizeof t};
-    say_route(&o, &(Head){0}, gone ? DELROUTE : NEWROUTE, 0, r), tell(G_ROUTE, &o);
+    say_route(&o, &(Head){0}, gone ? DELROUTE : NEWROUTE, 0, r), tell(is4(r->dst) ? G_ROUTE : G_ROUTE6, &o);
 }
 
 static bool taken(int protocol, uint32_t port) /* socks held */

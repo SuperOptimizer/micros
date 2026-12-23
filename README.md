@@ -19,6 +19,7 @@ that nwc and mega need.
     microbuild test :usbtest        # QEMU started from such an image, as a machine would be
     microbuild test :keyboardtest   # a USB keyboard, typed on, pulled out and put in again, behind hubs
     microbuild test :screentest     # the terminals on the screen, typed at, and read from pictures of it
+    microbuild test :sixtest        # IPv6 on a wire, with a router and two machines at the other end (as root over a TAP device, too)
     microbuild test :vfiotest       # devices driven by programs: QEMU's teaching device and four others
     microbuild test -j 1            # those four, one after another
     MICROC=../microc MICROBUILD=../microbuild microbuild test //tests:tools   # as root: mcc, microbuild and git at work here, against Linux
@@ -161,22 +162,26 @@ real machine" is how to try, and what it will and will not do to the machine.
 - **Terminal:** the serial port (`/dev/console`, and `/dev/ttyS0`), input by interrupt, with the line discipline programs expect through termios: a line
   at a time with editing and echo, or key by key; ^C and ^\ signal the foreground process group.
 - **Network:** drivers for the Realtek RTL8126 (5 Gb/s) and for `virtio-net`, the card of a virtual machine (QEMU, KVM; the form of
-  version 1 and later, over PCI), and over either Ethernet, ARP, IPv4, ICMP echo both ways, UDP
+  version 1 and later, over PCI), and over either Ethernet, ARP, IPv4, IPv6, ICMP echo both ways, UDP
   and TCP; the loopback address, which needs no card. An address from the command line (`ip=192.0.2.5/24
   gw=192.0.2.1`) or, with none given, by DHCP, renewed at half its time. **Names** are looked up by programs, as on Linux: whom to
   ask is in `/etc/resolv.conf`, which leads to `/proc/net/pnp`, and that says what DHCP named or the command line
   (`dns=192.0.2.1,192.0.2.2`), unless the initrd brings a file of its own. With a volume as `/` (`root=`) the network is left to the programs on it, unless
   `ip=` is given (`ip=dhcp` for DHCP by the kernel), too. **Set up by programs,** as on Linux: addresses (some for a time only), routes with metrics, cards' names, up and
   down, by netlink or `ioctl`, several cards at once (`kernel/ifaces.c`); packets as they come and go with a BPF filter (`AF_PACKET`), raw IP and echo sockets
-  (`kernel/packet.c`); `/proc/net` and `sock_diag`, for `ss` and `ip`. There is no IPv6, no fragments (over the loopback address a datagram may have all of its 65507 bytes) and nothing joins a
-  multicast group. **The console over the network**
+  (`kernel/packet.c`); `/proc/net` and `sock_diag`, for `ss` and `ip`. There are no fragments (over the loopback address a datagram may have all of its 65507 bytes), and nothing joins a
+  group of IPv4's. **IPv6** (`kernel/ndp.c`): a card in use has a link-local address, asks for a router, and makes itself an address of each network that the router
+  names (SLAAC; from the card's number, with no temporary ones), with routes, the MTU and, for `/proc/net/pnp`, whom to ask for names; an address is tried for a second before
+  it is used, and not used if another machine has it. Groups are joined and switches told (MLDv2); a router that says "too big" is believed, for IPv4 as well. `/proc/sys/net/ipv6` has
+  Linux's settings, of which `disable_ipv6`, `accept_ra` and a few others do something, and systemd-networkd sees to all of it itself. Redirects are not followed.
+  **The console over the network**
   (`netcon=ADDRESS`): everything the console says goes to that machine by UDP, from the first line of the boot, and
   what it sends back is typed at the terminal; a panic's report is pushed out before the machine stops, and the last
   lines before the power goes. `ping=ADDRESS` sends four echo requests and logs what came of them. A card whose
   interrupt goes missing is noticed within a tenth of a second and looked at by the clock from then on.
   **Offload:** a virtual machine's card, where the host can (QEMU over a TAP device can), does TCP's checksums and cuts up to 64 KiB at a time
   into segments, and hands us as much in one piece; `offload=off` does without. The RTL8126 is asked to only with `offload=on`.
-- **Sockets:** Linux's calls for IPv4 datagrams and streams: socket, bind, listen, accept, connect (waiting or not),
+- **Sockets:** Linux's calls for datagrams and streams over IPv4 and IPv6 (one socket for both, unless `IPV6_V6ONLY` says otherwise): socket, bind, listen, accept, connect (waiting or not),
   send and receive in their several forms, shutdown, the names of both ends, poll, and read, write, dup and close as
   for any file. TCP keeps what comes ahead of its turn and says so (selective acknowledgement), sends again just what
   is lost, several holes in one round trip where the other side does the same, and after a silence by the clock, which
@@ -251,7 +256,7 @@ though firmware wants one of those: the loader is linked like any other program,
 
 Not there yet: choosing a thread's processor
 (`sched_setaffinity` is accepted and ignored),
-IPv6, memory that a forked child has without its contents (`MADV_WIPEONFORK` is accepted and ignored), changing the partitions
+fragments of datagrams, groups of IPv4's, memory that a forked child has without its contents (`MADV_WIPEONFORK` is accepted and ignored), changing the partitions
 of a disk that has a volume mounted. What is not under a volume's name is gone at reboot.
 System calls return through `iretq`; the `sysretq` fast path is not written.
 
@@ -401,7 +406,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/entry.S       kernel entry, interrupt stubs, context switch; tramp.S: where the other processors start
     kernel/*.c           main, cpu, trap, apic, time, smp, sched; pmm, vm, kmalloc; acpi, pci, nvme; uart, fbcon, printk;
                          power (off, restart, the button), iommu, vfio (devices for programs), report (what the machine is; the pager)
-    kernel/net.c         Ethernet, ARP, IPv4, ICMP, UDP, DHCP and the console over UDP; rtl8126.c, virtio.c: the cards
+    kernel/net.c         Ethernet, ARP, IP, ICMP, UDP, DHCP and the console over UDP; ndp.c: IPv6's neighbours, routers and ICMP; rtl8126.c, virtio.c: the cards
     kernel/ifaces.c      cards, addresses, routes; packet.c: packets for programs; netstat.c: /proc/net; sysdev.c: devices in /sys
     kernel/tcp.c         TCP; sock.c: sockets, as Linux's calls see it and UDP
     kernel/local.c       sockets within the machine; netlink.c: those to the kernel

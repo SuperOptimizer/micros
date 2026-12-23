@@ -521,6 +521,44 @@ void usb_shutdown(void);
 
 void nvme_shutdown(void); /* the controllers told that the power is about to go */
 
+/* An address: IPv6's 128 bits as a number, the first byte highest; IPv4's as IPv6 writes them (::ffff:a.b.c.d), which nobody sends as IPv6. 0: none, or
+   any; ip4(0): any of IPv4's. One that means something only at one card (link-local: fe80::/10, ff02::/16) has the card's number in its second 16 bits,
+   which are 0 on the wire and for programs. So one number is all that is asked of whom it is, whoever asks. */
+typedef unsigned __int128 Ip;
+static inline Ip ip4(uint32_t a) { return (Ip)0xffff << 32 | a; }
+static inline Ip ip_mask4(uint32_t m) { return ~(Ip)0 << 32 | m; }
+static inline bool is4(Ip a) { return a >> 32 == 0xffff; }
+static inline bool ip_any(Ip a) { return !a || a == ip4(0); }
+static inline bool ip_local(Ip a)
+{
+    uint32_t top = (uint32_t)(a >> 112);
+    return (top & 0xffc0) == 0xfe80 || (top & 0xff0f) == 0xff02 || (top & 0xff0f) == 0xff01;
+}
+static inline int ip_card(Ip a) { return ip_local(a) ? (int)(a >> 96 & 0xffff) : 0; }
+static inline Ip ip_bare(Ip a) { return ip_local(a) ? a & ~((Ip)0xffff << 96) : a; }
+static inline Ip ip_on(Ip a, int card) { return ip_local(a) ? ip_bare(a) | (Ip)(uint16_t)card << 96 : a; }
+static inline bool ip_wide(Ip a) { return is4(a) ? (uint32_t)a >> 28 == 14 : a >> 120 == 0xff; } /* to many: multicast */
+static inline bool ip_self(Ip a) { return is4(a) ? (uint32_t)a >> 24 == 127 : a == 1; }          /* this machine, with or without a card */
+static inline bool ip_takes(Ip bound, bool six /* only IPv6 */, Ip at) { return bound == at || (is4(at) ? bound == ip4(0) || (!bound && !six) : !bound); } /* one bound there has what comes to `at` */
+static inline bool ip_clash(Ip a, bool asix, Ip b, bool bsix) /* they cannot both be bound to one port */
+{
+    int fa = a ? is4(a) ? 1 : 2 : asix ? 2 : 3, fb = b ? is4(b) ? 1 : 2 : bsix ? 2 : 3;
+    return (fa & fb) && (a == b || ip_any(a) || ip_any(b));
+}
+static inline Ip ip_load(const uint8_t *p) /* as on the wire */
+{
+    uint64_t v[2];
+    memcpy(v, p, 16);
+    return (Ip)__builtin_bswap64(v[0]) << 64 | __builtin_bswap64(v[1]);
+}
+static inline void ip_store(uint8_t *p, Ip a)
+{
+    uint64_t v[2] = {__builtin_bswap64((uint64_t)(a >> 64)), __builtin_bswap64((uint64_t)a)};
+    memcpy(p, v, 16);
+}
+enum { IP_TEXT = 48 };
+const char *ip_text(char to[IP_TEXT], Ip a);
+
 /* net.c: the network, and the cards driven so far: rtl8126.c; virtio.c, a virtual machine's */
 typedef struct {
     const void *p;
@@ -536,6 +574,7 @@ typedef struct Nic {
     bool up;       /* the link */
     uint32_t mbps;
     bool sums;     /* it does TCP's checksums, for frames of 60 bytes and more */
+    bool six;      /* that, and what follows, for IPv6 as well */
     uint32_t most; /* ... and cuts up as much data as this at a time; 0: it does not */
     int (*send)(struct Nic *n, const Piece *p, int np, const Rest *rest, bool more); /* a whole frame without its check sequence, from anywhere: 0, or -1 if it could not go.
                                                                   rest: null if the frame is done;
@@ -550,11 +589,11 @@ typedef struct Nic {
     char ifname[16]; /* what programs call it */
     int index;
     bool on; /* it is to be used */
-    uint32_t mtu;
+    uint32_t mtu, mtu6; /* mtu6: what a router said, for IPv6; 0: nothing */
     uint64_t count[4]; /* bytes and frames that came and went, with their heads: NET_IN... Each is changed by one processor at a time */
 } Nic;
-typedef void (*UdpFn)(void *arg, uint32_t src, uint16_t sport, const uint8_t *data, size_t len, uint32_t dst); /* in an interrupt. data null: what was sent there was refused */
-/* ifaces.c: the cards by number (1: the machine itself), addresses and routes. Addresses are numbers, the first byte highest */
+typedef void (*UdpFn)(void *arg, Ip src, uint16_t sport, const uint8_t *data, size_t len, Ip dst); /* in an interrupt. data null: what was sent there was refused */
+/* ifaces.c: the cards by number (1: the machine itself), addresses and routes */
 enum { NET_MOST = 8, ADDR_NOROUTE = 0x200, NET_IN = 0, NET_INS, NET_OUT, NET_OUTS };
 void net_loop_count(uint64_t to[4]); /* what the machine sent itself; added to it */
 static inline void net_went(Nic *n, size_t bytes, const Rest *r) /* a frame has gone, or many that the card makes of one (its driver's lock held) */
@@ -571,28 +610,33 @@ typedef struct {
     uint64_t count[4];
     Nic *nic;
 } NetIf;
+enum { ADDR_NODAD = 2, ADDR_TAKEN = 8, ADDR_TENTATIVE = 0x40, ADDR_FOREVER = 0x80 };
 typedef struct {
-    uint32_t ip, mask, bcast /* or 0 */, metric, flags /* Linux's IFA_F_ */, valid, preferred /* seconds; ~0: for ever */;
-    uint64_t since;
+    Ip ip, mask, bcast /* or 0 */;
+    uint32_t metric, flags /* Linux's IFA_F_ */, valid, preferred /* seconds; ~0: for ever */;
+    uint64_t since, asked; /* asked: tentative: when the others were asked whether it is theirs; 0: not yet */
     int card;
     uint8_t scope, proto;
     char label[16];
 } NetAddr;
 typedef struct {
-    uint32_t dst, mask, gw, src, metric, table;
+    Ip dst, mask, gw, src;
+    uint32_t metric, table;
+    uint64_t until; /* 0: for ever */
     int card;
-    uint8_t proto, scope, type, flags;
+    uint8_t proto, scope, type, flags, pref /* among equals: 1 before 0 before 3 */;
 } NetRoute;
 typedef struct {
     Nic *nic; /* null: it stays here */
-    uint32_t hop, src; /* whom to give it to; from which address of ours, 0 if there is none */
+    Ip hop, src; /* whom to give it to; from which address of ours, 0 if there is none */
     int card;
     bool all; /* to everybody there */
 } NetWay;
-bool net_way(uint32_t dst, NetWay *w); /* false: none leads there. From anywhere, as are the next five */
-int net_to(uint32_t dst);
-uint32_t net_primary(void);
-uint32_t net_mtu(uint32_t dst);
+bool net_way(Ip dst, NetWay *w); /* false: none leads there. From anywhere, as are the next five */
+int net_to(Ip dst);
+uint32_t net_primary(void); /* of IPv4's */
+uint32_t net_mtu(Ip dst);
+void net_too_big(Ip dst, uint32_t mtu); /* a router on the way there said so */
 bool net_if(int index, NetIf *i);
 void net_stir(void);
 int net_named(const char *name);
@@ -600,11 +644,18 @@ uint32_t net_if_flags(const NetIf *i);
 bool net_addr(int i, NetAddr *a);
 bool net_route(int i, NetRoute *r);
 long net_addr_set(const NetAddr *a, uint32_t how); /* how: netlink's words, CREATE 0x400, EXCL 0x200, REPLACE 0x100. A thread; so are the rest */
-long net_addr_drop(int index, uint32_t ip, uint32_t mask);
+long net_addr_drop(int index, Ip ip, Ip mask);
+bool net_addr_taken(Ip ip); /* somebody else has it, a tentative one of ours; false: none is so. From anywhere */
+enum { ROUTE_SAME = 0x10000 }; /* net_route_set's how: another is replaced only if it leads the same way */
 long net_route_set(NetRoute r, uint32_t how);
 long net_route_drop(const NetRoute *r);
 long net_if_set(int index, const char *name, int on, uint32_t mtu);
 bool net_if_new(Nic *n);
+long net_join(Ip group, int card, bool in); /* what is sent to that group is for us, too, as often as it was said and not taken back */
+bool net_group(int i, Ip *group, int *card); /* the i-th; card: where it was said, for one that is not local */
+enum { K6_DISABLE, K6_ACCEPT_RA, K6_AUTOCONF, K6_GEN, K6_DAD, K6_ACCEPT_DAD, K6_MTU, K6_FORWARD, K6_DEFRTR, K6_PINFO, K6_RA_MTU, K6_ONLY /* bindv6only: of all */, K6_INERT /* and more */, K6_COUNT = K6_INERT + 12, K6_ALL = 0, K6_DEFAULT = NET_MOST + 2 };
+int net_knob6(int card /* or K6_ALL, K6_DEFAULT */, int which); /* /proc/sys/net/ipv6 */
+long net_knob6_set(int card, int which, int to);
 void net_ifs_init(void);
 void sys_net_named(int index, const char *was); /* sysdev.c: a card has another name */
 long net_ioctl(uint64_t cmd, uint64_t arg);
@@ -612,14 +663,26 @@ long net_ioctl(uint64_t cmd, uint64_t arg);
 void netlink_link(int index);
 void netlink_addr(bool gone, const NetAddr *a);
 void netlink_route(bool gone, const NetRoute *r);
-size_t arp_list(int i, uint32_t *ip, uint8_t mac[6], int *card); /* the i-th address that a card is known for; false: there is no more */
+size_t arp_list(int i, Ip *ip, uint8_t mac[6], int *card); /* the i-th address that a card is known for; false: there is no more */
 /* packet.c: programs that see frames, or whole datagrams, themselves */
 extern atomic_int packet_taps, packet_raws;
 void packet_frame(Nic *n, const uint8_t *f, size_t len, bool good, bool out); /* one has come, or is about to go */
 void packet_loop(const uint8_t *ip, size_t len);
-void packet_ip(uint32_t src, uint32_t dst, const uint8_t *ip, size_t len); /* a datagram for us */
+void packet_ip(Ip src, Ip dst, uint8_t proto, uint8_t ttl, const uint8_t *ip, size_t skip, size_t len); /* a datagram for us; its data after `skip` */
 int net_frame(Nic *n, const uint8_t *f, size_t len); /* a program's frame goes out: 0, or -1 */
-int net_proto(uint32_t src, uint32_t dst, uint8_t proto, uint8_t ttl, const void *data, size_t len); /* a program's datagram of another protocol: 0, or -1 */
+int net_proto(Ip src, Ip dst, uint8_t proto, uint8_t ttl, const void *data, size_t len); /* a program's datagram of another protocol: 0, or -1 */
+/* ndp.c: what IPv6 has in place of ARP and DHCP, and its ICMP */
+void icmp6_in(Ip src, Ip dst, uint8_t ttl, Nic *n, const uint8_t *mac, const uint8_t *m, size_t len, bool one); /* n, mac: where it came from, or null; one: it is to us alone */
+void ndp_ask(Nic *n, Ip src, Ip whose, const uint8_t *mac); /* whose address that is; mac: only to this one; src 0: whether anybody has it */
+void ndp_ready(int card); /* it has an address there: routers can be asked for */
+uint64_t ndp_work(uint64_t now); /* what waits for a thread, or its time; when there is more, or 0 */
+void ndp_member(int card, Ip group, bool in);
+Ip ndp_own(const Nic *n, Ip net); /* our address in a network of 64 bits */
+int net_via(Nic *n /* null: by the routes */, const uint8_t *mac, Ip src, Ip dst, uint8_t proto, uint8_t ttl, const uint8_t *data, size_t len); /* from anywhere */
+void net_learn(Nic *n, Ip ip, const uint8_t *mac, bool add);
+void net_refused(Ip src, uint16_t sport, Ip dst, uint16_t dport); /* UDP we sent from src found nobody */
+void net_dns6(const Ip *who, int n, uint64_t until);
+uint32_t net_pseudo(Ip src, Ip dst, uint8_t proto, size_t len); /* what a checksum covers besides: summed */
 extern int net_ncards;
 void net_init(void);
 size_t net_names(char *t, size_t cap);                  /* a process: who knows names, as /etc/resolv.conf says it; its length */
@@ -629,19 +692,19 @@ void net_rx(Nic *n, const uint8_t *frame, size_t len, bool good); /* ... and a f
 void net_rx_end(void);                                  /* ... and that was the last for now: on the same processor, no interrupts in between */
 size_t net_gather(uint8_t *to, size_t cap, const Piece *p, int np); /* the pieces, one after the other; how much it is, or 0 if it is more than cap */
 void net_link(Nic *n);                                  /* ... and its link went up or down */
-int udp_listen(uint32_t ip, uint16_t port, UdpFn fn, void *arg, bool share); /* datagrams to that port (0: one we choose) at that address (0: any of ours) go to fn; the port, or -1. share: others may have it too, who say the same */
+int udp_listen(Ip ip, uint16_t port, UdpFn fn, void *arg, bool share, bool six); /* datagrams to that port (0: one we choose) at that address (0: any of ours; six: of IPv6's) go to fn; the port, or -1. share: others may have it too, who say the same */
 void udp_unlisten(void *arg, uint16_t port); /* fn is not running any more on return */
 extern uint32_t net_loop_bad;                           /* n: of TCP's segments to ourselves one in n is lost, and one in n overtakes those waiting */
-uint32_t net_src(uint32_t dst);                         /* the address we would speak to dst from; 0: we have none */
-bool net_reach(uint32_t dst);                           /* a thread: true once it is known where datagrams to dst go */
-int ip_send(uint32_t src, uint32_t dst, const uint8_t *hdr, size_t hlen, const Piece *p, int np, uint32_t mss, bool more); /* a segment of TCP's, whose
+Ip net_src(Ip dst);                                     /* the address we would speak to dst from; 0: we have none */
+bool net_reach(Ip dst);                                 /* a thread: true once it is known where datagrams to dst go */
+int ip_send(Ip src, Ip dst, const uint8_t *hdr, size_t hlen, const Piece *p, int np, uint32_t mss, bool more); /* a segment of TCP's, whose
                                                            checksum is seen to, from anywhere, without waiting: 0, or -1. np: at most 2; more
                                                            data than mss, if net_most() allows it, goes as several; more: as a card's send, and ip_push() at the end */
-uint32_t net_most(uint32_t dst);                        /* so much data goes there in one ip_send, for the card to cut up; 0: a segment at a time */
+uint32_t net_most(Ip dst);                              /* so much data goes there in one ip_send, for the card to cut up; 0: a segment at a time */
 void ip_push(void);
 uint32_t net_sum(const uint8_t *p, size_t n, uint32_t s); /* the Internet checksum: summed, */
 uint16_t net_fold(uint32_t s);                          /* ... and folded and inverted */
-int udp_send(uint32_t src /* 0: the one we would use */, uint32_t dst, uint16_t sport, uint16_t dport, const void *data, size_t len, bool wait); /* wait: a thread, which may sleep
+int udp_send(Ip src /* any: the one we would use */, Ip dst, uint16_t sport, uint16_t dport, const void *data, size_t len, uint8_t ttl, bool wait); /* wait: a thread, which may sleep
                                                            until it is known whose the address is; 0, or -1 */
 void netcon_flush(void);                                /* the rest of the log to the network console, now */
 void rtl8126_init(void);
@@ -654,22 +717,27 @@ typedef struct {
 } TcpCounts;
 TcpCounts tcp_counts(void);
 void tcp_init(void);
-void tcp_in(uint32_t src, uint32_t dst, const uint8_t *seg, size_t len, bool good); /* a segment for us, in an interrupt; good: its checksum was looked at */
+void tcp_in(Ip src, Ip dst, const uint8_t *seg, size_t len, bool good); /* a segment for us, in an interrupt; good: its checksum was looked at */
 void tcp_in_end(void);                                            /* ... and no more for now, as net_rx_end */
-Tcp *tcp_new(void);
+void tcp_too_big(Ip lip, Ip rip, const uint8_t *seg, uint32_t mtu); /* a router on the way: the segment that begins so (8 bytes) did not go through */
+Tcp *tcp_new(bool six);
+bool tcp_bound(const Tcp *c);
+void tcp_only(Tcp *c, bool six); /* what listens at any address does so only for IPv6 */
 /* what there is to say of a socket */
 typedef struct {
     int type, state; /* state: Linux's number, a TCP connection's; 1: connected, 7: not, 10: it listens */
-    uint32_t lip, rip, in, out, uid; /* in, out: what waits to be read, and has not gone; of one that listens, connections: that wait, that may */
+    Ip lip, rip;
+    bool six, only; /* of IPv6's; and only for that */
+    uint32_t in, out, uid; /* in, out: what waits to be read, and has not gone; of one that listens, connections: that wait, that may */
     uint16_t lport, rport;
     uint64_t ino; /* its file's number; 0: no program has it any more */
     char path[110]; /* "@..." for one that is in no tree */
 } SockInfo;
 size_t tcp_list(SockInfo *to, size_t room), udp_list(SockInfo *to, size_t room), local_list(SockInfo *to, size_t room); /* all of them: how many there are, of which `room` are told */
 void tcp_owned(Tcp *c, uint64_t ino, uint32_t uid); /* whose it is; before anybody can hear of it, or it can go */
-long tcp_bind(Tcp *c, uint32_t ip, uint16_t port, bool early);
+long tcp_bind(Tcp *c, Ip ip, uint16_t port, bool early);
 long tcp_listen(Tcp *c, int backlog);
-long tcp_connect(Tcp *c, uint32_t ip, uint16_t port, bool nonblock);
+long tcp_connect(Tcp *c, Ip ip, uint16_t port, bool nonblock);
 Tcp *tcp_accept(Tcp *c, bool nonblock, long *err);
 enum { READ_NOWAIT = 1, READ_ALL = 2, READ_PEEK = 4 }; /* all: it waits for n bytes, not just for some; peek: what is read stays there */
 long tcp_read(Tcp *c, uint64_t ubuf, uint64_t n, unsigned how, uint64_t before); /* into the calling process's memory. before: how much the same call
@@ -679,7 +747,14 @@ void tcp_shutdown(Tcp *c);                                        /* nothing mor
 void tcp_close(Tcp *c);                                           /* the process is done with it; it ends by itself */
 uint32_t tcp_poll(Tcp *c, uint32_t stamp[2]);
 int tcp_error(Tcp *c);                                            /* what went wrong, once */
-void tcp_names(Tcp *c, uint32_t *lip, uint16_t *lport, uint32_t *rip, uint16_t *rport);
+void tcp_names(Tcp *c, Ip *lip, uint16_t *lport, Ip *rip, uint16_t *rport);
+typedef struct { /* the groups a socket is in: sock.c */
+    int n, card[8];
+    Ip ip[8];
+} Joined;
+long joined_set(Joined *j, uint64_t opt, uint64_t uval, uint64_t ulen, int card);
+void joined_end(Joined *j);
+long inet_in(int family, int card, uint64_t uaddr, uint64_t len, Ip *ip, uint16_t *port), inet_out(int family, uint64_t uaddr, uint64_t ulen, Ip ip, uint16_t port); /* struct sockaddr_in, sockaddr_in6 */
 bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r); /* false: not a call about sockets */
 
 /* initrd.c: the files the loader brought, a tar archive in memory */

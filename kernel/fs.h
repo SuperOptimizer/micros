@@ -141,6 +141,7 @@ typedef struct Lot { /* one, or of a stream some of it */
     File **file; /* that go with it */
     uint32_t nfile, len, at, fromlen; /* at: how much of it has been read; fromlen: bytes of its sender's address, after the others */
     uint32_t who[3];                  /* who sent it: process, user, group */
+    Ip to;                            /* packet.c: whom it was for */
     uint8_t data[];
 } Lot;
 typedef struct {
@@ -295,7 +296,8 @@ enum { /* Node.made */
     PID_PAGEMAP, SYS_BAR /* a device's memory: vfio.c */, NS_FILE,
     PROC_SELF, PROC_THREAD_SELF, PID_EXE, PID_CWD, PID_ROOT, PID_FD /* number `rdev` */, /* links */
     PID_NS, PID_NSS,
-    NET_TCP, NET_UDP, NET_UNIX, NET_DEV, NET_ROUTE, NET_ARP, NET_SOCKSTAT, /* netstat.c */
+    NET_TCP, NET_UDP, NET_UNIX, NET_DEV, NET_ROUTE, NET_ARP, NET_SOCKSTAT, NET_TCP6, NET_UDP6, NET_ADDR6, NET_ROUTE6, /* netstat.c */
+    NET_KNOB6 /* `rdev`: the card and which */,
     SYS_TEXT /* `link` */, SYS_UEVENT, SYS_NET, SYS_SEQNUM, SYS_VT, SYS_PCI, /* sysdev.c */
     CG_DIR, CG_PROCS, CG_THREADS, CG_CONTROLLERS, CG_CONTROL, CG_STAT, CG_MAX, CG_EVENTS, CG_TYPE, CG_KILL, /* cgroup.c */
     PROC_TOP, PROC_PID, PID_FDS, PID_FDINFOS, PID_TASKS, PID_TASK, /* directories */
@@ -303,6 +305,7 @@ enum { /* Node.made */
 char *proc_text(const Node *n, size_t *len);
 long proc_write(const Node *n, const char *t);
 void proc_fresh(Node *dir, const char *name, size_t len); /* (tree) a made directory has what it should have now: under that name, or, if that is null, all of it */
+extern Node *proc_conf6; /* /proc/sys/net/ipv6/conf, with a directory for every card (sysdev.c changes its name) */
 void proc_files_init(Node *(*make)(Node *dir, const char *name, uint32_t mode), Node *root);
 size_t files_list(int pid, int *v, size_t cap); /* (fs.c) the numbers a process has files under: how many, and as many of them as fit */
 
