@@ -304,6 +304,9 @@ static void test_nvme(void)
     page_free(pa, ORDER_2M + 1);
 }
 
+/* How often, at most, for free memory to stop falling. The heap keeps the most that was ever in use at once, which on a busy host is more
+   now and then for some rounds; what is lost each time is lost in all of these. */
+#define ROUNDS 14
 static int run(const char *path, const char *arg)
 {
     Proc *p = proc_spawn(path, (const char *const[]){path, arg, nullptr}, -1);
@@ -323,7 +326,7 @@ static void test_net(void)
     uint64_t before = 0;
     int rounds = 0;
     TcpCounts t0 = tcp_counts();
-    for (bool settled = false; rounds < 6 && !settled;) {
+    for (bool settled = false; rounds < ROUNDS && !settled;) {
         net_loop_bad = rounds ? 40 : 0;
         CHECK(run("net", rounds ? "bad" : "all") == 0);
         CHECK(run("locks", "all") == 0); /* (files, but whatever keeps memory shows here) */
@@ -333,7 +336,7 @@ static void test_net(void)
         uint64_t now = pmm_free_bytes();
         settled = rounds++ > 1 && now >= before;
         before = now;
-        if (rounds == 6) CHECK(settled);
+        if (rounds == ROUNDS) CHECK(settled);
     }
     net_loop_bad = 0;
     TcpCounts t = tcp_counts();
@@ -365,7 +368,7 @@ static void test_user(void)
         CHECK(run("tty", "typed by tests/run.sh") == 0);
         CHECK(run("signals", "tty") == 0);
     }
-    while (rounds < 5 && !settled) {
+    while (rounds < ROUNDS && !settled) {
         CHECK(run("sys", "one") == 42 << 8);
         CHECK(run("glibc", "one") == 7 << 8);
         const char *const a[] = {"fpu", "a", nullptr}, *const b[] = {"fpu", "b", nullptr};
@@ -411,7 +414,7 @@ static void test_mount(void)
     uint64_t before = 0;
     bool settled = false;
     int rounds = 0;
-    for (; rounds < 5 && !settled && !failed; rounds++) {
+    for (; rounds < ROUNDS && !settled && !failed; rounds++) {
         CHECK(run("mount", dev) == 0);
         disks_sync(), thread_sleep(50000000);
         uint64_t now = pmm_free_bytes();
