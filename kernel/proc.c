@@ -316,7 +316,7 @@ long proc_kill(Proc *from, long pid, int tid, int sig)
     if (sig < 0 || sig > 64) return -EINVAL;
     uint64_t f = spin_lock(&procs);
     for (Proc *p = all; p; p = p->next) {
-        if (pid > 0 ? p->pid != pid : pid == -1 ? p == from || p->pid == 1 : p->pgid != (pid ? -pid : from ? from->pgid : 0)) continue;
+        if (pid > 0 ? p->pid != pid : pid == -1 && from /* else it is the terminal, and the group is 1 */ ? p == from || p->pid == 1 : p->pgid != (pid ? -pid : from ? from->pgid : 0)) continue;
         if (p->exited) { /* a zombie is there to be asked about, and takes nothing */
             if (r == -ESRCH && !tid) r = 0;
             continue;

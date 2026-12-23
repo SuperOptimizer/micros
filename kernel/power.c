@@ -42,6 +42,7 @@ static bool s5(Sdt *t)
 
 static void stop_the_rest(void)
 {
+    usb_shutdown();
     nvme_shutdown();
     net_shutdown();
     irq_off();

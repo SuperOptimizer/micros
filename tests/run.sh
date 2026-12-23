@@ -41,7 +41,7 @@ said() { grep -aq "^$1" "$b/test.log"; }           # a program
 ksaid() { grep -aq "^\\[[ 0-9.]*\\] $1" "$b/test.log"; } # the kernel, which says when
 # What becomes free is trimmed at once this time, by a disk that takes 5 ms for it: what is written there next has to wait for that.
 boot test "test tty trim=0:5 $TEST_CMDLINE" 'tty: type a line' 'hello micros\n' 'tty: type keys' 'abc' 'signals: type ^C' '\003'
-grep -a -e '\] test' -e '^glibc' -e '^files' -e '^procs: [oF]' -e '^threads' -e '^signals: [oF]' -e '^net: [oF]' -e '^local: [oF]' -e '^tty: ok' -e 'panic' -e 'backtrace' -A6 "$b/test.log" |
+grep -a -e '\] test' -e '^glibc' -e '^files' -e '^procs: [oF]' -e '^threads' -e '^signals: [oF]' -e '^net: [oF]' -e '^local: [oF]' -e '^locks: [oF]' -e '^tty: ok' -e 'panic' -e 'backtrace' -A6 "$b/test.log" |
     grep -av '\] proc \|^sys: \|^--' | tail -n 40
 if [ "$status" -ne 1 ] || ! ksaid 'tests: all passed$' || ! ksaid 'test: nvme0n1 ok (the test disk: written and read back' || ! said 'glibc: hello from glibc, 2 arguments, PATH=/bin:/usr/bin, sum 2088960, sqrt 21097.456, ' ||
     ! said 'files: ok$' || ! said 'files: ok in /test$' || ! said 'disk: ok, left for the next start' || ! ksaid 'test: nvme1n1p1 ok (a volume' || ! ksaid 'test: nvme2n1 ok (mounted, unmounted' || ! said 'procs: ok$' || ! said 'threads: ok ' || ! said 'signals: ok$' || ! said 'net: ok$' || ! said 'tty: ok, a line and then the keys abc$'; then

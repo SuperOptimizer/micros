@@ -6,7 +6,7 @@
 #                   but for a micros volume labelled "test". test=disk: only the tests of such a volume
 #   mount=off       leave micros's own volumes alone; otherwise each is at /LABEL
 #   cache=MIB       memory for what is on them (an eighth of the machine's)
-#   pager=SECONDS   afterwards, show the whole boot log on the screen a page at a time, each for that long, for ever
+#   pager=SECONDS   afterwards, show the whole boot log on the screen a page at a time, each for that long, until a key is pressed
 #   scale=N         letters N times the font's 8 dots high (1 to 9), where the size chosen for the screen reads badly
 #   init=PROGRAM    run that program of /bin when the kernel is up
 #   poweroff        turn the machine off when all of the above is done (the pager never is)

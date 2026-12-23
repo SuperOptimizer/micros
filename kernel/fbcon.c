@@ -46,11 +46,12 @@ static uint32_t pitch, scale, cols, rows, cx, cy;
 static bool held; /* the pager has the screen: what the console says meanwhile is in the log, which the pager shows */
 static char cells[MAX_ROWS][MAX_COLS]; /* what is on the screen: scrolling repaints only the cells that change */
 
+static uint32_t *dots(uint32_t col, uint32_t row, uint32_t y) { return (uint32_t *)(fb + (uint64_t)(row * 8 * scale + y) * pitch) + col * 8 * scale; }
 static void draw(uint32_t col, uint32_t row, char ch)
 {
     const uint8_t *g = font[ch >= 32 && ch < 127 ? ch - 32 : 0];
     for (uint32_t y = 0; y < 8 * scale; y++) {
-        uint32_t *line = (uint32_t *)(fb + (uint64_t)(row * 8 * scale + y) * pitch) + col * 8 * scale;
+        uint32_t *line = dots(col, row, y);
         uint8_t bits = g[y / scale];
         for (uint32_t x = 0; x < 8 * scale; x++) line[x] = bits >> (x / scale) & 1 ? 0xd8d8d8 : 0; /* grey reads the same in BGRX and RGBX */
     }
@@ -83,12 +84,22 @@ void fbcon_init(void) { fbcon_scale(0); }
 uint32_t fbcon_cols(void) { return fb ? cols : 0; }
 uint32_t fbcon_rows(void) { return fb ? rows : 0; }
 static bool lost;
+static bool cursor, hidden; /* it is to be shown; a program does not want it */
+void fbcon_cursor(void) { cursor = true; }
+static void line_under(bool on)
+{
+    uint32_t col = MIN(cx, cols - 1);
+    if (!cursor) return;
+    draw(col, cy, cells[cy][col]);
+    for (uint32_t y = 7 * scale; on && !hidden && y < 8 * scale; y++)
+        for (uint32_t x = 0; x < 8 * scale; x++) dots(col, cy, y)[x] = 0xd8d8d8;
+}
 void fbcon_lose(void) { lost = true; }
 void fbcon_hold(bool on) { held = on; }
 static void emit(char c);
 void fbcon_putc(char c)
 {
-    if (fb && !held && !lost) emit(c);
+    if (fb && !held && !lost) line_under(false), emit(c), line_under(true);
 }
 /* A page of the pager's: the screen cleared, then this text from its top and that line under it. The screen is the
    pager's from then on (fbcon_hold). */
@@ -102,22 +113,75 @@ void fbcon_page(const char *s, size_t n, const char *foot, size_t fn)
     for (size_t i = 0; i < n; i++) emit(s[i]);
     for (size_t i = 0; i < fn; i++) emit(foot[i]);
 }
+static void scroll(uint32_t top, int by) /* the lines from top on, up (or down) by so many */
+{
+    int n = (int)rows, t = (int)top;
+    for (int i = 0; i < n - t; i++) {
+        int r = by > 0 ? t + i : n - 1 - i;
+        for (uint32_t col = 0; col < cols; col++) set(col, (uint32_t)r, r + by >= t && r + by < n ? cells[r + by][col] : ' ');
+    }
+}
+static void blank(uint32_t from, uint32_t to) /* counted along the lines */
+{
+    for (; from < to && from < rows * cols; from++) set(from % cols, from / cols, ' ');
+}
+/* What programs that edit a line or draw a screen say besides text: ESC [ numbers letter, of which the usual ones are done, and the rest (colours, for
+   one) is at least not shown. */
+static uint32_t esc, num[4], nnum; /* esc: 0, or 1 after ESC, 2 in the numbers, 3 where one character more belongs to it */
+static bool private;
+static void control(char c)
+{
+    uint32_t n = num[0] ? MIN(num[0], 1000) : 1, col = MIN(cx, cols - 1), here = cy * cols + col, all = rows * cols;
+    switch (c) {
+    case 'A': cy -= MIN(n, cy), cx = col; break;
+    case 'B': cy = MIN(cy + n, rows - 1), cx = col; break;
+    case 'C': cx = MIN(col + n, cols - 1); break;
+    case 'D': cx = col - MIN(n, col); break;
+    case 'G': cx = MIN(n, cols) - 1; break;
+    case 'd': cy = MIN(n, rows) - 1; break;
+    case 'H': case 'f': cy = MIN(n, rows) - 1, cx = MIN(num[1] ? num[1] : 1, cols) - 1; break;
+    case 'J': blank(num[0] ? 0 : here, num[0] == 1 ? here + 1 : all); break;
+    case 'K': blank(num[0] ? cy * cols : here, num[0] == 1 ? here + 1 : (cy + 1) * cols); break;
+    case 'L': scroll(cy, -(int)MIN(n, rows)); break;
+    case 'M': scroll(cy, (int)MIN(n, rows)); break;
+    case 'P':
+        for (uint32_t i = col; i < cols; i++) set(i, cy, i + n < cols ? cells[cy][i + n] : ' ');
+        break;
+    case '@':
+        for (uint32_t i = cols; i-- > col;) set(i, cy, i >= col + n ? cells[cy][i - n] : ' ');
+        break;
+    case 'h': case 'l':
+        if (private && num[0] == 25) hidden = c == 'l';
+        break;
+    default: break;
+    }
+}
 static void emit(char c)
 {
-    if (c == '\n') {
+    if (c == 0x1b) {
+        esc = 1;
+    } else if (esc == 1) {
+        esc = c == '[' ? 2 : c == '(' || c == ')' ? 3 : 0;
+        memset(num, 0, sizeof num), nnum = 0, private = false;
+    } else if (esc == 3) {
+        esc = 0;
+    } else if (esc == 2 && c >= ' ') {
+        if (c >= '0' && c <= '9') num[nnum] = MIN(num[nnum], 1000) * 10 + (uint32_t)(c - '0');
+        else if (c == ';') nnum = MIN(nnum + 1, countof(num) - 1);
+        else if (c >= '<' && c <= '?') private = true;
+        else if (c >= '@') esc = 0, control(c);
+    } else if (c == '\n') {
         cx = 0, cy++;
     } else if (c == '\r') {
         cx = 0;
+    } else if (c == '\b') {
+        cx = MIN(cx, cols - 1), cx -= cx > 0;
     } else if (c == '\t') {
-        cx = (cx + 8) & ~7u;
-    } else {
-        set(cx++, cy, c);
+        cx = MIN((cx + 8) & ~7u, cols - 1);
+    } else if (c >= ' ' || c < 0) {
+        if (cx >= cols) cx = 0, cy++; /* a full line ends when there is more */
+        if (cy < rows) set(cx++, cy, c);
+        else scroll(0, 1), cy = rows - 1, set(cx++, cy, c);
     }
-    if (cx >= cols) cx = 0, cy++;
-    if (cy >= rows) {
-        for (uint32_t r = 0; r + 1 < rows; r++)
-            for (uint32_t col = 0; col < cols; col++) set(col, r, cells[r + 1][col]);
-        for (uint32_t col = 0; col < cols; col++) set(col, rows - 1, ' ');
-        cy = rows - 1;
-    }
+    if (cy >= rows) scroll(0, 1), cy = rows - 1;
 }

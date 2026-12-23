@@ -16,6 +16,7 @@ that nwc and mega need.
     microbuild test :crashtest      # the power goes, well over a thousand times, while a volume is written to
     microbuild :usb                 # build/micros.img: what goes on a USB stick to start a real machine (see "On a real machine")
     microbuild test :usbtest        # QEMU started from such an image, as a machine would be
+    microbuild test :keyboardtest   # a USB keyboard, typed on, pulled out and put in again, behind hubs
     microbuild test :vfiotest       # devices driven by programs: QEMU's teaching device and four others
     microbuild test -j 1            # those four, one after another
     MICROC=../microc MICROBUILD=../microbuild microbuild test //tests:tools   # as root: mcc, microbuild and git at work here, against Linux
@@ -63,6 +64,11 @@ real machine" is how to try, and what it will and will not do to the machine.
   interrupts or one MSI as eventfds, a reset; `/sys/bus/pci/devices` to find it by and `/proc/self/pagemap` to tell it where memory is. It has to be asked for on the command line, as
   such a program can do anything to the machine: `vfio` for every device the kernel has no driver for, `vfio=1af4:1044,...` to take some from the kernel as well.
   `gpu` (`user/gpu.c`) finds NVIDIA's cards that way and asks them what they are. See "A GPU in a virtual machine".
+- **Locks on files:** `flock`, and `fcntl`'s on parts of a file, by process and by open file (`F_OFD_SETLK`), with waiting, `EDEADLK`, and
+  what Linux takes away when a file is closed.
+- **Keyboards:** on any xHCI controller, directly or behind hubs, put in and pulled out at any time; the layout is the American one. What is
+  typed goes to the terminal, as what comes over the serial port does. Without a serial port the screen is that terminal: with a cursor, its real size,
+  and what programs that edit a line or draw a screen need of a VT100, in one colour. The first key ends `pager=`.
 - **NVMe:** every namespace of every controller; reads and writes by interrupt, any number of blocks, a large
   request as many commands at once. Each processor has a queue of its own, where the drive has enough. A command
   that is never answered fails after half a minute, a lost interrupt costs a second, and the drives are told before the power goes.
@@ -204,8 +210,8 @@ though firmware wants one of those: the loader is linked like any other program,
 Not there yet: stopping and continuing a process (^Z does nothing), moving a thread to another processor
 (`sched_setaffinity` is accepted and ignored), an epoll inside an epoll,
 IPv6, datagrams and names outside the tree for sockets within the machine, the rest of `/proc` (so `ps`
-has nothing to show), `flock`, `msync`, memory that a forked child is not to have (`MADV_DONTFORK` is accepted and ignored), executables that need a dynamic linker, a keyboard; writable shared mappings of
-files on a volume, locks on files, devices on a volume, a volume mounted on a directory of another or only for reading, changing the partitions
+has nothing to show), `msync`, memory that a forked child is not to have (`MADV_DONTFORK` is accepted and ignored), executables that need a dynamic linker; writable shared mappings of
+files on a volume, devices on a volume, a volume mounted on a directory of another or only for reading, changing the partitions
 of a disk that has a volume mounted. What is not under a volume's name is gone at reboot.
 System calls return through `iretq`; the `sysretq` fast path is not written.
 
@@ -246,7 +252,8 @@ The first shows the console from the first line of the boot and types what is ty
 (`init=/bin/sh` and a busybox in the initrd make that a shell); `ping MACHINE` from anywhere is answered. This is the
 part that has only ever run against an emulated card: see below for what to expect of it.
 
-What it cannot do there yet: there is no keyboard driver. That is "Next".
+With a USB keyboard and `init=/bin/sh` (a busybox in the initrd) the machine is its own terminal. The driver takes every xHCI controller unless the
+command line leaves it to programs (`vfio=VENDOR:DEVICE`).
 
 ## A GPU in a virtual machine
 The first card that micros meets will be one that a Linux host passes to a virtual machine. The host has to have its I/O MMU on
@@ -286,6 +293,11 @@ tests on all 32 processors, leaves the two drives that are not its test disk as 
 by the value it read out of the DSDT; the power button and the restart work. That is the shape of the machine, not
 the machine: the same tables with real firmware and real silicon behind them are still to come. Its drives are of the kind without memory
 of their own, and there each has some of ours; no real drive has had any yet, and what that gains in speed is not known.
+
+The keyboard driver has met QEMU's controllers, hub and keyboard only. That hub is a slow one (USB 1.1): a slow keyboard behind a fast hub, which is what
+most hubs and docks are, needs the hub to translate, and that is written and has not run. Nor have: firmware that holds on to the controller, an
+endpoint that stops with an error, a controller with 64-byte contexts or that wants memory for itself (scratchpads), or one that fails, after
+which there is no keyboard until the next start.
 
 The network card of the first machine is the least certain part. (A virtual machine's is described in the open, and QEMU's own has been driven,
 by itself and against this machine's Linux: `microbuild test //tests:virtio`. Not KVM's in the host's kernel, nor any hoster's; and one that
@@ -358,6 +370,8 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/mfs.c         volumes: the log, free blocks, mounting; cache.c: files' contents on them; part.c: disks and partitions, also as files in /dev
     user/gpu.c           which GPU is there; include/vfio.h: how a program opens a device; tests/glibc/vfio.c, tests/vfio.sh: devices to try that on
     user/vol.c           volumes from within, for people; tests/glibc/mount.c: what they are put through
+    kernel/locks.c       locks on files
+    kernel/xhci.c        the USB controller; usb.c: hubs and keyboards; tests/keyboard.py types on one
     kernel/epoll.c       epoll and eventfd; tty.c: the terminal
     kernel/test.c        the self tests; tests/run.sh runs them; tools/mkdisk.py makes their disk
     tools/mfs.py         volumes from Linux; tests/crash.py: the power cuts (tests/glibc/crash.c is what is interrupted)
@@ -396,11 +410,11 @@ requeue is written and not tested: the C library the tests are linked against do
 
 ## Next
 The first machine is an AMD Zen 5 desktop: 32 threads, three NVMe drives, a Realtek RTL8126 for the network, NVIDIA
-GPUs, xHCI controllers with no keyboard on them, a serial header. So, in order:
+GPUs, xHCI controllers, a serial header. So, in order:
 1. A first start there from the USB stick, and whatever its report and its failures say.
 2. Network, the rest of it: the card on the real machine, and whether it does checksums and segments well enough to be
    asked to always; TCP at speed, what is left of it (a queue per processor, no copy at all on the way out); TLS 1.3 for our tools.
 3. Storage at speed on the real drives: measured there, and what that shows.
 4. GPUs: `gpu` in a virtual machine with a card; then what stands in for NVIDIA's kernel driver, for nvrm to speak to; and for micros on the machine itself, AMD's I/O MMU,
    so that a card reaches the memory of its program only.
-5. xHCI and a keyboard; the power button by interrupt.
+5. The keyboard there; the power button by interrupt.

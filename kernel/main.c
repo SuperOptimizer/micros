@@ -67,6 +67,7 @@ static void init(void *)
     tty_init();
     proc_init();
     if (testing) run_tests();
+    usb_init(); /* (the tests count memory) */
     kprintf("micros: up, %lu MiB free\n", pmm_free_bytes() / MiB);
     report();
     const char *prog = cmdline_get("init"); /* init=PROGRAM: what to run, a path or a name in /bin; `exit`: leave the emulator when it ends */

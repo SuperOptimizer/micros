@@ -95,6 +95,7 @@ void fbcon_putc(char c);
 uint32_t fbcon_cols(void); /* 0: no screen */
 uint32_t fbcon_rows(void);
 void fbcon_lose(void);     /* the screen's memory is about to be somebody else's: nothing is ever written there again */
+void fbcon_cursor(void);   /* somebody types: where they are is to be seen */
 void fbcon_hold(bool on);  /* on: the console's output no longer goes to the screen (it still goes to the log) */
 void fbcon_page(const char *s, size_t n, const char *foot, size_t fn);
 size_t klog_read(size_t off, char *buf, size_t n); /* the console's output since boot, from off: how much was copied */
@@ -162,6 +163,7 @@ uint64_t page_zalloc(unsigned order);
 void page_free(uint64_t pa, unsigned order);
 uint64_t pmm_free_bytes(void);
 uint64_t pmm_total_bytes(void);
+uint64_t pmm_top(void); /* all of it is below */
 #define RESERVE (32 * MiB) /* free memory that processes and their files cannot take: the kernel's own needs */
 
 /* vm.c: address spaces: the kernel's, and each process's lower half */
@@ -257,6 +259,7 @@ void power_init(void);
 [[noreturn]] void poweroff(void);
 [[noreturn]] void reboot(void);
 void report(void);        /* what the machine is, in a screenful */
+void pager_stop(void);    /* somebody types: the screen is theirs */
 void pager_start(void);   /* cmdline pager=SECONDS: the boot log on the screen, page after page */
 
 /* apic.c */
@@ -452,6 +455,10 @@ enum { BLK_MAJOR = 259 }; /* Linux's for such disks. No minor number is ever use
 Blk *part_get(uint64_t rdev); /* or null. It stays until part_put, or as long as it is taken */
 void part_put(Blk *b);
 void nvme_init(void);
+/* usb.c: keyboards */
+void usb_init(void);
+void usb_shutdown(void);
+
 void nvme_shutdown(void); /* the controllers told that the power is about to go */
 
 /* net.c: the network, and the cards driven so far: rtl8126.c; virtio.c, a virtual machine's */
@@ -546,8 +553,8 @@ bool initrd_next(uint64_t *pos, InitrdFile *f); /* the file at *pos (0 at first)
    that a signal interrupted before it did anything, to be made again or to fail with EINTR (sig.c). */
 enum { EPERM = 1, ENOENT = 2, ESRCH = 3, EINTR = 4, EIO = 5, ENXIO = 6, E2BIG = 7, ENOEXEC = 8, EBADF = 9, ECHILD = 10, EAGAIN = 11, ENOMEM = 12,
        EACCES = 13, EFAULT = 14, ENOTBLK = 15, EBUSY = 16, EEXIST = 17, EXDEV = 18, ENODEV = 19, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ENFILE = 23,
-       EMFILE = 24, ENOTTY = 25, EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EPIPE = 32, EDOM = 33, ERANGE = 34, ENAMETOOLONG = 36, ENOSYS = 38,
-       ENOTEMPTY = 39, ELOOP = 40, ENOTSOCK = 88, EDESTADDRREQ = 89, EMSGSIZE = 90, EPROTOTYPE = 91, EPROTONOSUPPORT = 93, EOPNOTSUPP = 95,
+       EMFILE = 24, ENOTTY = 25, EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EPIPE = 32, EDOM = 33, ERANGE = 34, EDEADLK = 35, ENAMETOOLONG = 36, ENOLCK = 37, ENOSYS = 38,
+       ENOTEMPTY = 39, ELOOP = 40, EOVERFLOW = 75, ENOTSOCK = 88, EDESTADDRREQ = 89, EMSGSIZE = 90, EPROTOTYPE = 91, EPROTONOSUPPORT = 93, EOPNOTSUPP = 95,
        EAFNOSUPPORT = 97, EADDRINUSE = 98, EADDRNOTAVAIL = 99, ENETUNREACH = 101, ECONNABORTED = 103, ECONNRESET = 104, ENOBUFS = 105,
        EISCONN = 106, ENOTCONN = 107, ETIMEDOUT = 110, ECONNREFUSED = 111, EHOSTUNREACH = 113, EALREADY = 114, EINPROGRESS = 115,
        ERESTART = 512 };
@@ -619,6 +626,7 @@ void eventfd_signal(File *f);            /* one more; from an interrupt, too */
 extern const FileOps tty_ops;
 void tty_init(void);
 void tty_input(char c);        /* a key was pressed, wherever keys come from; from an interrupt */
+void tty_screen(void); /* the screen is the terminal, if there is no serial port: its size */
 void tty_foreground(int pgid); /* the process group that the terminal's keys signal (^C) */
 
 /* proc.c: processes and their threads; sys.c: Linux's system calls, so that a static Linux binary runs unchanged */

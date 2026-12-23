@@ -33,6 +33,7 @@ struct Node {
     char *link;              /* a symbolic link: where it points, `size` bytes */
     uint8_t made;            /* PROC_*: made up when it is asked for */
     struct Pipe *pipe;       /* a pipe with a name: what flows through it, while somebody has it open */
+    _Atomic(struct Lock *) locks; /* locks.c */
     struct Local *local;     /* a socket with a name: whose it is, while that is open (local.c) */
     /* a directory (tree) */
     Node *parent; /* the one it is in */
@@ -74,6 +75,11 @@ extern const FileOps vfio_ops, vfio_group_ops, vfio_bar_ops;
 enum { VFIO_RDEV = DEV(10, 196), VFIO_GROUP_MAJOR = 240 };
 long vfio_open(File *f);
 void vfio_files(Node *(*make)(Node *dir, const char *name, uint32_t mode), Node *root); /* the files for them, and /sys */
+
+/* locks.c */
+long sys_flock(Proc *p, uint64_t fd, uint64_t how);
+long locks_fcntl(Proc *p, File *f, uint64_t fd, uint64_t cmd, uint64_t arg);
+void locks_drop(File *f, const void *owner); /* f, or the numbers of a process: it has closed the file */
 
 /* local.c */
 bool sock_is(File *f); /* (sock.c) of either kind */

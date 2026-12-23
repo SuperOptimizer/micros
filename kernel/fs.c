@@ -651,6 +651,7 @@ void file_put(File *f)
     if (atomic_fetch_sub(&f->refs, 1) != 1) return;
     if (f->watch) epoll_gone(f);
     if (f->ops->close) f->ops->close(f);
+    locks_drop(f, f);
     if (f->node) node_put(f->node);
     kfree(f);
 }
@@ -678,7 +679,7 @@ static long fd_put(Files *fs, File *f, uint64_t min, long at, bool cloexec)
         fs->cloexec[i / 64] = (fs->cloexec[i / 64] & ~(1ull << i % 64)) | (uint64_t)cloexec << i % 64;
     }
     spin_unlock(&fs->lock, fl);
-    if (old) file_put(old);
+    if (old) locks_drop(old, fs), file_put(old);
     return i < NFD ? (long)i : at >= 0 ? -EBADF : -EMFILE;
 }
 long fd_install(Proc *p, File *f, bool cloexec) { return fd_put(p->files, f, 0, -1, cloexec); }
@@ -688,7 +689,7 @@ static long fd_close(Files *fs, uint64_t fd)
     File *f = fd < NFD ? fs->fd[fd] : nullptr;
     if (f) fs->fd[fd] = nullptr;
     spin_unlock(&fs->lock, fl);
-    if (f) file_put(f);
+    if (f) locks_drop(f, fs), file_put(f);
     return f ? 0 : -EBADF;
 }
 void fd_drop(Proc *p, uint64_t fd) { fd_close(p->files, fd); }
@@ -737,7 +738,7 @@ void files_put(Files *fs)
 {
     if (atomic_fetch_sub(&fs->refs, 1) != 1) return;
     for (int i = 0; i < NFD; i++)
-        if (fs->fd[i]) file_put(fs->fd[i]);
+        if (fs->fd[i]) locks_drop(fs->fd[i], fs), file_put(fs->fd[i]);
     kfree(fs);
 }
 void files_exec(Files *fs)
@@ -1186,7 +1187,7 @@ static long sys_fcntl(Proc *p, uint64_t fd, uint64_t cmd, uint64_t arg)
         break;
     case 3: r = f->flags; break; /* F_GETFL */
     case 4: f->flags = (f->flags & ~(uint32_t)(O_APPEND | O_NONBLOCK | O_DIRECT)) | (arg & (O_APPEND | O_NONBLOCK | O_DIRECT)); break;
-    case 5: case 6: case 7: break; /* locks: one at a time is all there is to lock against */
+    case 5: case 6: case 7: case 36: case 37: case 38: r = locks_fcntl(p, f, fd, cmd, arg); break;
     case 1032: r = f->ops == &pipe_ops ? PIPE_SIZE : -EBADF; break;
     default: r = -EINVAL;
     }
@@ -1491,6 +1492,7 @@ bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
     case 91: mode = (uint32_t)a[1], *r = sys_attr(p, a[0], 0, 0, true, &mode, 0, false); break;          /* fchmod */
     case 92: case 94: *r = sys_attr(p, 0, cwd, a[0], nr == 92, nullptr, 0, false); break;                /* chown, lchown */
     case 93: *r = sys_attr(p, a[0], 0, 0, true, nullptr, 0, false); break;                               /* fchown */
+    case 73: *r = sys_flock(p, a[0], a[1]); break;
     case 95: *r = p->umask, p->umask = a[0] & 0777; break;
     case 133: *r = sys_mknod(p, cwd, a[0], (uint32_t)a[1]); break;
     case 137: *r = (n = resolve(p, cwd, a[0], true, nullptr, &err)) ? sys_statfs(n, a[1]) : err; break;

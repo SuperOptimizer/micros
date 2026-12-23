@@ -119,7 +119,7 @@ void report(void)
     devices();
     int ndisk = 0;
     for (Blk *b = blks; b; b = b->next) ndisk++;
-    kprintf("driven so far: %d NVMe disk%s, %d network card%s; not yet: wireless, USB, displays beyond firmware's picture, SATA\n", ndisk,
+    kprintf("driven so far: %d NVMe disk%s, %d network card%s; of USB, keyboards; not yet: wireless, displays beyond firmware's picture, SATA\n", ndisk,
             ndisk == 1 ? "" : "s", net_ncards, net_ncards == 1 ? "" : "s");
 }
 
@@ -134,6 +134,13 @@ static size_t page_end(const char *log, size_t n, size_t at, uint32_t cols, uint
     }
     return at;
 }
+static _Atomic bool stop;
+void pager_stop(void) { stop = true; }
+static bool shown(uint64_t ns) /* for so long, unless somebody types */
+{
+    for (uint64_t end = now_ns() + ns; !stop && now_ns() < end;) thread_sleep(50000000);
+    return !stop;
+}
 static void pager(void *arg)
 {
     uint64_t ns = (uint64_t)arg * 1000000000;
@@ -143,7 +150,7 @@ static void pager(void *arg)
     if (!log || rows < 8 || cols < 20) return;
     uint32_t lines = rows - 1 - (64 + cols - 1) / cols; /* under them, the line that says which page this is, however it folds */
     for (;;) {
-        thread_sleep(ns); /* what is on the screen now first: the end of the boot, or the last page */
+        shown(ns); /* what is on the screen now first: the end of the boot, or the last page */
         size_t n = klog_read(0, log, cap);
         unsigned pages = 0, p = 0;
         for (size_t at = 0; at < n; at = page_end(log, n, at, cols, lines)) pages++;
@@ -151,8 +158,13 @@ static void pager(void *arg)
             to = page_end(log, n, at, cols, lines);
             int fl = ksnprintf(foot, sizeof foot, "%s-- the boot log, page %u of %u; the next in %lu seconds --",
                                to > at && log[to - 1] == '\n' ? "" : "\n", ++p, pages, (uint64_t)arg);
+            if (stop) { /* the last page, and from there on it is a terminal */
+                if (to < n) continue;
+                fbcon_page(log + at, to - at, "", 0);
+                return fbcon_hold(false);
+            }
             fbcon_page(log + at, to - at, foot, (size_t)fl);
-            if (to < n) thread_sleep(ns);
+            if (to < n) shown(ns);
         }
     }
 }

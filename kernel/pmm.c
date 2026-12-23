@@ -71,6 +71,7 @@ void page_free(uint64_t pa, unsigned order)
     spin_unlock(&lock, f);
 }
 uint64_t pmm_free_bytes(void) { return nfree * PAGE; }
+uint64_t pmm_top(void) { return npfn * PAGE; }
 uint64_t pmm_total_bytes(void) { return ntotal * PAGE; }
 
 static void free_range(uint64_t a, uint64_t b) /* pages [a, b), in the largest aligned blocks */
