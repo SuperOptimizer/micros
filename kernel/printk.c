@@ -78,7 +78,7 @@ static void put_num(Out *o, uint64_t v, unsigned base, bool neg, int width, bool
     while (n) put(o, t[--n]);
     for (; pad > 0; pad--) put(o, ' ');
 }
-/* %[-][0][width][.precision, for s][l|ll|z] d i u x X p s c % */
+/* %[-][0][width][.precision, for s][l|ll|z] d i u x X o p s c % */
 static void vfmt(Out *o, const char *f, va_list ap)
 {
     for (; *f; f++) {
@@ -104,6 +104,7 @@ static void vfmt(Out *o, const char *f, va_list ap)
         case 'x': case 'X':
             put_num(o, lng ? va_arg(ap, uint64_t) : va_arg(ap, unsigned), 16, false, width, zero, left, *f == 'X');
             break;
+        case 'o': put_num(o, lng ? va_arg(ap, uint64_t) : va_arg(ap, unsigned), 8, false, width, zero, left, false); break;
         case 'p': put_num(o, (uint64_t)va_arg(ap, void *), 16, false, 16, true, false, false); break;
         case 's': {
             const char *s = va_arg(ap, const char *);
@@ -145,15 +146,21 @@ void kprintf(const char *fmt, ...)
     kvprintf(fmt, ap);
     va_end(ap);
 }
-int ksnprintf(char *buf, size_t n, const char *fmt, ...)
+int kvsnprintf(char *buf, size_t n, const char *fmt, va_list ap)
 {
-    Out o = {buf, 0, n};
-    va_list ap;
-    va_start(ap, fmt);
+    char none;
+    Out o = {n ? buf : &none, 0, n};
     vfmt(&o, fmt, ap);
-    va_end(ap);
     if (n) buf[o.n < n ? o.n : n - 1] = 0;
     return (int)o.n;
+}
+int ksnprintf(char *buf, size_t n, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int l = kvsnprintf(buf, n, fmt, ap);
+    va_end(ap);
+    return l;
 }
 
 /* The return addresses up the frame-pointer chain; `llvm-addr2line -f -p -e build/kernel.elf ADDR...` turns them into functions and lines. */

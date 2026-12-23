@@ -187,6 +187,8 @@ void thread_leave_user(void)
     irq_restore(f);
 }
 
+bool thread_waits(const Thread *t) { return *(volatile const int *)&t->state != RUNNABLE; }
+
 /* Whose time it was. Only the thread itself, or its processor leaving it, writes these; others read them as they run. */
 void thread_charge(Thread *t, uint64_t now)
 {

@@ -77,6 +77,7 @@ uint32_t crc32(uint32_t crc, const void *p, size_t n); /* zip's: 0 to start with
 [[gnu::format(printf, 1, 2)]] void kprintf(const char *fmt, ...);
 void kvprintf(const char *fmt, va_list ap);
 [[gnu::format(printf, 3, 4)]] int ksnprintf(char *buf, size_t n, const char *fmt, ...);
+int kvsnprintf(char *buf, size_t n, const char *fmt, va_list ap);
 [[noreturn, gnu::format(printf, 1, 2)]] void panic(const char *fmt, ...);
 void panic_enter(void); /* for a panic that prints its own report: stops the other processors, takes the console */
 [[noreturn]] void panic_exit(void);
@@ -223,6 +224,10 @@ int uvm_device(uint64_t root, uint64_t va, uint64_t pa, uint64_t len, uint64_t f
 int uvm_share(uint64_t to, uint64_t from); /* an image's pages, mapped in `to` as well, shared; 0 or -1 */
 struct Vma;
 int uvm_copy(uint64_t to, uint64_t from, const struct Vma *but); /* everything in the caller's space `from`, but for those ranges, again in the empty `to`; 0 or -1 */
+typedef struct {
+    uint64_t end, flags, there; /* where it ends, uvm_flags of all of it, how many of its pages have memory */
+} UvmRun;
+UvmRun uvm_run(uint64_t root, uint64_t va); /* what is mapped from va on that may be used for the same */
 uint64_t uvm_next(uint64_t root, uint64_t va, uint64_t end, bool there); /* the first address from va on that has a page, or that has none; or end */
 extern uint64_t xsave_features;           /* the register sets a thread's saved state holds (XCR0) */
 extern uint32_t mxcsr_mask;               /* the bits of MXCSR this processor has */
@@ -306,7 +311,7 @@ typedef struct {
     Thread *head, *tail; /* guarded by the lock of whatever is being waited for */
 } WaitQ;
 typedef struct { /* what comes with a signal: siginfo's si_code, the sender or the child, and a status or an address */
-    int32_t code, pid;
+    int32_t code, pid, uid;
     uint64_t val;
 } SigInfo;
 struct Thread {
@@ -345,6 +350,8 @@ struct Thread {
     /* signals (proc->sig, but for the three the thread alone touches) */
     uint64_t sigmask, sigpending, sigsaved; /* blocked; sent to this thread; the mask to go back to after sigsuspend and its like */
     bool restore_mask;
+    bool kbuf;         /* what it now hands to a file's read or write is the kernel's own memory */
+    uint32_t walk_how; /* openat2: what the way to the file may not be (fs.c, walk) */
     SigInfo fault; /* what goes with the signal an instruction of its own raised */
     uint64_t alt_sp, alt_size; /* sigaltstack */
     uint32_t alt_flags;
@@ -380,6 +387,7 @@ void thread_join(Thread *t); /* waits for it and frees it: every thread is joine
 void thread_yield(void);
 void thread_sleep(uint64_t ns);
 void thread_charge(Thread *t, uint64_t now); /* the calling thread: its time up to now is counted */
+bool thread_waits(const Thread *t); /* it sleeps, for something or for a time */
 void thread_times(Thread *t, uint64_t ns[2]); /* anyone's, added to ns */
 int thread_sleep_until(uint64_t deadline_ns, unsigned intr); /* TIMEDOUT, or INTERRUPTED by one of the ATT_ bits in intr */
 void thread_attention(Thread *t, unsigned bits); /* sets t's ATT_ bits: a sleep that allows one ends, a thread in its program comes in */
@@ -568,7 +576,7 @@ bool initrd_next(uint64_t *pos, InitrdFile *f); /* the file at *pos (0 at first)
    that a signal interrupted before it did anything, to be made again or to fail with EINTR (sig.c). */
 enum { EPERM = 1, ENOENT = 2, ESRCH = 3, EINTR = 4, EIO = 5, ENXIO = 6, E2BIG = 7, ENOEXEC = 8, EBADF = 9, ECHILD = 10, EAGAIN = 11, ENOMEM = 12,
        EACCES = 13, EFAULT = 14, ENOTBLK = 15, EBUSY = 16, EEXIST = 17, EXDEV = 18, ENODEV = 19, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ENFILE = 23,
-       EMFILE = 24, ENOTTY = 25, EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EPIPE = 32, EDOM = 33, ERANGE = 34, EDEADLK = 35, ENAMETOOLONG = 36, ENOLCK = 37, ENOSYS = 38,
+       EMFILE = 24, ENOTTY = 25, EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EPIPE = 32, EDOM = 33, ERANGE = 34, EDEADLK = 35, ENAMETOOLONG = 36, ENOLCK = 37, ENOSYS = 38, ENODATA = 61,
        ENOTEMPTY = 39, ELOOP = 40, EOVERFLOW = 75, ENOTSOCK = 88, EDESTADDRREQ = 89, EMSGSIZE = 90, EPROTOTYPE = 91, EPROTONOSUPPORT = 93, EOPNOTSUPP = 95,
        EAFNOSUPPORT = 97, EADDRINUSE = 98, EADDRNOTAVAIL = 99, ENETUNREACH = 101, ECONNABORTED = 103, ECONNRESET = 104, ENOBUFS = 105,
        EISCONN = 106, ENOTCONN = 107, ETIMEDOUT = 110, ECONNREFUSED = 111, EHOSTUNREACH = 113, EALREADY = 114, EINPROGRESS = 115,
@@ -588,6 +596,7 @@ typedef struct {
     bool combine; /* that is mapped so that writes go there a line at a time */
     uint32_t (*poll)(File *f, uint32_t stamp[2]); /* what it is ready for now, poll(2)'s bits; none: always for reading and writing. The stamp,
                                for epoll, is another whenever there has been, since the last, [0] more to read, [1] no room to write */
+    const char *name; /* what /proc calls one that is not in the tree */
     void (*close)(File *f); /* the last reference to f went */
 } FileOps;
 struct File {
@@ -596,11 +605,12 @@ struct File {
     uint32_t flags;  /* open(2)'s */
     Mutex lock;      /* off */
     uint64_t off;
-    Node *node;      /* null: a pipe without a name */
+    Node *node;      /* null: a socket and the like */
     void *priv;
     bool given;      /* its owner has sent it to another program (vfio.c) */
     struct Watch *watch; /* the epolls that ask about it (epoll.c) */
 };
+#define FD_MAX 65536 /* no process has more open files */
 #define PATH_MAX 4096 /* a path's length, with its NUL */
 void fs_init(void);
 void fs_sync(void); /* before the machine stops: what the disks do not have yet */
@@ -613,6 +623,7 @@ Node *fs_root(void); /* a reference to "/" */
 Files *files_new(void);          /* with the console as 0, 1 and 2 */
 Files *files_copy(Files *fs);    /* fork: the same open files under the same numbers */
 Files *files_ref(Files *fs);
+long files_own(Proc *p); /* what it shares with another process becomes its own */
 void files_put(Files *fs);
 void files_exec(Files *fs);      /* exec: those marked close-on-exec go */
 File *fd_get(Proc *p, uint64_t fd); /* with a reference, for file_put; or null */
@@ -642,6 +653,7 @@ extern const FileOps tty_ops;
 void tty_init(void);
 void tty_input(char c);        /* a key was pressed, wherever keys come from; from an interrupt */
 void tty_screen(void); /* the screen is the terminal, if there is no serial port: its size */
+int tty_group(void);           /* which that is */
 void tty_foreground(int pgid); /* the process group that the terminal's keys signal (^C) */
 
 /* proc.c: processes and their threads; sys.c: Linux's system calls, so that a static Linux binary runs unchanged */
@@ -659,6 +671,7 @@ typedef struct Space_ { /* an address space and what is where in it: shared by a
     uint64_t root;      /* the top-level page table (vm.c) */
     Mutex lock;         /* what is below; held by whoever maps, unmaps or copies */
     uint64_t brk0, brk; /* the heap after the image: where it began, where it ends */
+    uint64_t args[3];   /* on its stack: where the arguments begin, where they end and the environment begins, and where that ends */
     Vma *vmas;          /* the ranges mmap gave out, highest first, neighbours merged */
     Vma *unforked;      /* the ranges, of all that is mapped, that a child is not to have (MADV_DONTFORK), in the same order */
     DevMap *devs;       /* of them, those that are a device's */
@@ -674,8 +687,13 @@ struct Proc {
     char name[16];
     Space *space;
     Files *files;
-    Node *cwd; /* (sig) */
-    char *exe; /* the path of its program (/proc/self/exe), or null; changed by exec, when it has one thread */
+    Node *cwd, *root; /* (sig; root: and `tree`) the directory it is in, and what "/" is for it */
+    char *exe; /* (sig) the path of its program (/proc/self/exe), or null */
+    uint64_t born; /* when it was made (now_ns) */
+    int adj;       /* oom_score_adj: only kept */
+    int pdeath;    /* the signal it wants when its parent ends (prctl) */
+    bool heir;     /* what its descendants leave behind becomes its children (PR_SET_CHILD_SUBREAPER) */
+    uint64_t lim[16][2]; /* setrlimit's, soft and hard; of them only the number of open files is held to (sig) */
     uint32_t umask;
     /* its threads and its signals: under `sig` */
     Spin sig;
@@ -688,8 +706,7 @@ struct Proc {
     SigAct act[64];
     SigInfo info[64];        /* what came with each pending one */
     /* its alarm (sig.c's own lock) */
-    uint64_t alarm_ns, alarm_every;
-    Proc *alarm_next;
+    struct Alarm *alarm, *timers; /* setitimer's; timer_create's */
     uint64_t spent[2]; /* by threads that have ended (sig) */
     uint64_t kids[2];  /* by children that have been waited for, and theirs (proc.c's lock) */
     /* its place among the others and its end: all under proc.c's lock */
@@ -721,6 +738,29 @@ void proc_times(Proc *p, uint64_t t[4]); /* ns: by the program, by the kernel fo
 long put_rusage(uint64_t to, const uint64_t t[2]); /* as getrusage says it, with nothing else counted */
 long proc_pgid(Proc *p, int pid, int set); /* getpgid, or with set >= 0 setpgid, of p itself (pid 0) or one of its children */
 int proc_ppid(Proc *p);
+#define ALL_CAPS ((1ul << 41) - 1)
+typedef struct { /* what /proc tells of one, or of its thread `tid` */
+    int pid, tid, ppid, pgid, sid, nthreads, nice, adj, tty, fg;
+    char state, name[16];
+    uint32_t umask, cpu;
+    uint64_t born, spent[2], kids[2], blocked, mine, pending, ignored, caught; /* signals; mine: sent to the thread */
+} ProcInfo;
+bool proc_info(int pid, int tid /* 0: the process */, ProcInfo *i); /* false: it is no more */
+enum { PART_SPACE, PART_CWD, PART_ROOT, PART_EXE /* a copy, to be freed */ };
+void *proc_part(int pid, int which); /* with a reference; null: it is no more */
+bool proc_with(int pid, void (*fn)(Proc *p, void *arg), void *arg); /* with p->sig held and p not yet at its end; false: it is */
+bool proc_there(int pid);
+size_t proc_pids(int *v, size_t cap);          /* how many there are, and as many of them as fit */
+size_t proc_tids(int pid, int *v, size_t cap); /* the same for a process's threads */
+int proc_last(void);                           /* the last number given out */
+bool proc_limits(int pid, uint64_t v[16][2]);
+long proc_adj(int pid, int v);
+long proc_rename(int pid, int tid, const char *name);
+long proc_prctl(Proc *p, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
+long proc_waitid(Proc *p, int which, long id, uint64_t uinfo, uint64_t options, uint64_t rusage);
+int pidfd_pid(File *f); /* or -1 */
+long space_read(Space *s, uint64_t va, void *buf, uint64_t n); /* what is in another's memory: 0 or -EFAULT */
+extern char host_name[65];
 long proc_nice(Proc *p, int which, int who, const int *set); /* getpriority, as the system call gives it (20 - nice), or setpriority */
 long pidfd_open(Proc *p, uint64_t pid, uint64_t flags);
 long proc_kill(Proc *from /* or null: the kernel */, long pid, int tid, int sig); /* kill(2)'s pid; tid: that thread alone (tgkill) */
@@ -751,7 +791,7 @@ void sig_deliver(Frame *f, long nr);       /* on the way back into a program, wi
 long sig_syscall(Thread *t, Frame *f, uint64_t nr, const uint64_t a[6]); /* the calls about signals and alarms */
 long sig_mask_swap(Thread *t, uint64_t umask, uint64_t size); /* ppoll's and pselect's temporary mask; umask 0: none */
 void sig_mask_back(Thread *t, bool interrupted);
-void alarm_cancel(Proc *p);
+void alarm_cancel(Proc *p, bool all); /* its timers go; all: and its alarm */
 
 /* futex.c */
 long futex(Thread *t, uint64_t addr, uint64_t op, uint64_t val, uint64_t arg, uint64_t addr2, uint64_t val3);
@@ -761,7 +801,8 @@ void syscall(Frame *f);       /* sys.c; from entry.S */
 void user_enter(Frame *f);    /* entry.S: into user mode with these registers; interrupts off */
 long ucopy(void *dst, const void *src, size_t n); /* entry.S: a copy that may fault; 0, or -1 if it did */
 static inline bool urange(uint64_t a, uint64_t n) { return a < USER_END && n <= USER_END - a; }
-static inline long copy_in(void *dst, uint64_t src, uint64_t n) { return urange(src, n) && !ucopy(dst, (void *)src, n) ? 0 : -EFAULT; }
+long kbuf_in(void *dst, uint64_t src, uint64_t n); /* it was not the program's memory: Thread.kbuf, or -EFAULT */
+static inline long copy_in(void *dst, uint64_t src, uint64_t n) { return urange(src, n) && !ucopy(dst, (void *)src, n) ? 0 : kbuf_in(dst, src, n); }
 static inline long copy_out(uint64_t dst, const void *src, uint64_t n) { return urange(dst, n) && !ucopy((void *)dst, src, n) ? 0 : -EFAULT; }
 long copy_str(char *dst, uint64_t src, uint64_t max); /* a string of the process's, NUL included, into max bytes: its length or an error */
 uint64_t rand64(void);

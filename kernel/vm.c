@@ -387,6 +387,22 @@ uint64_t uvm_flags(uint64_t root, uint64_t va)
     spin_unlock(&lock, f);
     return flags;
 }
+UvmRun uvm_run(uint64_t root, uint64_t va)
+{
+    const uint64_t what = PTE_U | PTE_W | PTE_NX | PTE_COMMON;
+    UvmRun r = {.end = va};
+    uint64_t f = spin_lock(&lock), *e;
+    for (int level, n = 1; r.end < USER_END && (e = leaf(P2V(root), r.end, &level)); n++) {
+        if (r.end == va) r.flags = *e & what;
+        else if ((*e & what) != r.flags) break;
+        uint64_t next = NEXT(r.end, level);
+        if (*e & PTE_P) r.there += (next - r.end) / PAGE;
+        r.end = next;
+        if (!(n % 512)) spin_unlock(&lock, f), f = spin_lock(&lock); /* a moment for interrupts */
+    }
+    spin_unlock(&lock, f);
+    return r;
+}
 uint64_t uvm_next(uint64_t root, uint64_t va, uint64_t end, bool there)
 {
     uint64_t f = spin_lock(&lock);

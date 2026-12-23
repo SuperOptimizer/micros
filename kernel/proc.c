@@ -15,6 +15,12 @@ static WaitQ dead_wait;
 static atomic_int next_pid = 1;
 extern char ucopy_faultq[], ucopy_fault[], ucopy_fixup[];
 
+static Proc *of(int pid) /* procs held */
+{
+    Proc *p = all;
+    while (p && p->pid != pid) p = p->next;
+    return p;
+}
 static Thread *me(void) { return this_thread(); }
 static Proc *cur(void) { return this_thread()->proc; }
 
@@ -29,6 +35,12 @@ uint64_t rand64(void)
     v = (v ^ v >> 30) * 0xbf58476d1ce4e5b9;
     v = (v ^ v >> 27) * 0x94d049bb133111eb;
     return v ^ v >> 31;
+}
+long kbuf_in(void *dst, uint64_t src, uint64_t n)
+{
+    if (!this_thread()->kbuf || src < DMAP_BASE) return -EFAULT;
+    memcpy(dst, (void *)src, n);
+    return 0;
 }
 long copy_str(char *dst, uint64_t src, uint64_t max)
 {
@@ -69,7 +81,7 @@ static Space *space_clone(Space *from) /* the caller's own, copied: fork */
     if (!s) return nullptr;
     for (int i = 0; i < 2; i++)
         if (from->image[i]) s->image[i] = image_ref(from->image[i]);
-    s->brk0 = from->brk0, s->brk = from->brk;
+    s->brk0 = from->brk0, s->brk = from->brk, memcpy(s->args, from->args, sizeof s->args);
     for (Vma *v = from->vmas; v && (c = kmalloc(sizeof *c)); v = v->next, pp = &c->next) *c = (Vma){v->start, v->end, nullptr}, *pp = c;
     bool ok = c || !from->vmas;
     for (const Vma *v = from->unforked; ok && v; v = v->next) ok = vma_remove(&s->vmas, v->start, v->end);
@@ -173,14 +185,25 @@ void thread_die(int status)
     p->exiting = true, p->survivor = nullptr;
     while (p->unreaped) wq_sleep(&p->thread_wait, &p->sig); /* so that whoever waits for the process finds all of it gone */
     spin_unlock(&p->sig, f);
-    alarm_cancel(p);
+    alarm_cancel(p, true);
     thread_leave_user();
-    space_put(p->space), files_put(p->files), node_put(p->cwd), kfree(p->exe);
+    space_put(p->space), files_put(p->files), node_put(p->cwd), node_put(p->root), kfree(p->exe);
     thread_charge(t, now_ns()); /* giving everything back was its work too */
     p->spent[0] += t->spent[0], p->spent[1] += t->spent[1];
     f = spin_lock(&procs);
-    for (Proc *c = p->children, *n; c; c = n) { /* its children are nobody's now */
+    Proc *heir = p->parent; /* its children are the next's who said it wants such, or the first process's; without one they are nobody's */
+    while (heir && !heir->heir) heir = heir->parent;
+    if (!heir) heir = of(1);
+    if (heir && (heir == p || heir->exited)) heir = nullptr;
+    for (Proc *c = p->children, *n; c; c = n) {
         n = c->sibling;
+        if (c->pdeath && !c->exited) sig_send(c, 0, c->pdeath, &(SigInfo){.pid = p->pid});
+        c->parent = heir;
+        if (heir && !(c->exited && sig_child(heir, c))) {
+            c->sibling = heir->children, heir->children = c;
+            if (c->exited) wq_wake(&heir->child_wait, ALL);
+            continue;
+        }
         c->parent = nullptr, c->detached = true;
         if (c->exited) bury(c);
     }
@@ -205,8 +228,7 @@ void thread_die(int status)
 static bool lives(int pid)
 {
     uint64_t f = spin_lock(&procs);
-    Proc *p = all;
-    while (p && p->pid != pid) p = p->next;
+    Proc *p = of(pid);
     bool yes = p && !p->exited;
     spin_unlock(&procs, f);
     return yes;
@@ -217,7 +239,8 @@ static uint32_t pidfd_poll(File *f, uint32_t *stamp)
     return stamp[0] ? POLLIN : 0;
 }
 static long pidfd_rw(File *, uint64_t, uint64_t, uint64_t) { return -EINVAL; }
-static const FileOps pidfd_ops = {.read = pidfd_rw, .write = pidfd_rw, .poll = pidfd_poll};
+static const FileOps pidfd_ops = {.name = "[pidfd]", .read = pidfd_rw, .write = pidfd_rw, .poll = pidfd_poll};
+int pidfd_pid(File *f) { return f->ops == &pidfd_ops ? (int)f->off : -1; }
 long pidfd_open(Proc *p, uint64_t pid, uint64_t flags)
 {
     enum { NONBLOCK = 0x800 };
@@ -255,7 +278,8 @@ long put_rusage(uint64_t to, const uint64_t t[2])
     uint64_t r[18] = {t[0] / 1000000000, t[0] % 1000000000 / 1000, t[1] / 1000000000, t[1] % 1000000000 / 1000};
     return copy_out(to, r, sizeof r);
 }
-long proc_wait4(Proc *p, long pid, uint64_t ustatus, uint64_t options, uint64_t rusage)
+/* A child's end: its number and *status, and its time; 0: not yet, and nobody was to wait; or an error. keep: it stays to be asked about again. */
+static long wait_for(Proc *p, long pid, bool wait, bool keep, int *status, uint64_t t[2])
 {
     uint64_t f = spin_lock(&procs);
     for (;;) {
@@ -267,16 +291,15 @@ long proc_wait4(Proc *p, long pid, uint64_t ustatus, uint64_t options, uint64_t 
             if (c->exited) break;
         }
         if (c) {
-            *pp = c->sibling;
-            unlist(c);
-            uint64_t t[2] = {c->spent[0] + c->kids[0], c->spent[1] + c->kids[1]};
-            p->kids[0] += t[0], p->kids[1] += t[1];
+            int id = c->pid;
+            *status = c->status;
+            t[0] = c->spent[0] + c->kids[0], t[1] = c->spent[1] + c->kids[1];
+            if (!keep) *pp = c->sibling, unlist(c), p->kids[0] += t[0], p->kids[1] += t[1];
             spin_unlock(&procs, f);
-            int status = c->status, id = c->pid;
-            reap(c);
-            return (ustatus && copy_out(ustatus, &status, 4)) || (rusage && put_rusage(rusage, t)) ? -EFAULT : id;
+            if (!keep) reap(c);
+            return id;
         }
-        if (!any || (options & 1)) { /* no such child; or WNOHANG, and none has ended */
+        if (!any || !wait) {
             spin_unlock(&procs, f);
             return any ? 0 : -ECHILD;
         }
@@ -285,6 +308,199 @@ long proc_wait4(Proc *p, long pid, uint64_t ustatus, uint64_t options, uint64_t 
             return -ERESTART;
         }
     }
+}
+long proc_wait4(Proc *p, long pid, uint64_t ustatus, uint64_t options, uint64_t rusage)
+{
+    int status;
+    uint64_t t[2];
+    long r = wait_for(p, pid, !(options & 1 /* WNOHANG */), false, &status, t);
+    return r > 0 && ((ustatus && copy_out(ustatus, &status, 4)) || (rusage && put_rusage(rusage, t))) ? -EFAULT : r;
+}
+long proc_waitid(Proc *p, int which, long id, uint64_t uinfo, uint64_t options, uint64_t rusage)
+{
+    enum { P_ALL, P_PID, P_PGID, P_PIDFD, NOHANG = 1, EXITED = 4, NOWAIT = 0x1000000 };
+    int32_t info[32] = {0}, status;
+    uint64_t t[2];
+    if (which == P_PIDFD) {
+        File *f = fd_get(p, (uint64_t)id);
+        id = f ? pidfd_pid(f) : -1;
+        if (f) file_put(f);
+        if (id < 0) return -EBADF;
+    }
+    if (which < 0 || which > P_PIDFD || (which == P_PID && id <= 0) || id < 0 || !(options & (EXITED | 2 | 8))) return -EINVAL;
+    if (!(options & EXITED)) return options & NOHANG ? 0 : -EINVAL; /* (nothing stops here, or goes on) */
+    long r = wait_for(p, which == P_ALL ? -1 : which != P_PGID ? id : id ? -id : 0, !(options & NOHANG), options & NOWAIT, &status, t);
+    if (r < 0) return r;
+    if (r) info[0] = 17, info[2] = status & 0x7f ? 2 /* CLD_KILLED */ : 1, info[4] = (int)r, info[6] = status & 0x7f ? status & 0x7f : status >> 8;
+    return (uinfo && copy_out(uinfo, info, sizeof info)) || (r && rusage && put_rusage(rusage, t)) ? -EFAULT : 0;
+}
+bool proc_info(int pid, int tid, ProcInfo *i)
+{
+    uint64_t f = spin_lock(&procs);
+    Proc *p = of(pid);
+    bool ok = p;
+    if (p) {
+        *i = (ProcInfo){.pid = pid, .tid = tid ? tid : pid, .ppid = p->parent ? p->parent->pid : 0, .pgid = p->pgid, .sid = p->sid, .adj = p->adj, .umask = p->umask, .state = 'Z', .born = p->born,
+                        .kids = {p->kids[0], p->kids[1]}, .tty = 0x501, .fg = tty_group()};
+        spin_acquire(&p->sig);
+        memcpy(i->name, p->name, sizeof i->name);
+        i->nthreads = p->nthreads, i->pending = p->sigpending;
+        for (int s = 0; s < 64; s++) i->ignored |= (uint64_t)(p->act[s].handler == 1) << s, i->caught |= (uint64_t)(p->act[s].handler > 1) << s;
+        if (!tid) i->spent[0] = p->spent[0], i->spent[1] = p->spent[1];
+        for (Thread *t = p->threads; t; t = t->pnext) {
+            if (tid && t->tid != tid) continue;
+            thread_times(t, i->spent);
+            if (i->state != 'R') i->state = thread_waits(t) ? 'S' : 'R';
+            i->nice = t->nice, i->cpu = atomic_load(&t->cpu)->id, i->blocked = t->sigmask, i->mine = t->sigpending;
+            if (tid) memcpy(i->name, t->name, sizeof i->name);
+        }
+        ok = !tid || i->state != 'Z';
+        spin_release(&p->sig);
+    }
+    spin_unlock(&procs, f);
+    return ok;
+}
+void *proc_part(int pid, int which)
+{
+    void *r = nullptr;
+    uint64_t f = spin_lock(&procs);
+    Proc *p = of(pid);
+    if (p) {
+        spin_acquire(&p->sig);
+        if (!p->nthreads) {} /* it is giving them back */
+        else if (which == PART_SPACE) atomic_fetch_add(&p->space->refs, 1), r = p->space;
+        else if (which == PART_CWD) r = node_ref(p->cwd);
+        else if (which == PART_ROOT) r = node_ref(p->root);
+        else if (p->exe && (r = kmalloc(strlen(p->exe) + 1))) memcpy(r, p->exe, strlen(p->exe) + 1);
+        spin_release(&p->sig);
+    }
+    spin_unlock(&procs, f);
+    return r;
+}
+bool proc_with(int pid, void (*fn)(Proc *p, void *arg), void *arg)
+{
+    bool ok = false;
+    uint64_t f = spin_lock(&procs);
+    Proc *p = of(pid);
+    if (p) {
+        spin_acquire(&p->sig);
+        ok = p->nthreads;
+        if (ok) fn(p, arg);
+        spin_release(&p->sig);
+    }
+    spin_unlock(&procs, f);
+    return ok;
+}
+bool proc_there(int pid)
+{
+    uint64_t f = spin_lock(&procs);
+    bool yes = of(pid);
+    spin_unlock(&procs, f);
+    return yes;
+}
+size_t proc_pids(int *v, size_t cap)
+{
+    size_t n = 0;
+    uint64_t f = spin_lock(&procs);
+    for (Proc *p = all; p; p = p->next, n++)
+        if (n < cap) v[n] = p->pid;
+    spin_unlock(&procs, f);
+    return n;
+}
+size_t proc_tids(int pid, int *v, size_t cap)
+{
+    size_t n = 0;
+    uint64_t f = spin_lock(&procs);
+    Proc *p = of(pid);
+    if (p) {
+        spin_acquire(&p->sig);
+        for (Thread *t = p->threads; t; t = t->pnext, n++)
+            if (n < cap) v[n] = t->tid;
+        spin_release(&p->sig);
+    }
+    spin_unlock(&procs, f);
+    return n;
+}
+int proc_last(void) { return atomic_load(&next_pid) - 1; }
+bool proc_limits(int pid, uint64_t v[16][2])
+{
+    uint64_t f = spin_lock(&procs);
+    Proc *p = of(pid);
+    if (p) memcpy(v, p->lim, sizeof p->lim);
+    spin_unlock(&procs, f);
+    return p;
+}
+long proc_adj(int pid, int v)
+{
+    uint64_t f = spin_lock(&procs);
+    Proc *p = of(pid);
+    if (p) p->adj = v;
+    spin_unlock(&procs, f);
+    return p ? 0 : -ESRCH;
+}
+static void renamed(Proc *p, Thread *t, const char *name) /* p->sig held */
+{
+    strlcpy(t->name, name, sizeof t->name);
+    if (t->tid == p->pid) strlcpy(p->name, name, sizeof p->name); /* the first thread's is the process's */
+}
+long proc_rename(int pid, int tid, const char *name)
+{
+    char s[16];
+    long r = -ESRCH;
+    strlcpy(s, name, sizeof s);
+    for (char *c = s; *c; c++)
+        if (*c == '\n') *c-- = 0;
+    uint64_t f = spin_lock(&procs);
+    Proc *p = of(pid);
+    if (p) {
+        spin_acquire(&p->sig);
+        for (Thread *t = p->threads; t; t = t->pnext)
+            if (t->tid == (tid ? tid : pid)) renamed(p, t, s), r = 0;
+        spin_release(&p->sig);
+    }
+    spin_unlock(&procs, f);
+    return r;
+}
+long proc_prctl(Proc *p, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+{
+    enum { SET_PDEATHSIG = 1, GET_PDEATHSIG, GET_DUMPABLE, SET_DUMPABLE, SET_NAME = 15, GET_NAME, SET_TIMERSLACK = 29, GET_TIMERSLACK, SET_SUBREAPER = 36, GET_SUBREAPER, SET_NO_NEW_PRIVS, GET_NO_NEW_PRIVS,
+           SET_THP = 41, GET_THP };
+    Thread *t = me();
+    char name[16] = "";
+    uint64_t f;
+    long r;
+    (void)c, (void)d;
+    switch (a) {
+    case SET_PDEATHSIG: return b > 64 ? -EINVAL : (p->pdeath = (int)b, 0);
+    case GET_PDEATHSIG: return copy_out(b, &p->pdeath, 4);
+    case GET_DUMPABLE: return 1;
+    case SET_DUMPABLE: return b > 1 ? -EINVAL : 0;
+    case SET_NAME:
+        if ((r = copy_str(name, b, sizeof name)) == -EFAULT) return r;
+        name[15] = 0;
+        f = spin_lock(&p->sig), renamed(p, t, name), spin_unlock(&p->sig, f);
+        return 0;
+    case GET_NAME: return copy_out(b, t->name, sizeof t->name);
+    case SET_TIMERSLACK: case SET_THP: return 0;
+    case GET_TIMERSLACK: return 1;
+    case GET_THP: return 0;
+    case SET_SUBREAPER: return p->heir = b != 0, 0;
+    case GET_SUBREAPER: return copy_out(b, &(int){p->heir}, 4);
+    }
+    return -EINVAL;
+}
+long space_read(Space *s, uint64_t va, void *buf, uint64_t n)
+{
+    if (!urange(va, n)) return -EFAULT;
+    mutex_lock(&s->lock); /* nothing goes from under us */
+    for (uint64_t c; n; va += c, buf = (char *)buf + c, n -= c) {
+        c = MIN(n, PAGE - va % PAGE);
+        uint64_t pa = uvm_resolve(s->root, va);
+        if (!pa && !uvm_flags(s->root, va)) break;
+        pa ? memcpy(buf, P2V(pa), c) : memset(buf, 0, c);
+    }
+    mutex_unlock(&s->lock);
+    return n ? -EFAULT : 0;
 }
 long proc_pgid(Proc *p, int pid, int set)
 {
@@ -416,11 +632,14 @@ static uint64_t stack_build(Space *s, const char *path, const Args *a, const Loa
     uint64_t *w = (uint64_t *)img;
     memcpy(img + (at - base), a->buf, a->len);
     *w++ = (uint64_t)a->argc;
+    s->args[0] = s->args[1] = at;
     for (int i = 0; i < a->argc + a->envc; i++) {
-        if (i == a->argc) *w++ = 0;
+        if (i == a->argc) *w++ = 0, s->args[1] = at;
         size_t n = strlen(str) + 1;
         *w++ = at, at += n, str += n;
     }
+    if (!a->envc) s->args[1] = at;
+    s->args[2] = at;
     w += a->envc ? 1 : 2; /* the vectors' ends: zeroes already */
     for (unsigned i = 0; i < countof(aux); i++) { /* the three that point at strings: the file's name, the platform's, random bytes */
         const void *src = aux[i][0] == 31 ? (const void *)path : aux[i][0] == 15 ? (const void *)"x86_64" : aux[i][0] == 25 ? (const void *)rnd : nullptr;
@@ -535,12 +754,14 @@ Proc *proc_spawn(const char *path, const char *const argv[], int cpu)
         for (const char *c = path; *c; c++) bare &= *c != '/';
         ksnprintf(full, PATH_MAX, "%s%s", bare ? "/bin/" : "", path);
         p->pid = p->pgid = p->sid = atomic_fetch_add(&next_pid, 1), p->umask = 022;
-        p->cwd = fs_root();
+        p->cwd = fs_root(), p->root = fs_root(), p->born = now_ns();
+        for (int i = 0; i < 16; i++) p->lim[i][0] = p->lim[i][1] = ~0ull;
+        p->lim[3][0] = STACK_MAX, p->lim[4][0] = 0 /* core files */, p->lim[7][0] = 1024, p->lim[7][1] = FD_MAX;
         ok = (p->files = files_new()) && !image(p, full, &a, &p->space, &start, p->name, &p->exe) && (t = user_thread(p, &start, p->name, cpu));
         if (!ok) {
             if (p->space) space_put(p->space);
             if (p->files) files_put(p->files);
-            node_put(p->cwd), kfree(p->exe);
+            node_put(p->cwd), node_put(p->root), kfree(p->exe);
         }
     }
     kfree(full), kfree(a.buf);
@@ -576,6 +797,7 @@ long proc_clone(Frame *f, uint64_t flags, uint64_t stack, uint64_t ptid, uint64_
         if (!(n = user_thread(p, &start, t->name, -1))) return -ENOMEM;
     } else {
         if (!(c = kzalloc(sizeof *c))) return -ENOMEM;
+        c->born = now_ns(), c->adj = p->adj, memcpy(c->lim, p->lim, sizeof c->lim);
         c->pid = id, c->pgid = p->pgid, c->sid = p->sid, c->umask = p->umask, c->parent = p;
         memcpy(c->name, p->name, sizeof c->name);
         if (flags & VM)
@@ -594,7 +816,7 @@ long proc_clone(Frame *f, uint64_t flags, uint64_t stack, uint64_t ptid, uint64_
             kfree(c);
             return -ENOMEM;
         }
-        c->cwd = proc_cwd(p);
+        fl = spin_lock(&p->sig), c->cwd = node_ref(p->cwd), c->root = node_ref(p->root), spin_unlock(&p->sig, fl);
         if (p->exe && (c->exe = kmalloc(strlen(p->exe) + 1))) memcpy(c->exe, p->exe, strlen(p->exe) + 1);
         c->threads = n, c->nthreads = 1;
         fl = spin_lock(&p->sig);
@@ -671,15 +893,16 @@ long proc_exec(Frame *f, uint64_t upath, uint64_t uargv, uint64_t uenvp)
         space_put(s), kfree(exe);
         thread_die(0);
     }
-    fl = irq_save();
-    p->space = s;
+    alarm_cancel(p, false);
+    char *was = p->exe;
+    fl = spin_lock(&p->sig); /* (others look: proc_part) */
+    p->space = s, p->exe = exe, p->pdeath = 0;
     user_root_set(s->root);
     memset(t->xsave, 0, xsave_size), *(uint32_t *)((char *)t->xsave + 24) = 0x1f80; /* registers as a new program finds them */
     xrstor(t->xsave), this_cpu()->fpu = t;
     wrmsr(MSR_FS_BASE, 0), wrmsr(MSR_KERNEL_GS_BASE, 0);
-    irq_restore(fl);
-    space_put(old);
-    kfree(p->exe), p->exe = exe;
+    spin_unlock(&p->sig, fl);
+    space_put(old), kfree(was);
     files_exec(p->files);
     memcpy(p->name, name, sizeof name), memcpy(t->name, name, sizeof name);
     t->tid = p->pid, t->tid_addr = 0; /* whichever thread it was, it is the process now */

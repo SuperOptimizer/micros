@@ -199,8 +199,8 @@ file system has them, `ROOT=` puts them in the initrd. TLS is 1.2, BearSSL's new
 five of microbuild's tests fail on both systems for want of it.
 
 **Ubuntu's programs** run as they are: the kernel starts a program's dynamic linker, and that maps the libraries. With the `/usr` of
-Ubuntu 24.04's base system on a volume and links to it in `/`, its bash, coreutils, perl, tar, find, dpkg and apt do much of what they do on Linux. What they
-miss first: extended attributes, `/dev/fd`, `/proc` by process, pseudo-terminals, `chroot`, users other than root.
+Ubuntu 24.04's base system on a volume and links to it in `/`, its bash, coreutils, perl, tar, find, dpkg and apt do much of what they do on Linux. `ps`, `top`,
+`free` and process substitution work. What they miss first: pseudo-terminals, users other than root, file attributes with names.
 
 `bench` (`tests/glibc/bench.c`, in the initrd) says what the kernel's everyday work costs, and runs on Linux as well. Under the same QEMU without KVM, against
 Linux 6.8, mapping and touching memory, `mprotect`, threads, files, exec and loopback TCP take a tenth to a half of its time, fork about half, a wake across a pipe

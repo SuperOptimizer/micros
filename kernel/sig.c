@@ -165,7 +165,7 @@ static bool frame_push(Thread *t, Frame *f, int sig, const SigInfo *info, const 
     else if (fault)
         memcpy(&fr.info[4], &info->val, 8);
     else
-        fr.info[4] = info->pid;
+        fr.info[4] = info->pid, fr.info[5] = info->uid, memcpy(&fr.info[6], &info->val, 8);
     fl = irq_save();
     xsave(t->xsave); /* the vector and floating-point registers as the program left them; nothing in the kernel changes them */
     irq_restore(fl);
@@ -260,10 +260,20 @@ void sig_deliver(Frame *f, long nr)
     if (nr >= 0 && (long)f->rax == -ERESTART) f->rax = (uint64_t)nr, f->rip -= 2; /* nothing ran: the call as if never interrupted */
 }
 
-/* ---- alarms ---- */
+/* ---- alarms and timers ---- */
 
+typedef struct Alarm {
+    struct Alarm *next; /* among those that are set */
+    struct Alarm *more; /* of the same process */
+    Proc *p;
+    uint64_t ns, every; /* when (0: it is not set), and how often from then on */
+    int id, sig, tid;
+    int32_t over; /* times it should have gone off that nobody was told of */
+    uint64_t val;
+    bool wall;
+} Alarm;
 static Spin alarms;
-static Proc *alarm_list; /* those with one set */
+static Alarm *alarm_list;
 static WaitQ alarm_wait;
 static void alarmd(void *)
 {
@@ -271,42 +281,115 @@ static void alarmd(void *)
     spin_acquire(&alarms);
     for (;;) {
         uint64_t now = now_ns(), next = 0;
-        for (Proc **pp = &alarm_list, *p; (p = *pp);) {
-            if (p->alarm_ns <= now) {
-                sig_send(p, 0, SIGALRM, &(SigInfo){.code = 0x80});
-                if (!p->alarm_every) {
-                    *pp = p->alarm_next, p->alarm_ns = 0;
+        for (Alarm **pp = &alarm_list, *a; (a = *pp);) {
+            if (a->ns <= now) {
+                uint64_t late = a->every ? (now - a->ns) / a->every : 0;
+                a->over = (int32_t)MIN(late, 0x7fffffff);
+                if (a->sig) sig_send(a->p, a->tid, a->sig, a->id < 0 ? &(SigInfo){.code = 0x80} : &(SigInfo){.code = -2 /* SI_TIMER */, .pid = a->id, .uid = a->over, .val = a->val});
+                if (!a->every) {
+                    *pp = a->next, a->ns = 0;
                     continue;
                 }
-                p->alarm_ns = MAX(p->alarm_ns + p->alarm_every, now + 1);
+                a->ns += (late + 1) * a->every;
             }
-            if (!next || p->alarm_ns < next) next = p->alarm_ns;
-            pp = &p->alarm_next;
+            if (!next || a->ns < next) next = a->ns;
+            pp = &a->next;
         }
         wq_wait(&alarm_wait, &alarms, next, 0);
     }
 }
-/* SIGALRM for p in ns nanoseconds, and every `every` after that; ns 0: none. Returns how long the one before had left. */
-static uint64_t alarm_set(Proc *p, uint64_t ns, uint64_t every, uint64_t *was_every)
+static uint64_t alarm_left(const Alarm *a, uint64_t *every) /* alarms held */
 {
-    static atomic_bool started;
-    if (ns && !atomic_exchange(&started, true)) thread_spawn(alarmd, nullptr, "alarm", 0);
-    uint64_t f = spin_lock(&alarms), now = now_ns(), left = p->alarm_ns ? MAX(p->alarm_ns, now + 1) - now : 0;
-    if (was_every) *was_every = p->alarm_ns ? p->alarm_every : 0;
-    for (Proc **pp = &alarm_list; *pp; pp = &(*pp)->alarm_next)
-        if (*pp == p) {
-            *pp = p->alarm_next;
+    uint64_t now = now_ns();
+    *every = a && a->ns ? a->every : 0;
+    return a && a->ns ? MAX(a->ns, now + 1) - now : 0;
+}
+static void alarm_unset(Alarm *a) /* alarms held */
+{
+    for (Alarm **pp = &alarm_list; *pp; pp = &(*pp)->next)
+        if (*pp == a) {
+            *pp = a->next;
             break;
         }
-    p->alarm_ns = ns ? now + ns : 0, p->alarm_every = every;
-    if (ns) p->alarm_next = alarm_list, alarm_list = p;
+    a->ns = 0;
+}
+/* a goes off at `at`, and every `every` ns after that; at 0: not at all. Returns how long it had left, and how often it was to. */
+static uint64_t alarm_set(Alarm *a, uint64_t at, uint64_t every, uint64_t *was_every)
+{
+    static atomic_bool started;
+    if (at && !atomic_exchange(&started, true)) thread_spawn(alarmd, nullptr, "alarm", 0);
+    uint64_t f = spin_lock(&alarms), left = alarm_left(a, was_every);
+    alarm_unset(a);
+    if (at) a->ns = at, a->every = every, a->next = alarm_list, alarm_list = a;
     wq_wake(&alarm_wait, 1);
     spin_unlock(&alarms, f);
     return left;
 }
-void alarm_cancel(Proc *p)
+static Alarm *alarm_of(Proc *p) /* the process's one for SIGALRM; null: no memory */
 {
-    if (p->alarm_ns) alarm_set(p, 0, 0, nullptr);
+    if (p->alarm) return p->alarm;
+    Alarm *a = kzalloc(sizeof *a);
+    if (!a) return nullptr;
+    a->p = p, a->sig = SIGALRM, a->id = -1;
+    uint64_t f = spin_lock(&alarms);
+    if (!p->alarm) p->alarm = a, a = nullptr;
+    spin_unlock(&alarms, f);
+    kfree(a);
+    return p->alarm;
+}
+void alarm_cancel(Proc *p, bool all)
+{
+    uint64_t f = spin_lock(&alarms);
+    Alarm *a = p->timers, *own = all ? p->alarm : nullptr;
+    for (Alarm *t = a; t; t = t->more) alarm_unset(t);
+    if (own) alarm_unset(own), p->alarm = nullptr;
+    p->timers = nullptr;
+    spin_unlock(&alarms, f);
+    kfree(own);
+    for (Alarm *n; a; a = n) n = a->more, kfree(a);
+}
+static bool is_wall(uint64_t clock) { return clock == 0 || clock == 5 || clock == 8 || clock == 11; }
+static long timer_create(Proc *p, uint64_t clock, uint64_t uev, uint64_t uid)
+{
+    enum { SIGNAL, NONE, THREAD, THREAD_ID = 4 };
+    struct {
+        uint64_t val;
+        int32_t sig, how, tid, pad[11];
+    } ev = {.sig = SIGALRM, .how = SIGNAL};
+    static_assert(sizeof ev == 64);
+    if (!is_wall(clock) && clock != 1 && clock != 4 && clock != 6 && clock != 7 && clock != 9) return -EINVAL;
+    if (uev && copy_in(&ev, uev, sizeof ev)) return -EFAULT;
+    if ((ev.how != NONE && (ev.sig < 1 || ev.sig > 64)) || (ev.how != SIGNAL && ev.how != NONE && ev.how != THREAD_ID)) return -EINVAL;
+    Alarm *a = kzalloc(sizeof *a);
+    if (!a) return -EAGAIN;
+    a->p = p, a->sig = ev.how == NONE ? 0 : ev.sig, a->tid = ev.how == THREAD_ID ? ev.tid : 0, a->wall = is_wall(clock);
+    uint64_t f = spin_lock(&alarms);
+    a->id = p->timers ? p->timers->id + 1 : 0, a->val = uev ? ev.val : (uint64_t)a->id;
+    a->more = p->timers, p->timers = a;
+    int id = a->id;
+    spin_unlock(&alarms, f);
+    return copy_out(uid, &id, 4); /* (if that fails it is there and never set) */
+}
+static long timer_call(Proc *p, uint64_t nr, int id, uint64_t flags, uint64_t unew, uint64_t uold) /* settime, gettime, getoverrun, delete: 223 to 226 */
+{
+    uint64_t v[4] = {0}, every = 0, left = 0, f;
+    if (nr == 223 && (!unew || copy_in(v, unew, sizeof v))) return unew ? -EFAULT : -EINVAL;
+    if (v[1] >= 1000000000 || v[3] >= 1000000000 || (v[0] | v[2]) >> 33) return -EINVAL;
+    f = spin_lock(&alarms);
+    Alarm **pp = &p->timers, *a;
+    while ((a = *pp) && a->id != id) pp = &a->more;
+    int over = a ? a->over : 0;
+    if (a && nr != 223) left = alarm_left(a, &every);
+    if (a && nr == 226) alarm_unset(a), *pp = a->more;
+    spin_unlock(&alarms, f);
+    if (!a) return -EINVAL;
+    if (nr == 225) return over;
+    if (nr == 226) return kfree(a), 0;
+    if (nr == 223) {
+        uint64_t ns = v[2] * 1000000000 + v[3], base = a->wall ? wall_base : 0;
+        left = alarm_set(a, !ns ? 0 : flags & 1 ? (ns > base ? MAX(ns - base, 1) : 1) : now_ns() + ns, v[0] * 1000000000 + v[1], &every);
+    }
+    return uold ? copy_out(uold, (uint64_t[4]){every / 1000000000, every % 1000000000, left / 1000000000, left % 1000000000}, 32) : 0;
 }
 
 /* ---- system calls ---- */
@@ -416,11 +499,14 @@ static long sys_itimer(Proc *p, uint64_t which, uint64_t new, uint64_t old)
     uint64_t v[4] = {0}, left, every; /* interval then value, each seconds and microseconds */
     if (which) return -EINVAL;        /* the real-time one only */
     if (new && copy_in(v, new, sizeof v)) return -EFAULT;
-    if (new)
-        left = alarm_set(p, v[2] * 1000000000 + v[3] * 1000, v[0] * 1000000000 + v[1] * 1000, &every);
-    else {
-        uint64_t f = spin_lock(&alarms), now = now_ns();
-        left = p->alarm_ns ? MAX(p->alarm_ns, now + 1) - now : 0, every = left ? p->alarm_every : 0;
+    if (new) {
+        Alarm *a = alarm_of(p);
+        uint64_t ns = v[2] * 1000000000 + v[3] * 1000;
+        if (!a) return -ENOMEM;
+        left = alarm_set(a, ns ? now_ns() + ns : 0, v[0] * 1000000000 + v[1] * 1000, &every);
+    } else {
+        uint64_t f = spin_lock(&alarms);
+        left = alarm_left(p->alarm, &every);
         spin_unlock(&alarms, f);
     }
     uint64_t o[4] = {every / 1000000000, every % 1000000000 / 1000, left / 1000000000, left % 1000000000 / 1000};
@@ -440,7 +526,13 @@ long sig_syscall(Thread *t, Frame *f, uint64_t nr, const uint64_t a[6])
         thread_sleep_until(0, ATT_SIG | ATT_KILL);
         return -EINTR;
     case 36: return sys_itimer(p, a[0], 0, a[1]);
-    case 37: return (long)((alarm_set(p, a[0] * 1000000000, 0, nullptr) + 999999999) / 1000000000); /* alarm */
+    case 37: /* alarm */
+        if (!alarm_of(p)) return 0;
+        return (long)((alarm_set(p->alarm, a[0] ? now_ns() + (a[0] & 0xffffffff) * 1000000000 : 0, 0, &v) + 999999999) / 1000000000);
+    case 222: return timer_create(p, a[0], a[1], a[2]);
+    case 223: return timer_call(p, nr, (int)a[0], a[1], a[2], a[3]);
+    case 224: return timer_call(p, nr, (int)a[0], 0, 0, a[1]);
+    case 225: case 226: return timer_call(p, nr, (int)a[0], 0, 0, 0);
     case 38: return sys_itimer(p, a[0], a[1], a[2]);
     case 62: return proc_kill(p, (int)a[0], 0, (int)a[1]);
     case 127: /* rt_sigpending */

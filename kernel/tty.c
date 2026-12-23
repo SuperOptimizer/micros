@@ -168,3 +168,4 @@ void tty_foreground(int pgid)
     tty.pgrp = pgid;
     spin_unlock(&tty.lock, f);
 }
+int tty_group(void) { return *(volatile int *)&tty.pgrp; }

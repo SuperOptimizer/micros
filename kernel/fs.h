@@ -31,12 +31,14 @@ struct Node {
     uint64_t *pages, npages; /* ours otherwise: a physical page each, 0 where nothing has been written. Programs may have them mapped, too (node_map) */
     atomic_bool mapped;      /* some have had them so: its contents may be others at any time */
     char *link;              /* a symbolic link: where it points, `size` bytes */
-    uint8_t made;            /* PROC_*: made up when it is asked for */
-    struct Pipe *pipe;       /* a pipe with a name: what flows through it, while somebody has it open */
+    uint8_t made;            /* PROC_* and PID_*: made up when it is asked for */
+    int pid;                 /* ... from that process */
+    bool unnamed;            /* a pipe or a memory file that never had a name; what that file was to be called is in `link` */
+    struct Pipe *pipe;       /* a pipe: what flows through it, while somebody has it open */
     _Atomic(struct Lock *) locks; /* locks.c */
     struct Local *local;     /* a socket with a name: whose it is, while that is open (local.c) */
     /* a directory (tree) */
-    Node *parent; /* the one it is in */
+    Node *parent; /* the one it is in; another file's: one it has a name in, the last it got, or null once that is gone */
     Ent *ents, *last, **hash; /* in the order they came; and, once there are many, by name */
     uint32_t nents, nhash;
     uint64_t seq;
@@ -61,7 +63,7 @@ void ent_remove(Node *dir, Ent *e);
 bool fs_mount(Vol *v, const char *name, const char *other); /* a volume into "/", under the first of the names that is free. It gets a reference to its root */
 long fs_mount_at(Vol *v, Node *over); /* or in the place of a directory, which is there again once the volume has gone */
 void fs_unmount(Vol *v);              /* (tree) nobody is in it */
-size_t fs_mounts(char *t, size_t cap); /* what is mounted where, for /proc */
+size_t fs_mounts(char *t, size_t cap, bool info); /* what is mounted where, for /proc: as in mounts, or as in mountinfo */
 
 void fs_disk(const Blk *b, uint64_t rdev, bool gone); /* a disk or a partition has come, or is gone: so in /dev */
 
@@ -108,8 +110,18 @@ void disks_hold(bool on); /* on: from now until off nobody writes a file back, o
 void disk_stir(bool now); /* there is something to write: in a few seconds, or now */
 
 /* procfs.c */
-enum { PROC_CPUINFO = 1, PROC_MEMINFO, PROC_PNP, PROC_MOUNTS, PROC_PARTITIONS, PROC_PAGEMAP, PROC_EXE /* a link; the others are text */, SYS_BAR /* a device's memory: vfio.c */ };
-char *proc_text(int which, size_t *len);
+enum { /* Node.made */
+    PROC_CPUINFO = 1, PROC_MEMINFO, PROC_PNP, PROC_PARTITIONS, PROC_STAT, PROC_VMSTAT, PROC_UPTIME, PROC_LOADAVG, PROC_BOOT_ID, PROC_UUID, PROC_HOSTNAME, /* text about the machine */
+    PID_STAT, PID_STATM, PID_STATUS, PID_COMM, PID_CMDLINE, PID_ENVIRON, PID_MAPS, PID_LIMITS, PID_CGROUP, PID_MOUNTS, PID_MOUNTINFO, PID_OOM, PID_LOGINUID, /* and about process `pid`, or its thread `rdev` */
+    PID_PAGEMAP, SYS_BAR /* a device's memory: vfio.c */,
+    PROC_SELF, PROC_THREAD_SELF, PID_EXE, PID_CWD, PID_ROOT, PID_FD /* number `rdev` */, /* links */
+    PROC_TOP, PROC_PID, PID_FDS, PID_TASKS, PID_TASK, /* directories */
+};
+char *proc_text(const Node *n, size_t *len);
+long proc_write(const Node *n, const char *t);
+void proc_fresh(Node *dir, const char *name, size_t len); /* (tree) a made directory has what it should have now: under that name, or, if that is null, all of it */
+void proc_files_init(Node *(*make)(Node *dir, const char *name, uint32_t mode), Node *root);
+size_t files_list(int pid, int *v, size_t cap); /* (fs.c) the numbers a process has files under: how many, and as many of them as fit */
 
 /* mfs.c */
 struct Vol {

@@ -82,7 +82,7 @@ static void ep_close(File *f)
     spin_unlock(&lock, fl);
     kfree(e);
 }
-static const FileOps ep_ops = {.read = ep_rw, .write = ep_rw, .poll = ep_poll, .close = ep_close};
+static const FileOps ep_ops = {.name = "[eventpoll]", .read = ep_rw, .write = ep_rw, .poll = ep_poll, .close = ep_close};
 
 static long install(Proc *p, const FileOps *ops, void *priv, uint32_t flags) /* priv: from kmalloc, gone if this fails */
 {
@@ -211,7 +211,7 @@ static uint32_t ev_poll(File *f, uint32_t *stamp)
     return m;
 }
 static void ev_close(File *f) { kfree(f->priv); }
-static const FileOps ev_ops = {.read = ev_read, .write = ev_write, .poll = ev_poll, .close = ev_close};
+static const FileOps ev_ops = {.name = "[eventfd]", .read = ev_read, .write = ev_write, .poll = ev_poll, .close = ev_close};
 File *eventfd_get(Proc *p, uint64_t fd)
 {
     File *f = fd_get(p, fd);

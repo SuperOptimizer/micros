@@ -1,5 +1,6 @@
-/* What programs look up in /proc: this machine's processors and memory as text, written anew at each read. The tree
-   (fs.c) has a file for each, and /proc/self/exe, a link to the program that asks. The rest of Linux's /proc is not here. */
+/* /proc: the machine and its processes as text, written anew at each read, and links to what a process has open. The files are
+   nodes of the tree like all others, whose `made` says what they are of; those of a process come to be when somebody looks for them, and
+   go when somebody looks and it has ended. */
 #include "fs.h"
 
 /* The features of cpuid under the names Linux gives them, which are what programs look for: a register's bits from 0 up,
@@ -65,50 +66,381 @@ static size_t cpu_text(char *t, size_t cap) /* all but its number, which is all 
     return n;
 }
 typedef struct {
-    char *t; /* null: only how much it is */
-    size_t cap, n;
+    char *t;
+    size_t n, cap;
+    bool bad; /* there was no memory for all of it */
 } Text;
+[[gnu::format(printf, 2, 3)]] static void say(Text *x, const char *fmt, ...)
+{
+    for (;;) {
+        va_list ap;
+        va_start(ap, fmt);
+        size_t room = x->cap - x->n, l = (size_t)kvsnprintf(x->t + x->n, room, fmt, ap);
+        va_end(ap);
+        if (l < room) {
+            x->n += l;
+            return;
+        }
+        size_t cap = MAX(2 * x->cap, x->n + l + 1024);
+        char *t = x->bad ? nullptr : kmalloc(cap);
+        if (!t) {
+            x->bad = true;
+            return;
+        }
+        if (x->n) memcpy(t, x->t, x->n);
+        kfree(x->t), x->t = t, x->cap = cap;
+    }
+}
+
+/* ---- the machine ---- */
+
+static void cpuinfo(Text *x)
+{
+    enum { CPU = 4096 }; /* room for one processor: all the names above are under 2 KiB */
+    char *one = kmalloc(CPU);
+    if (!one) {
+        x->bad = true;
+        return;
+    }
+    one[cpu_text(one, CPU)] = 0;
+    for (int i = 0; i < ncpu; i++)
+        if (cpus[i] && atomic_load(&cpus[i]->online)) say(x, "processor\t: %d\n%s", i, one);
+    kfree(one);
+}
 static void part_line(Blk *b, uint64_t rdev, void *arg)
 {
-    Text *x = arg;
-    if (!x->t) x->cap += 64;
-    else if (x->cap - x->n >= 64)
-        x->n += (size_t)ksnprintf(x->t + x->n, 64, "%4d %8lu %10lu %s\n", BLK_MAJOR, (rdev & 0xff) | (rdev >> 12 & ~0xfful), b->nblocks * b->block_size / KiB, b->name);
+    say(arg, "%4d %8lu %10lu %s\n", BLK_MAJOR, (rdev & 0xff) | (rdev >> 12 & ~0xfful), b->nblocks * b->block_size / KiB, b->name);
 }
-static char *parts_text(size_t *len)
+static void mounts(Text *x, bool info)
 {
-    Text x = {.cap = 512}; /* (and some more, should there be more by then) */
-    parts_each(part_line, &x);
-    if (!(x.t = kmalloc(x.cap))) return nullptr;
-    x.n = (size_t)ksnprintf(x.t, x.cap, "major minor  #blocks  name\n\n");
-    parts_each(part_line, &x);
+    size_t cap = 4096;
+    rw_lock(&vols_lock, false);
+    for (Vol *v = vols; v; v = v->next) cap += 4 * PATH_MAX + 128;
+    char *t = kmalloc(cap);
+    if (t) t[fs_mounts(t, cap, info)] = 0;
+    rw_unlock(&vols_lock);
+    t ? say(x, "%s", t) : (void)(x->bad = true);
+    kfree(t);
+}
+static uint64_t ticks(uint64_t ns) { return ns / 10000000; } /* hundredths of a second, which is what times are told in */
+static uint64_t idle_ns(int cpu)
+{
+    uint64_t v[2] = {0};
+    thread_times(cpus[cpu]->idle, v);
+    return v[0] + v[1];
+}
+static void stat(Text *x)
+{
+    uint64_t now = now_ns(), all = 0, irqs = 0;
+    int n = 0, running = 0;
+    for (int i = 0; i < ncpu; i++)
+        if (atomic_load(&cpus[i]->online)) all += MIN(idle_ns(i), now), irqs += cpus[i]->irqs, running += cpus[i]->cur != cpus[i]->idle, n++;
+    say(x, "cpu  %lu 0 0 %lu 0 0 0 0 0 0\n", ticks((uint64_t)n * now - all), ticks(all));
+    for (int i = 0; i < ncpu; i++)
+        if (atomic_load(&cpus[i]->online)) say(x, "cpu%d %lu 0 0 %lu 0 0 0 0 0 0\n", i, ticks(now - MIN(idle_ns(i), now)), ticks(MIN(idle_ns(i), now)));
+    say(x, "intr %lu\nctxt 0\nbtime %lu\nprocesses %d\nprocs_running %d\nprocs_blocked 0\n", irqs, wall_base / 1000000000, proc_last(), MAX(running, 1));
+}
+static void uptime(Text *x)
+{
+    uint64_t up = now_ns() / 10000000, idle = 0;
+    for (int i = 0; i < ncpu; i++)
+        if (atomic_load(&cpus[i]->online)) idle += ticks(idle_ns(i));
+    say(x, "%lu.%02lu %lu.%02lu\n", up / 100, up % 100, idle / 100, idle % 100);
+}
+static void uuid(Text *x, uint64_t a, uint64_t b)
+{
+    a = (a & ~0xf000ull) | 0x4000, b = (b & ~(3ull << 62)) | 2ull << 62;
+    say(x, "%08lx-%04lx-%04lx-%04lx-%012lx\n", a >> 32, a >> 16 & 0xffff, a & 0xffff, b >> 48, b & 0xffffffffffff);
+}
+static void meminfo(Text *x)
+{
+    uint64_t total = pmm_total_bytes() / KiB, left = pmm_free_bytes() / KiB, cache = cache_bytes() / KiB; /* the cache keeps what it has: it is not available */
+    say(x, "MemTotal:       %8lu kB\nMemFree:        %8lu kB\nMemAvailable:   %8lu kB\nBuffers:        %8u kB\nCached:         %8lu kB\nSwapCached:     %8u kB\n", total, left, left, 0, cache, 0);
+    say(x, "SwapTotal:      %8u kB\nSwapFree:       %8u kB\nShmem:          %8u kB\nSReclaimable:   %8u kB\n", 0, 0, 0, 0);
+}
+
+/* ---- a process ---- */
+
+static void copied(Text *x, int pid, bool env) /* its arguments or its environment, as they are in its memory now */
+{
+    Space *s = proc_part(pid, PART_SPACE);
+    if (!s) return;
+    uint64_t at = s->args[env], end = s->args[env + 1];
+    char *b = kmalloc(PAGE);
+    if (!b) x->bad = true;
+    for (uint64_t c; b && at < end; at += c) {
+        c = MIN(end - at, PAGE - 1);
+        if (space_read(s, at, b, c)) break;
+        for (size_t i = 0; i < c; i += strlen(b + i) + 1) { /* (with the zeroes that end them) */
+            b[c] = 0;
+            size_t l = strlen(b + i);
+            say(x, "%s", b + i);
+            if (i + l < c) say(x, "%c", 0);
+        }
+    }
+    kfree(b);
+    space_put(s);
+}
+static void map_line(Text *x, Space *s, const char *exe, uint64_t a, uint64_t b, uint64_t flags)
+{
+    const char *name = b == STACK_TOP ? "[stack]" : a >= s->brk0 && b <= UP(s->brk, PAGE) && a < b ? "[heap]" : b <= s->brk0 && exe ? exe : "";
+    say(x, "%lx-%lx %c%c%c%c 00000000 00:00 0 %s%s\n", a, b, flags & PTE_U ? 'r' : '-', flags & PTE_W ? 'w' : '-', (flags & PTE_U) && !(flags & PTE_NX) ? 'x' : '-',
+        flags & PTE_COMMON ? 's' : 'p', *name ? "                         " : "", name);
+}
+static void maps(Text *x, int pid)
+{
+    Space *s = proc_part(pid, PART_SPACE);
+    if (!s) return;
+    char *exe = proc_part(pid, PART_EXE);
+    mutex_lock(&s->lock);
+    for (uint64_t va = 0, end, next; va < USER_END && !x->bad; va = end) {
+        next = uvm_next(s->root, va, USER_END, true);
+        uint64_t lo = next, hi = 0; /* what is reserved below that, and has no pages: the lowest of it */
+        for (const Vma *v = s->vmas; v && v->end > va; v = v->next)
+            if (next > va && v->start < next) lo = MAX(v->start, va), hi = MIN(v->end, next);
+        if (hi) {
+            map_line(x, s, exe, lo, end = hi, 0);
+            continue;
+        }
+        if ((end = next) >= USER_END) break;
+        UvmRun r = uvm_run(s->root, next);
+        if (next < s->brk0 && r.end > s->brk0) r.end = s->brk0;
+        map_line(x, s, exe, next, end = r.end, r.flags);
+    }
+    mutex_unlock(&s->lock);
+    space_put(s), kfree(exe);
+}
+static uint64_t count(int pid, uint64_t *there) /* the pages it has mapped, and those that are there */
+{
+    Space *s = proc_part(pid, PART_SPACE);
+    uint64_t all = 0;
+    *there = 0;
+    if (!s) return 0;
+    mutex_lock(&s->lock);
+    for (uint64_t va = 0; (va = uvm_next(s->root, va, USER_END, true)) < USER_END;) {
+        UvmRun r = uvm_run(s->root, va);
+        all += (r.end - va) / PAGE, *there += r.there, va = r.end;
+    }
+    mutex_unlock(&s->lock);
+    space_put(s);
+    return all;
+}
+static void pid_stat(Text *x, const ProcInfo *i)
+{
+    uint64_t there, all = count(i->pid, &there);
+    say(x, "%d (%s) %c %d %d %d %d %d 4194304 0 0 0 0 %lu %lu %lu %lu %d %d %d 0 %lu %lu %lu ", i->tid, i->name, i->state, i->ppid, i->pgid, i->sid, i->tty, i->fg,
+        ticks(i->spent[0]), ticks(i->spent[1]), ticks(i->kids[0]), ticks(i->kids[1]), 20 + i->nice, i->nice, i->nthreads, ticks(i->born), all * PAGE, there);
+    say(x, "18446744073709551615 0 0 0 0 0 %lu %lu %lu %lu 0 0 0 17 %u 0 0 0 0 0 0 0 0 0 0 0 0 0\n", i->pending & 0x7fffffff, i->blocked & 0x7fffffff, i->ignored & 0x7fffffff,
+        i->caught & 0x7fffffff, i->cpu);
+}
+static void pid_status(Text *x, const ProcInfo *i)
+{
+    uint64_t there, all = count(i->pid, &there) * PAGE / KiB;
+    there = there * PAGE / KiB;
+    say(x, "Name:\t%s\nUmask:\t%04o\nState:\t%c (%s)\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\n", i->name, i->umask, i->state,
+        i->state == 'R' ? "running" : i->state == 'S' ? "sleeping" : "zombie", i->pid, i->tid, i->ppid);
+    say(x, "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nFDSize:\t64\nGroups:\t0 \n");
+    if (i->state != 'Z') say(x, "VmPeak:\t%8lu kB\nVmSize:\t%8lu kB\nVmLck:\t%8u kB\nVmHWM:\t%8lu kB\nVmRSS:\t%8lu kB\nVmSwap:\t%8u kB\n", all, all, 0, there, there, 0);
+    say(x, "Threads:\t%d\nSigQ:\t0/0\nSigPnd:\t%016lx\nShdPnd:\t%016lx\nSigBlk:\t%016lx\nSigIgn:\t%016lx\nSigCgt:\t%016lx\n", i->nthreads, i->mine, i->pending, i->blocked, i->ignored, i->caught);
+    say(x, "CapInh:\t%016lx\nCapPrm:\t%016lx\nCapEff:\t%016lx\nCapBnd:\t%016lx\nCapAmb:\t%016lx\n", 0ul, ALL_CAPS, ALL_CAPS, ALL_CAPS, 0ul);
+    say(x, "NoNewPrivs:\t0\nSeccomp:\t0\nCpus_allowed:\t%lx\nCpus_allowed_list:\t0-%d\n", ncpu < 64 ? (1ul << ncpu) - 1 : ~0ul, ncpu - 1);
+}
+static void limits(Text *x, int pid)
+{
+    static const struct {
+        const char *name, *unit;
+    } l[16] = {{"cpu time", "seconds"}, {"file size", "bytes"}, {"data size", "bytes"}, {"stack size", "bytes"}, {"core file size", "bytes"}, {"resident set", "bytes"},
+               {"processes", "processes"}, {"open files", "files"}, {"locked memory", "bytes"}, {"address space", "bytes"}, {"file locks", "locks"}, {"pending signals", "signals"},
+               {"msgqueue size", "bytes"}, {"nice priority", ""}, {"realtime priority", ""}, {"realtime timeout", "us"}};
+    uint64_t v[16][2];
+    if (!proc_limits(pid, v)) return;
+    say(x, "%-26s%-21s%-21s%-10s\n", "Limit", "Soft Limit", "Hard Limit", "Units");
+    for (int i = 0; i < 16; i++) {
+        say(x, "Max %-22s", l[i].name);
+        for (int k = 0; k < 2; k++) v[i][k] == ~0ull ? say(x, "%-21s", "unlimited") : say(x, "%-21lu", v[i][k]);
+        say(x, "%-10s\n", l[i].unit);
+    }
+}
+
+char *proc_text(const Node *n, size_t *len) /* the caller's to free; null: no memory, or the process is no more (*len 0) */
+{
+    Text x = {0};
+    ProcInfo i;
+    uint64_t there, all;
+    static uint64_t boot_id[2];
+    *len = 1;
+    if (n->pid && !proc_info(n->pid, (int)n->rdev, &i)) return *len = 0, nullptr;
+    say(&x, "%s", "");
+    switch (n->made) {
+    case PROC_CPUINFO: cpuinfo(&x); break;
+    case PROC_MEMINFO: meminfo(&x); break;
+    case PROC_PARTITIONS: say(&x, "major minor  #blocks  name\n\n"), parts_each(part_line, &x); break;
+    case PROC_PNP: {
+        char *t = kmalloc(4096);
+        if (t) t[net_names(t, 4096)] = 0, say(&x, "%s", t);
+        x.bad |= !t, kfree(t);
+        break;
+    }
+    case PROC_STAT: stat(&x); break;
+    case PROC_VMSTAT: say(&x, "nr_free_pages %lu\nnr_mapped 0\npgpgin 0\npgpgout 0\npswpin 0\npswpout 0\npgfault 0\npgmajfault 0\n", pmm_free_bytes() / PAGE); break;
+    case PROC_UPTIME: uptime(&x); break;
+    case PROC_LOADAVG: say(&x, "0.00 0.00 0.00 1/%d %d\n", (int)proc_pids(nullptr, 0), proc_last()); break; /* (nobody keeps the averages) */
+    case PROC_BOOT_ID:
+        if (!boot_id[0]) boot_id[0] = rand64(), boot_id[1] = rand64();
+        uuid(&x, boot_id[0], boot_id[1]);
+        break;
+    case PROC_UUID: uuid(&x, rand64(), rand64()); break;
+    case PROC_HOSTNAME: say(&x, "%s\n", host_name); break;
+    case PID_STAT: pid_stat(&x, &i); break;
+    case PID_STATM: all = count(i.pid, &there), say(&x, "%lu %lu 0 0 0 %lu 0\n", all, there, all); break;
+    case PID_STATUS: pid_status(&x, &i); break;
+    case PID_COMM: say(&x, "%s\n", i.name); break;
+    case PID_CMDLINE: copied(&x, i.pid, false); break;
+    case PID_ENVIRON: copied(&x, i.pid, true); break;
+    case PID_MAPS: maps(&x, i.pid); break;
+    case PID_LIMITS: limits(&x, i.pid); break;
+    case PID_CGROUP: say(&x, "0::/\n"); break;
+    case PID_MOUNTS: mounts(&x, false); break;
+    case PID_MOUNTINFO: mounts(&x, true); break;
+    case PID_OOM: say(&x, "%d\n", i.adj); break;
+    case PID_LOGINUID: say(&x, "4294967295"); break;
+    }
+    if (x.bad) return kfree(x.t), nullptr;
     *len = x.n;
     return x.t;
 }
-char *proc_text(int which, size_t *len) /* the caller's to free; null: no memory */
+long proc_write(const Node *n, const char *t) /* what may be told to a file here */
 {
-    enum { CPU = 4096 }; /* room for one processor: all the names above are under 2 KiB */
-    size_t cap = which == PROC_CPUINFO ? (size_t)(ncpu + 1) * CPU : CPU, n = 0;
-    if (which == PROC_MOUNTS) rw_lock(&vols_lock, false);
-    for (Vol *v = which == PROC_MOUNTS ? vols : nullptr; v; v = v->next) cap += 4 * PATH_MAX + 128;
-    if (which == PROC_PARTITIONS) return parts_text(len);
-    char *t = kmalloc(cap);
-    if (which == PROC_MOUNTS && t) n = fs_mounts(t, cap);
-    if (which == PROC_MOUNTS) rw_unlock(&vols_lock);
-    if (!t) return nullptr;
-    if (which == PROC_CPUINFO) {
-        char *one = t + (size_t)ncpu * CPU; /* the last of it */
-        size_t l = cpu_text(one, CPU);
-        for (int i = 0; i < ncpu; i++)
-            if (cpus[i] && atomic_load(&cpus[i]->online)) n += (size_t)ksnprintf(t + n, 32, "processor\t: %d\n", i), memmove(t + n, one, l), n += l;
-    } else if (which == PROC_PNP) {
-        n = net_names(t, cap);
-    } else if (which == PROC_MOUNTS) {
-    } else {
-        uint64_t total = pmm_total_bytes() / KiB, left = pmm_free_bytes() / KiB; /* the cache keeps what it has: it is not available */
-        n = (size_t)ksnprintf(t, cap, "MemTotal:       %8lu kB\nMemFree:        %8lu kB\nMemAvailable:   %8lu kB\nBuffers:        %8u kB\nCached:         %8lu kB\n"
-                                      "SwapTotal:      %8u kB\nSwapFree:       %8u kB\n", total, left, left, 0, cache_bytes() / KiB, 0, 0);
+    int v = 0, sign = 1;
+    if (n->made == PID_COMM && n->pid) return proc_rename(n->pid, (int)n->rdev, t);
+    if (n->made != PID_OOM) return n->made == PID_LOGINUID ? 0 : -EINVAL;
+    if (*t == '-') sign = -1, t++;
+    if (*t < '0' || *t > '9') return -EINVAL;
+    while (*t >= '0' && *t <= '9' && v < 10000) v = v * 10 + *t++ - '0';
+    return v > 1000 ? -EINVAL : proc_adj(n->pid, sign * v);
+}
+
+/* ---- the tree (all with `tree` held) ---- */
+
+static Node *put(Node *dir, const char *name, uint32_t mode, int made, int pid, uint64_t rdev)
+{
+    Node *n = node_new(mode, nullptr);
+    Ent *e = n ? ent_new(name, strlen(name)) : nullptr;
+    if (e) n->made = (uint8_t)made, n->pid = pid, n->rdev = rdev, ent_attach(dir, e, n);
+    if (n) node_put(n); /* the name's reference keeps it */
+    return e ? n : nullptr;
+}
+static void drop(Node *dir, Ent *e) /* and all that is under it */
+{
+    if (TYPE(e->node) == S_IFDIR)
+        while (e->node->ents) drop(e->node, e->node->ents);
+    ent_remove(dir, e);
+}
+static int number(const char *s, size_t len)
+{
+    int v = 0;
+    if (!len || len > 9 || (*s == '0' && len > 1)) return -1;
+    for (; len; s++, len--) {
+        if (*s < '0' || *s > '9') return -1;
+        v = v * 10 + *s - '0';
     }
-    *len = n;
-    return t;
+    return v;
+}
+static void sorted(int *v, size_t n)
+{
+    for (size_t gap = n / 2; gap; gap /= 2)
+        for (size_t i = gap; i < n; i++)
+            for (size_t j = i; j >= gap && v[j - gap] > v[j]; j -= gap) {
+                int t = v[j];
+                v[j] = v[j - gap], v[j - gap] = t;
+            }
+}
+static void of_process(Node *dir, int pid, int tid) /* a process's directory, or, tid not 0, a thread's */
+{
+    static const struct {
+        const char *name;
+        uint32_t mode;
+        uint8_t made, thread;
+    } files[] = {{"stat", S_IFREG | 0444, PID_STAT, 1}, {"statm", S_IFREG | 0444, PID_STATM, 1}, {"status", S_IFREG | 0444, PID_STATUS, 1}, {"comm", S_IFREG | 0644, PID_COMM, 1},
+                 {"cmdline", S_IFREG | 0444, PID_CMDLINE, 1}, {"environ", S_IFREG | 0400, PID_ENVIRON, 1}, {"maps", S_IFREG | 0444, PID_MAPS, 1}, {"limits", S_IFREG | 0444, PID_LIMITS, 1},
+                 {"cgroup", S_IFREG | 0444, PID_CGROUP, 1}, {"mounts", S_IFREG | 0444, PID_MOUNTS, 1}, {"mountinfo", S_IFREG | 0444, PID_MOUNTINFO, 1}, {"oom_score_adj", S_IFREG | 0644, PID_OOM, 1},
+                 {"loginuid", S_IFREG | 0644, PID_LOGINUID, 1}, {"pagemap", S_IFREG | 0400, PID_PAGEMAP, 0}, {"exe", S_IFLNK | 0777, PID_EXE, 1}, {"cwd", S_IFLNK | 0777, PID_CWD, 1},
+                 {"root", S_IFLNK | 0777, PID_ROOT, 1}, {"fd", S_IFDIR | 0500, PID_FDS, 1}, {"task", S_IFDIR | 0555, PID_TASKS, 0}};
+    if (dir->ents || !dir->nlink) return; /* (somebody is in it still, and it has gone) */
+    for (unsigned i = 0; i < countof(files); i++)
+        if (!tid || files[i].thread) put(dir, files[i].name, files[i].mode, files[i].made, pid, files[i].made == PID_FDS ? 0 : (uint64_t)tid);
+}
+/* The numbers that are to be in dir now, and nothing else: those that are not there come, the others go. */
+static void numbers(Node *dir, const int *v, size_t n, uint32_t mode, int made)
+{
+    char name[12];
+    for (Ent *e = dir->ents, *next; e; e = next) {
+        next = e->next;
+        int k = number(e->name, e->len);
+        size_t lo = 0, hi = n;
+        while (lo < hi) v[(lo + hi) / 2] < k ? (lo = (lo + hi) / 2 + 1) : (hi = (lo + hi) / 2);
+        if (k >= 0 && (lo == n || v[lo] != k)) drop(dir, e);
+    }
+    for (size_t i = 0; i < n; i++) {
+        size_t l = (size_t)ksnprintf(name, sizeof name, "%d", v[i]);
+        if (!ent_find(dir, name, l)) put(dir, name, mode, made, made == PROC_PID ? v[i] : dir->pid, made == PROC_PID ? 0 : (uint64_t)v[i]);
+    }
+}
+void proc_fresh(Node *dir, const char *name, size_t len)
+{
+    int k = name ? number(name, len) : 0, one[1];
+    if (dir->made == PROC_PID || dir->made == PID_TASK) {
+        of_process(dir, dir->pid, (int)dir->rdev);
+        return;
+    }
+    if (k < 0 || !dir->nlink || (dir->made != PROC_TOP && dir->made != PID_FDS && dir->made != PID_TASKS)) return;
+    if (dir->made == PROC_TOP && name) { /* one of them: is it there, and the process as well? */
+        Ent *e = ent_find(dir, name, len);
+        bool lives = proc_there(k);
+        if (e && !lives) drop(dir, e);
+        if (!lives || e) return;
+    }
+    size_t cap = 0, n;
+    int *v = nullptr;
+    for (;;) { /* (more may come between the asking and the answer) */
+        n = dir->made == PROC_TOP ? proc_pids(v, cap) : dir->made == PID_TASKS ? proc_tids(dir->pid, v, cap) : files_list(dir->pid, v, cap);
+        if (n <= cap) break;
+        kfree(v);
+        if (!(v = kmalloc((cap = n + 16) * sizeof *v))) return;
+    }
+    sorted(v, n);
+    numbers(dir, v ? v : one, n, dir->made == PID_FDS ? S_IFLNK | 0700 : S_IFDIR | 0555, dir->made == PROC_TOP ? PROC_PID : dir->made == PID_FDS ? PID_FD : PID_TASK);
+    kfree(v);
+}
+void proc_files_init(Node *(*make)(Node *dir, const char *name, uint32_t mode), Node *root)
+{
+    static const struct {
+        const char *name;
+        uint8_t made;
+    } files[] = {{"cpuinfo", PROC_CPUINFO}, {"meminfo", PROC_MEMINFO}, {"partitions", PROC_PARTITIONS}, {"stat", PROC_STAT}, {"vmstat", PROC_VMSTAT}, {"uptime", PROC_UPTIME}, {"loadavg", PROC_LOADAVG}};
+    static const struct {
+        const char *dir, *name, *text;
+    } fixed[] = {{nullptr, "version", "Linux version 6.6.0-micros (micros) #1 SMP\n"}, {nullptr, "filesystems", "nodev\tproc\nnodev\ttmpfs\n\tmfs\n"}, {nullptr, "cmdline", "\n"},
+                 {nullptr, "swaps", "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"}, {"kernel", "ostype", "Linux\n"}, {"kernel", "osrelease", "6.6.0-micros\n"},
+                 {"kernel", "pid_max", "4194304\n"}, {"kernel", "ngroups_max", "65536\n"}, {"kernel", "cap_last_cap", "40\n"}, {"kernel", "overflowuid", "65534\n"},
+                 {"kernel", "overflowgid", "65534\n"}, {"kernel", "threads-max", "65536\n"}, {"vm", "overcommit_memory", "0\n"}, {"vm", "max_map_count", "1048576\n"},
+                 {"fs", "file-max", "9223372036854775807\n"}, {"fs", "nr_open", "65536\n"}, {"fs", "pipe-max-size", "65536\n"}};
+    static const struct {
+        const char *name, *to;
+    } links[] = {{"mounts", "self/mounts"}};
+    Node *proc = make(root, "proc", S_IFDIR | 0555), *sys = make(proc, "sys", S_IFDIR | 0555), *k = make(sys, "kernel", S_IFDIR | 0555), *rnd = make(k, "random", S_IFDIR | 0555), *n;
+    proc->made = PROC_TOP;
+    for (unsigned i = 0; i < countof(files); i++) make(proc, files[i].name, S_IFREG | 0444)->made = files[i].made;
+    for (unsigned i = 0; i < countof(fixed); i++) {
+        n = make(fixed[i].dir ? make(sys, fixed[i].dir, S_IFDIR | 0555) : proc, fixed[i].name, S_IFREG | 0444);
+        n->ro = (const uint8_t *)fixed[i].text, n->size = strlen(fixed[i].text);
+    }
+    for (unsigned i = 0; i < countof(links); i++) {
+        n = make(proc, links[i].name, S_IFLNK | 0777), n->size = strlen(links[i].to);
+        if ((n->link = kzalloc(n->size + 1))) memcpy(n->link, links[i].to, n->size);
+    }
+    make(k, "hostname", S_IFREG | 0444)->made = PROC_HOSTNAME;
+    make(rnd, "boot_id", S_IFREG | 0444)->made = PROC_BOOT_ID, make(rnd, "uuid", S_IFREG | 0444)->made = PROC_UUID;
+    make(proc, "self", S_IFLNK | 0777)->made = PROC_SELF, make(proc, "thread-self", S_IFLNK | 0777)->made = PROC_THREAD_SELF;
+    make(make(proc, "net", S_IFDIR | 0555), "pnp", S_IFREG | 0444)->made = PROC_PNP;
 }

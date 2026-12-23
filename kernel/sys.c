@@ -409,10 +409,20 @@ static long sys_getrandom(uint64_t buf, uint64_t n)
     }
     return (long)n;
 }
+char host_name[65] = "micros";
 static long sys_uname(uint64_t buf)
 {
-    static const char names[6][65] = {"Linux" /* whose system calls these are */, "micros", "6.6.0-micros", "micros", "x86_64", ""};
+    char names[6][65] = {"Linux" /* whose system calls these are */, "", "6.6.0-micros", "micros", "x86_64", "(none)"};
+    memcpy(names[1], host_name, sizeof host_name);
     return copy_out(buf, names, sizeof names);
+}
+static long sys_sethostname(uint64_t from, uint64_t n)
+{
+    char s[65] = "";
+    if (n > 64) return -EINVAL;
+    if (copy_in(s, from, n)) return -EFAULT;
+    memcpy(host_name, s, sizeof s);
+    return 0;
 }
 static long sys_arch_prctl(uint64_t code, uint64_t arg)
 {
@@ -430,12 +440,18 @@ static long sys_arch_prctl(uint64_t code, uint64_t arg)
     }
     return -EINVAL;
 }
-static long sys_rlimit(uint64_t resource, uint64_t old)
+static long sys_rlimit(Proc *p, uint64_t what, uint64_t new, uint64_t old)
 {
-    uint64_t lim[2] = {~0ull, ~0ull};
-    if (resource == 3) lim[0] = STACK_MAX;    /* stack */
-    if (resource == 7) lim[0] = lim[1] = 256; /* open files */
-    return old ? copy_out(old, lim, 16) : 0;
+    uint64_t v[2], was[2], f;
+    if (what > 15) return -EINVAL;
+    if (new && copy_in(v, new, 16)) return -EFAULT;
+    if (new && v[0] > v[1]) return -EINVAL;
+    if (new && what == 7 && v[1] > FD_MAX) return -EPERM;
+    f = spin_lock(&p->sig);
+    memcpy(was, p->lim[what], 16);
+    if (new) memcpy(p->lim[what], v, 16);
+    spin_unlock(&p->sig, f);
+    return old ? copy_out(old, was, 16) : 0;
 }
 static long sys_sysinfo(uint64_t buf)
 {
@@ -444,7 +460,7 @@ static long sys_sysinfo(uint64_t buf)
         uint16_t procs, pad;
         uint64_t totalhigh, freehigh;
         uint32_t unit;
-    } s = {.uptime = now_ns() / 1000000000, .totalram = pmm_total_bytes(), .freeram = pmm_free_bytes(), .procs = 1, .unit = 1};
+    } s = {.uptime = now_ns() / 1000000000, .totalram = pmm_total_bytes(), .freeram = pmm_free_bytes(), .procs = (uint16_t)MIN(proc_pids(nullptr, 0), 65535), .unit = 1};
     return copy_out(buf, &s, sizeof s);
 }
 static long sys_affinity(uint64_t len, uint64_t umask)
@@ -510,7 +526,7 @@ static void call(Frame *f)
     case 10: r = sys_mprotect(s, a, b, c); break;
     case 11: r = sys_munmap(s, a, b); break;
     case 12: r = sys_brk(s, a); break;
-    case 13: case 14: case 34: case 36: case 37: case 38: case 62: case 127: case 128: case 130: case 131: case 200: case 234:
+    case 13: case 14: case 34: case 36: case 37: case 38: case 62: case 127: case 128: case 130: case 131: case 200: case 222: case 223: case 224: case 225: case 226: case 234:
         r = sig_syscall(t, f, nr, arg);                                        /* signals and alarms */
         break;
     case 15:                                                                   /* rt_sigreturn: every register is the frame's, rax too */
@@ -546,7 +562,7 @@ static void call(Frame *f)
     case 61: r = proc_wait4(p, (int)a, b, c, d); break;                        /* wait4 */
     case 63: r = sys_uname(a); break;
     case 96: r = a ? put_time(a, wall_ns(), 1000) : 0; break;                  /* gettimeofday */
-    case 97: r = sys_rlimit(a, b); break;                                      /* getrlimit */
+    case 97: r = sys_rlimit(p, a, 0, b); break;                                /* getrlimit */
     case 98: r = sys_rusage(t, p, (int)a, b); break;                           /* getrusage */
     case 99: r = sys_sysinfo(a); break;
     case 100: r = sys_times(p, a); break;                                      /* times */
@@ -559,12 +575,27 @@ static void call(Frame *f)
     case 115: r = 0; break;                                                    /* getgroups: none */
     case 121: r = proc_pgid(p, (int)a, -1); break;                             /* getpgid */
     case 124: r = p->sid; break;                                               /* getsid */
-    case 157:                                                                  /* prctl: the thread's name */
-        r = a == 15 ? copy_str(t->name, b, sizeof t->name) : a == 16 ? copy_out(b, t->name, sizeof t->name) : -EINVAL;
-        if (a == 15) t->name[sizeof t->name - 1] = 0, r = 0;
+    case 135: r = a == 0xffffffff || !(a & 0xff) ? 0 : -EINVAL; break;          /* personality: Linux's, whatever is asked beside that */
+    case 142: r = b ? 0 : -EINVAL; break;                                      /* sched_setparam and the like: there is one way of taking turns */
+    case 143: r = b ? copy_out(b, zero, 4) : -EINVAL; break;                   /* sched_getparam */
+    case 144: r = b == 0 || b == 3 || b == 5 ? 0 : -EPERM; break;              /* sched_setscheduler: OTHER, BATCH, IDLE */
+    case 145: r = 0; break;                                                    /* sched_getscheduler */
+    case 146: case 147: r = a == 1 || a == 2 ? (nr == 146 ? 99 : 1) : a <= 5 ? 0 : -EINVAL; break; /* sched_get_priority_max, _min */
+    case 157: r = proc_prctl(p, a, b, c, d); break;
+    case 170: r = sys_sethostname(a, b); break;
+    case 171: r = b > 64 ? -EINVAL : 0; break;                                  /* setdomainname */
+    case 247: r = proc_waitid(p, (int)a, (int)b, c, d, arg[4]); break;         /* waitid */
+    case 251: case 252: r = 0; break;                                          /* ioprio_set, ioprio_get: none */
+    case 272:                                                                  /* unshare: what is always one's own; there are no namespaces */
+        r = a & ~0x50e00ull ? -EINVAL : a & 0x400 ? files_own(p) : 0;
+        break;
+    case 324: r = !a ? 0 : -EINVAL; break;                                      /* membarrier: none of its kinds */
+    case 424:                                                                  /* pidfd_send_signal */
+        r = -EBADF;
+        for (File *x = fd_get(p, a); x; file_put(x), x = nullptr) r = pidfd_pid(x) > 0 && !d ? proc_kill(p, pidfd_pid(x), 0, (int)b) : -EINVAL;
         break;
     case 158: r = sys_arch_prctl(a, b); break;
-    case 160: r = 0; break;                                                    /* setrlimit */
+    case 160: r = sys_rlimit(p, a, b, 0); break;                                /* setrlimit */
     case 201:                                                                  /* time */
         r = (long)(wall_ns() / 1000000000);
         if (a && copy_out(a, &r, 8)) r = -EFAULT;
@@ -577,7 +608,7 @@ static void call(Frame *f)
     case 229: r = a > 11 ? -EINVAL : b ? put_time(b, 1, 1) : 0; break;         /* clock_getres */
     case 230: r = a > 11 ? -EINVAL : sys_sleep(c, d, b & 1, wall(a) ? wall_base : 0); break;            /* clock_nanosleep */
     case 273: r = 0; break;                                                    /* set_robust_list */
-    case 302: r = a && a != (uint64_t)p->pid ? -ESRCH : sys_rlimit(b, d); break; /* prlimit64 */
+    case 302: r = a && a != (uint64_t)p->pid ? -ESRCH : sys_rlimit(p, b, c, d); break; /* prlimit64 */
     case 309:                                                                  /* getcpu: where this thread runs, and stays */
         r = (a && copy_out(a, &this_cpu()->id, 4)) || (b && copy_out(b, zero, 4)) ? -EFAULT : 0;
         break;
