@@ -380,7 +380,7 @@ int main(void)
     FAILS(mmap(0, 4096, PROT_READ, MAP_SHARED, f, (off_t)size), EINVAL);
     FAILS(mmap(0, 8192, PROT_READ, MAP_SHARED, f, (off_t)size - 4096), EINVAL);
     FAILS(mmap(0, 4096, PROT_READ, MAP_PRIVATE, f, 0), EINVAL);
-    FAILS(read(f, &w, 4), EBADF);
+    FAILS(read(f, &w, 4), EINVAL);
     q = mmap((void *)0x2000000000, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, f, 5 << 20); /* a part of it once more, where it is wanted */
     CHECK(q == (void *)0x2000000000);
     for (size_t i = 0; i < size / 4; i += 1021) CHECK(i % 1024 || p[i] == (uint32_t)i * 2654435761u), p[i] = (uint32_t)i * 40503u;

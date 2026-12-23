@@ -4,11 +4,12 @@
    registers are put on its own stack in the layout Linux uses (a handler may read and change them) and come back
    through rt_sigreturn. A sleep that a signal may end returns early for it; the system call then fails with EINTR, or
    is made again when the handler asked for that (SA_RESTART) or when there turned out to be nothing to run.
-   Stopping and continuing a process (SIGSTOP, ^Z) is not here: those signals do nothing unless they are caught. */
+   A signal that stops a process (SIGSTOP, ^Z) is not even pending: whoever sends it marks the process, and each of its threads stands
+   still before it goes back to its program; one that sleeps in a system call sleeps on. */
 #include "k.h"
 
-enum { SIG_DFL = 0, SIG_IGN = 1 };
-enum { SA_NOCLDWAIT = 2, SA_RESTORER = 0x04000000, SA_ONSTACK = 0x08000000, SA_RESTART = 0x10000000, SA_NODEFER = 0x40000000, SA_RESETHAND = 0x80000000 };
+enum { SIG_DFL = 0, SIG_IGN = 1, O_NONBLOCK = 0x800, O_CLOEXEC = 0x80000 };
+enum { SA_NOCLDSTOP = 1, SA_NOCLDWAIT = 2, SA_RESTORER = 0x04000000, SA_ONSTACK = 0x08000000, SA_RESTART = 0x10000000, SA_NODEFER = 0x40000000, SA_RESETHAND = 0x80000000 };
 enum { SIGILL = 4, SIGTRAP = 5, SIGBUS = 7, SIGFPE = 8, SIGKILL = 9, SIGSEGV = 11, SIGALRM = 14, SIGCHLD = 17, SIGCONT = 18, SIGSTOP = 19,
        SIGTSTP = 20, SIGTTIN = 21, SIGTTOU = 22, SIGURG = 23, SIGWINCH = 28 };
 #define BIT(sig)    (1ull << ((sig) - 1))
@@ -16,6 +17,8 @@ enum { SIGILL = 4, SIGTRAP = 5, SIGBUS = 7, SIGFPE = 8, SIGKILL = 9, SIGSEGV = 1
 #define FAULTS      (BIT(SIGILL) | BIT(SIGTRAP) | BIT(SIGBUS) | BIT(SIGFPE) | BIT(SIGSEGV))
 /* what does nothing unless the program says otherwise */
 #define DFL_IGNORE  (BIT(SIGCHLD) | BIT(SIGURG) | BIT(SIGWINCH) | BIT(SIGCONT) | BIT(SIGSTOP) | BIT(SIGTSTP) | BIT(SIGTTIN) | BIT(SIGTTOU))
+
+#define STOPS (BIT(SIGSTOP) | BIT(SIGTSTP) | BIT(SIGTTIN) | BIT(SIGTTOU))
 
 static bool ignored(Proc *p, int sig)
 {
@@ -45,11 +48,13 @@ static void set_mask(Proc *p, Thread *t, uint64_t mask)
         recalc(p, t);
 }
 
+static atomic_bool watched; /* somebody has used signalfd: a signal may be what a poll waits for */
 long sig_send(Proc *p, int tid, int sig, const SigInfo *info)
 {
     uint64_t bit = BIT(sig), f = spin_lock(&p->sig);
     Thread *t = p->threads;
     long r = 0;
+    p->sigcame++;
     if (tid)
         while (t && t->tid != tid) t = t->pnext;
     if (!t)
@@ -69,7 +74,41 @@ long sig_send(Proc *p, int tid, int sig, const SigInfo *info)
         }
     }
     spin_unlock(&p->sig, f);
+    if (atomic_load(&watched)) poll_notify();
     return r;
+}
+static void forget(Proc *p, uint64_t set) /* p->sig held */
+{
+    p->sigpending &= ~set;
+    for (Thread *t = p->threads; t; t = t->pnext) t->sigpending &= ~set;
+    sig_retarget(p);
+}
+bool sig_stops(int sig) { return sig && (STOPS & BIT(sig)); }
+int sig_halt(Proc *p, int sig, bool orphans)
+{
+    bool open = sig == SIGSTOP;
+    forget(p, BIT(SIGCONT));
+    for (Thread *t = p->threads; t; t = t->pnext) open |= !(t->sigmask & BIT(sig));
+    if (!open || p->act[sig - 1].handler != SIG_DFL) return -1;
+    if (p->exiting || p->stopped || (orphans && sig != SIGSTOP)) return 0;
+    p->stopped = true, p->stopsig = sig;
+    for (Thread *t = p->threads; t; t = t->pnext) thread_attention(t, ATT_STOP);
+    return 1;
+}
+bool sig_go(Proc *p)
+{
+    bool was = p->stopped;
+    forget(p, STOPS);
+    p->stopped = false;
+    wq_wake(&p->stop_wait, ALL);
+    return was;
+}
+void sig_news(Proc *parent, Proc *child, int code, int status)
+{
+    uint64_t f = spin_lock(&parent->sig);
+    SigAct a = parent->act[SIGCHLD - 1];
+    spin_unlock(&parent->sig, f);
+    if (a.handler != SIG_IGN && !(a.flags & SA_NOCLDSTOP)) sig_send(parent, 0, SIGCHLD, &(SigInfo){.code = code, .pid = child->pid, .val = (uint64_t)status});
 }
 bool sig_child(Proc *parent, Proc *child)
 {
@@ -222,7 +261,14 @@ void sig_deliver(Frame *f, long nr)
             spin_unlock(&p->sig, fl);
             thread_die(0);
         }
-        atomic_fetch_and(&t->attention, ~ATT_KILL);
+        atomic_fetch_and(&t->attention, ~(ATT_KILL | ATT_STOP));
+        if (p->stopped) {
+            wq_wait(&p->stop_wait, &p->sig, 0, ATT_KILL);
+            if (p->stopped) atomic_fetch_or(&t->attention, ATT_STOP); /* look again */
+            if (p->exiting) atomic_fetch_or(&t->attention, ATT_KILL);
+            spin_unlock(&p->sig, fl);
+            continue;
+        }
         uint64_t pend = (t->sigpending | p->sigpending) & ~t->sigmask, own = pend & t->sigpending & FAULTS;
         if (!pend) {
             if (t->restore_mask) /* sigsuspend and its like, and no handler ran: back to the mask it had, and look again */
@@ -240,9 +286,10 @@ void sig_deliver(Frame *f, long nr)
         } else
             p->sigpending &= ~BIT(sig), info = p->info[sig - 1];
         SigAct act = p->act[sig - 1];
-        bool skip = ignored(p, sig);
+        bool skip = ignored(p, sig), stop = act.handler == SIG_DFL && (STOPS & BIT(sig)); /* (blocked until now) */
         if ((act.flags & SA_RESETHAND) && act.handler > SIG_IGN) p->act[sig - 1].handler = SIG_DFL;
         spin_unlock(&p->sig, fl);
+        if (stop) proc_kill(nullptr, p->pid, 0, sig);
         if (skip) continue;
         if (act.handler == SIG_DFL) proc_exit(sig);
         if (nr >= 0 && (long)f->rax == -ERESTART) { /* the call the signal cut short: again after the handler, or failed */
@@ -271,6 +318,9 @@ typedef struct Alarm {
     int32_t over; /* times it should have gone off that nobody was told of */
     uint64_t val;
     bool wall;
+    bool file;      /* a timerfd: nobody gets a signal, */
+    uint64_t fired; /* and it is read how often it has gone off (alarms) */
+    uint32_t came;
 } Alarm;
 static Spin alarms;
 static Alarm *alarm_list;
@@ -285,6 +335,7 @@ static void alarmd(void *)
             if (a->ns <= now) {
                 uint64_t late = a->every ? (now - a->ns) / a->every : 0;
                 a->over = (int32_t)MIN(late, 0x7fffffff);
+                if (a->file) a->fired += late + 1, a->came++, poll_notify();
                 if (a->sig) sig_send(a->p, a->tid, a->sig, a->id < 0 ? &(SigInfo){.code = 0x80} : &(SigInfo){.code = -2 /* SI_TIMER */, .pid = a->id, .uid = a->over, .val = a->val});
                 if (!a->every) {
                     *pp = a->next, a->ns = 0;
@@ -370,6 +421,10 @@ static long timer_create(Proc *p, uint64_t clock, uint64_t uev, uint64_t uid)
     spin_unlock(&alarms, f);
     return copy_out(uid, &id, 4); /* (if that fails it is there and never set) */
 }
+static long put_times(uint64_t to, uint64_t every, uint64_t left)
+{
+    return copy_out(to, (uint64_t[4]){every / 1000000000, every % 1000000000, left / 1000000000, left % 1000000000}, 32);
+}
 static long timer_call(Proc *p, uint64_t nr, int id, uint64_t flags, uint64_t unew, uint64_t uold) /* settime, gettime, getoverrun, delete: 223 to 226 */
 {
     uint64_t v[4] = {0}, every = 0, left = 0, f;
@@ -389,7 +444,70 @@ static long timer_call(Proc *p, uint64_t nr, int id, uint64_t flags, uint64_t un
         uint64_t ns = v[2] * 1000000000 + v[3], base = a->wall ? wall_base : 0;
         left = alarm_set(a, !ns ? 0 : flags & 1 ? (ns > base ? MAX(ns - base, 1) : 1) : now_ns() + ns, v[0] * 1000000000 + v[1], &every);
     }
-    return uold ? copy_out(uold, (uint64_t[4]){every / 1000000000, every % 1000000000, left / 1000000000, left % 1000000000}, 32) : 0;
+    return uold ? put_times(uold, every, left) : 0;
+}
+
+static long tfd_read(File *f, uint64_t buf, uint64_t len, uint64_t)
+{
+    Alarm *a = f->priv;
+    if (len < 8) return -EINVAL;
+    for (;;) {
+        uint64_t gen = poll_begin(), fl = spin_lock(&alarms), n = a->fired;
+        a->fired = 0;
+        spin_unlock(&alarms, fl);
+        if (n) return copy_out(buf, &n, 8) ? -EFAULT : 8;
+        if (f->flags & O_NONBLOCK) return -EAGAIN;
+        if (poll_sleep(gen, 0) == INTERRUPTED) return -ERESTART;
+    }
+}
+static uint32_t tfd_poll(File *f, uint32_t *stamp)
+{
+    Alarm *a = f->priv;
+    uint64_t fl = spin_lock(&alarms);
+    uint32_t m = a->fired ? POLLIN : 0;
+    stamp[0] = a->came, stamp[1] = 0;
+    spin_unlock(&alarms, fl);
+    return m;
+}
+static void tfd_close(File *f)
+{
+    Alarm *a = f->priv;
+    uint64_t fl = spin_lock(&alarms);
+    alarm_unset(a);
+    spin_unlock(&alarms, fl);
+    kfree(a);
+}
+static const FileOps tfd_ops = {.name = "[timerfd]", .read = tfd_read, .poll = tfd_poll, .close = tfd_close};
+static long tfd_call(Proc *p, uint64_t nr, const uint64_t a[6]) /* timerfd_create, settime, gettime: 283, 286, 287 */
+{
+    uint64_t v[4], every = 0, left;
+    if (nr == 283) {
+        if ((!is_wall(a[0]) && a[0] != 1 && a[0] != 7 && a[0] != 9) || (a[1] & ~(uint64_t)(O_NONBLOCK | O_CLOEXEC))) return -EINVAL;
+        Alarm *t = kzalloc(sizeof *t);
+        if (t) t->file = true, t->wall = is_wall(a[0]);
+        return fd_make(p, &tfd_ops, t, (uint32_t)a[1]);
+    }
+    if (nr == 286 && ((a[1] & ~3ull) || copy_in(v, a[2], sizeof v))) return a[1] & ~3ull ? -EINVAL : -EFAULT;
+    if (nr == 286 && (v[1] >= 1000000000 || v[3] >= 1000000000 || (v[0] | v[2]) >> 33)) return -EINVAL;
+    File *f = fd_get(p, a[0]);
+    if (!f || f->ops != &tfd_ops) {
+        if (f) file_put(f);
+        return f ? -EINVAL : -EBADF;
+    }
+    Alarm *t = f->priv;
+    if (nr == 286) {
+        uint64_t ns = v[2] * 1000000000 + v[3], base = t->wall ? wall_base : 0, fl = spin_lock(&alarms);
+        t->fired = 0;
+        spin_unlock(&alarms, fl);
+        left = alarm_set(t, !ns ? 0 : a[1] & 1 ? (ns > base ? MAX(ns - base, 1) : 1) : now_ns() + ns, v[0] * 1000000000 + v[1], &every);
+    } else {
+        uint64_t fl = spin_lock(&alarms);
+        left = alarm_left(t, &every);
+        spin_unlock(&alarms, fl);
+    }
+    file_put(f);
+    uint64_t to = nr == 286 ? a[3] : a[1];
+    return to && put_times(to, every, left) ? -EFAULT : 0;
 }
 
 /* ---- system calls ---- */
@@ -446,6 +564,72 @@ static long sys_sigprocmask(Thread *t, uint64_t how, uint64_t new, uint64_t old,
     }
     return old && copy_out(old, &was, 8) ? -EFAULT : 0;
 }
+static int take(Proc *p, Thread *t, uint64_t set, SigInfo *info) /* p->sig held: a pending one of them is not that any more; or 0 */
+{
+    uint64_t pend = (t->sigpending | p->sigpending) & set;
+    int sig = pend ? __builtin_ctzl(pend) + 1 : 0;
+    *info = (SigInfo){.code = -6};
+    if (sig && (t->sigpending & BIT(sig)))
+        t->sigpending &= ~BIT(sig);
+    else if (sig)
+        p->sigpending &= ~BIT(sig), *info = p->info[sig - 1];
+    if (sig) recalc(p, t);
+    return sig;
+}
+/* signalfd: signals, which whoever reads has blocked, as something to read. */
+static long sfd_read(File *f, uint64_t buf, uint64_t len, uint64_t)
+{
+    Thread *t = this_thread();
+    Proc *p = t->proc;
+    long done = 0;
+    if (len < 128) return -EINVAL;
+    while ((uint64_t)done + 128 <= len) {
+        SigInfo i;
+        uint64_t gen = poll_begin(), fl = spin_lock(&p->sig);
+        int sig = take(p, t, *(uint64_t *)f->priv, &i);
+        spin_unlock(&p->sig, fl);
+        if (sig) {
+            bool timer = i.code == -2;
+            uint32_t out[32] = {(uint32_t)sig, 0, (uint32_t)i.code, timer ? 0 : (uint32_t)i.pid, timer ? 0 : (uint32_t)i.uid, 0, timer ? (uint32_t)i.pid : 0, 0, timer ? (uint32_t)i.uid : 0, 0,
+                                sig == SIGCHLD ? (uint32_t)i.val : 0, (uint32_t)i.val, (uint32_t)i.val, (uint32_t)(i.val >> 32)};
+            if (copy_out(buf + (uint64_t)done, out, 128)) return done ? done : -EFAULT;
+            done += 128;
+        } else if (done)
+            break;
+        else if (f->flags & O_NONBLOCK) return -EAGAIN;
+        else if (poll_sleep(gen, 0) == INTERRUPTED) return -ERESTART;
+    }
+    return done;
+}
+static uint32_t sfd_poll(File *f, uint32_t *stamp)
+{
+    Thread *t = this_thread();
+    uint64_t fl = spin_lock(&t->proc->sig);
+    uint32_t m = (t->sigpending | t->proc->sigpending) & *(uint64_t *)f->priv ? POLLIN : 0;
+    spin_unlock(&t->proc->sig, fl);
+    stamp[0] = t->proc->sigcame, stamp[1] = 0;
+    return m;
+}
+static void sfd_close(File *f) { kfree(f->priv); }
+static const FileOps sfd_ops = {.name = "[signalfd]", .read = sfd_read, .poll = sfd_poll, .close = sfd_close};
+static long sys_signalfd(Proc *p, int fd, uint64_t uset, uint64_t size, uint64_t flags)
+{
+    uint64_t set;
+    if (size != 8 || (flags & ~(uint64_t)(O_NONBLOCK | O_CLOEXEC))) return -EINVAL;
+    if (copy_in(&set, uset, 8)) return -EFAULT;
+    set &= ~UNBLOCKABLE;
+    if (fd >= 0) { /* others from now on */
+        File *f = fd_get(p, (uint64_t)fd);
+        bool is = f && f->ops == &sfd_ops;
+        if (is) *(uint64_t *)f->priv = set, poll_notify();
+        if (f) file_put(f);
+        return is ? fd : f ? -EINVAL : -EBADF;
+    }
+    uint64_t *v = kmalloc(8);
+    if (v) *v = set;
+    atomic_store(&watched, true);
+    return fd_make(p, &sfd_ops, v, (uint32_t)flags);
+}
 /* sigtimedwait: one of `set`, which the caller has blocked, taken without any handler. */
 static long sys_sigtimedwait(Thread *t, uint64_t uset, uint64_t uinfo, uint64_t uts, uint64_t size)
 {
@@ -457,14 +641,9 @@ static long sys_sigtimedwait(Thread *t, uint64_t uset, uint64_t uinfo, uint64_t 
     if (uts) deadline = now_ns() + ts[0] * 1000000000 + ts[1];
     set &= ~UNBLOCKABLE;
     for (bool waited = false;; waited = true) {
-        uint64_t f = spin_lock(&p->sig), pend = (t->sigpending | p->sigpending) & set, mask = t->sigmask;
-        int sig = pend ? __builtin_ctzl(pend) + 1 : 0;
-        SigInfo info = {.code = -6};
-        if (sig && (t->sigpending & BIT(sig)))
-            t->sigpending &= ~BIT(sig);
-        else if (sig)
-            p->sigpending &= ~BIT(sig), info = p->info[sig - 1];
-        if (sig) recalc(p, t);
+        uint64_t f = spin_lock(&p->sig), mask = t->sigmask;
+        SigInfo info;
+        int sig = take(p, t, set, &info);
         bool wait = !sig && !waited && !(uts && deadline <= now_ns());
         if (wait) set_mask(p, t, mask & ~set); /* unblocked while we sleep, so that their arrival ends the sleep */
         spin_unlock(&p->sig, f);
@@ -538,6 +717,9 @@ long sig_syscall(Thread *t, Frame *f, uint64_t nr, const uint64_t a[6])
     case 127: /* rt_sigpending */
         fl = spin_lock(&p->sig), v = (t->sigpending | p->sigpending) & t->sigmask, spin_unlock(&p->sig, fl);
         return a[1] != 8 ? -EINVAL : copy_out(a[0], &v, 8);
+    case 282: return sys_signalfd(p, (int)a[0], a[1], a[2], 0);
+    case 289: return sys_signalfd(p, (int)a[0], a[1], a[2], a[3]);
+    case 283: case 286: case 287: return tfd_call(p, nr, a);
     case 128: return sys_sigtimedwait(t, a[0], a[1], a[2], a[3]);
     case 130: /* rt_sigsuspend */
         if (!a[0]) return -EFAULT;

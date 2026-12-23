@@ -357,6 +357,7 @@ struct Thread {
     uint32_t alt_flags;
 };
 #define ATT_SIG  1u /* a signal it does not block is pending */
+#define ATT_STOP 4u /* its process is to stand still (SIGSTOP) */
 #define ATT_KILL 2u /* its process is ending, or another thread's exec is taking it over */
 enum { WOKEN, TIMEDOUT, INTERRUPTED }; /* how a sleep ended */
 typedef struct {
@@ -632,6 +633,7 @@ bool node_shares(File *f, bool write); /* does mmap with MAP_SHARED give the fil
 long node_map(File *f, uint64_t root, uint64_t va, uint64_t len, uint64_t off, uint64_t flags); /* then: so */
 File *file_new(const FileOps *ops, uint32_t flags, Node *n); /* an open file that is not of the tree, with one reference */
 long fd_install(Proc *p, File *f, bool cloexec);             /* ... under the lowest free number, or an error */
+long fd_make(Proc *p, const FileOps *ops, void *priv, uint32_t flags); /* a new one, open for both: its number. flags: O_NONBLOCK, O_CLOEXEC; priv: from kmalloc, gone if this fails */
 long fd_install2(Proc *p, File *f[2], bool cloexec, uint64_t ufds); /* two, whose numbers the program gets at ufds; the references are taken, whatever comes of it */
 void fd_drop(Proc *p, uint64_t fd);                          /* close(2) */
 bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r); /* false: not a call about files */
@@ -650,11 +652,19 @@ void eventfd_signal(File *f);            /* one more; from an interrupt, too */
 
 /* tty.c: the terminal, which is the console and what is typed at the serial port */
 extern const FileOps tty_ops;
+typedef struct Tty Tty; /* a terminal */
+extern const FileOps ptm_ops; /* the other end of a pseudo-terminal */
+long tty_open(File *f);          /* f->node says which: /dev/tty, /dev/console, /dev/ptmx, /dev/pts/N */
+void tty_put(Tty *y);
+Tty *tty_inherit(Proc *p);       /* p's controlling terminal, with a reference, or null */
+void tty_console(Proc *p);       /* p's is the console */
+void tty_leave(Proc *p, bool end); /* p is without one: it begins a session, or ends */
+void tty_info(Proc *p, int *dev, int *pgrp); /* (sig) for /proc: device number and foreground group, or 0 and -1 */
+bool dev_pts(int index, uint64_t rdev, bool gone); /* fs.c: /dev/pts/N comes or goes */
+long dev_open(Proc *p, const char *path, uint64_t flags); /* fs.c: open(2) of a path the kernel knows */
 void tty_init(void);
 void tty_input(char c);        /* a key was pressed, wherever keys come from; from an interrupt */
 void tty_screen(void); /* the screen is the terminal, if there is no serial port: its size */
-int tty_group(void);           /* which that is */
-void tty_foreground(int pgid); /* the process group that the terminal's keys signal (^C) */
 
 /* proc.c: processes and their threads; sys.c: Linux's system calls, so that a static Linux binary runs unchanged */
 typedef struct Vma {
@@ -692,6 +702,11 @@ struct Proc {
     uint64_t born; /* when it was made (now_ns) */
     int adj;       /* oom_score_adj: only kept */
     int pdeath;    /* the signal it wants when its parent ends (prctl) */
+    Tty *tty;      /* (sig) the terminal its session had when it was made or found one; it is still that if the terminal says so (tty.c) */
+    bool stopped;  /* (sig) it stands still until SIGCONT */
+    uint8_t news;  /* (procs) what its parent has not been told by wait: it has STOPPED, or CONTINUED */
+    int stopsig;
+    WaitQ stop_wait; /* its threads, meanwhile */
     bool heir;     /* what its descendants leave behind becomes its children (PR_SET_CHILD_SUBREAPER) */
     uint64_t lim[16][2]; /* setrlimit's, soft and hard; of them only the number of open files is held to (sig) */
     uint32_t umask;
@@ -703,6 +718,7 @@ struct Proc {
     Thread *survivor;
     WaitQ thread_wait;       /* for nthreads and unreaped to go down */
     uint64_t sigpending;     /* sent to the process: any thread that does not block it takes it */
+    uint32_t sigcame;        /* how many have been, to it or a thread */
     SigAct act[64];
     SigInfo info[64];        /* what came with each pending one */
     /* its alarm (sig.c's own lock) */
@@ -736,7 +752,11 @@ long proc_exec(Frame *f, uint64_t path, uint64_t argv, uint64_t envp);
 long proc_wait4(Proc *p, long pid, uint64_t status, uint64_t options, uint64_t rusage);
 void proc_times(Proc *p, uint64_t t[4]); /* ns: by the program, by the kernel for it, and both by the children it has waited for */
 long put_rusage(uint64_t to, const uint64_t t[2]); /* as getrusage says it, with nothing else counted */
-long proc_pgid(Proc *p, int pid, int set); /* getpgid, or with set >= 0 setpgid, of p itself (pid 0) or one of its children */
+long proc_pgid(Proc *p, int pid, int set);
+long proc_setsid(Proc *p);
+long proc_getsid(Proc *p, int pid);
+long proc_group_in(int pgid, int sid); /* 0: there is such a group in that session */
+bool proc_orphans(int pgid); /* nobody in the group has a parent who could continue it: outside of it, in the same session */ /* getpgid, or with set >= 0 setpgid, of p itself (pid 0) or one of its children */
 int proc_ppid(Proc *p);
 #define ALL_CAPS ((1ul << 41) - 1)
 typedef struct { /* what /proc tells of one, or of its thread `tid` */
@@ -782,6 +802,10 @@ void image_put(Image *m);
 
 /* sig.c: signals */
 long sig_send(Proc *p, int tid /* 0: the process */, int sig, const SigInfo *info); /* 0, or -ESRCH: no such thread */
+bool sig_stops(int sig); /* it is one of those that stop a process */
+int sig_halt(Proc *p, int sig, bool orphans); /* p->sig held: such a one has come; 1: p stands still now; 0: it is dropped; -1: p has something else to do about it */
+bool sig_go(Proc *p); /* p->sig held: SIGCONT has come; true: p had been standing still */
+void sig_news(Proc *parent, Proc *child, int code, int status); /* SIGCHLD for that */
 bool sig_child(Proc *parent, Proc *child); /* SIGCHLD for a child's end; true: the parent wants no zombie of it */
 bool sig_fault(int sig, int code, uint64_t addr); /* the running thread's own fault: true if a handler of its will take it */
 void sig_retarget(Proc *p);                /* p->sig held: the process's pending signals offered to its threads again */

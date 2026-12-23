@@ -84,7 +84,7 @@ static void ep_close(File *f)
 }
 static const FileOps ep_ops = {.name = "[eventpoll]", .read = ep_rw, .write = ep_rw, .poll = ep_poll, .close = ep_close};
 
-static long install(Proc *p, const FileOps *ops, void *priv, uint32_t flags) /* priv: from kmalloc, gone if this fails */
+long fd_make(Proc *p, const FileOps *ops, void *priv, uint32_t flags)
 {
     File *f = priv ? file_new(ops, 2 /* O_RDWR */ | (flags & O_NONBLOCK), nullptr) : nullptr;
     if (!f) {
@@ -101,7 +101,7 @@ static long ep_create(Proc *p, uint32_t flags)
     if (flags & ~(uint32_t)O_CLOEXEC) return -EINVAL;
     Epoll *e = kzalloc(sizeof *e);
     if (e) e->last = &e->first;
-    return install(p, &ep_ops, e, flags);
+    return fd_make(p, &ep_ops, e, flags);
 }
 static long ep_ctl(Epoll *e, int op, int fd, File *f, const Event *ev)
 {
@@ -232,7 +232,7 @@ static long ev_create(Proc *p, uint32_t n, uint32_t flags)
     if (flags & ~(uint32_t)(O_CLOEXEC | O_NONBLOCK | 1)) return -EINVAL;
     Counter *c = kzalloc(sizeof *c);
     if (c) c->n = n, c->one_by_one = flags & 1;
-    return install(p, &ev_ops, c, flags);
+    return fd_make(p, &ev_ops, c, flags);
 }
 
 static File *ep_get(Proc *p, uint64_t fd, long *r)

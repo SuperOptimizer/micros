@@ -74,6 +74,7 @@ long blk_sync(const Node *n);
 
 /* vfio.c */
 extern const FileOps vfio_ops, vfio_group_ops, vfio_bar_ops;
+enum { PTS_MAJOR = 136 };
 enum { VFIO_RDEV = DEV(10, 196), VFIO_GROUP_MAJOR = 240 };
 long vfio_open(File *f);
 void vfio_files(Node *(*make)(Node *dir, const char *name, uint32_t mode), Node *root); /* the files for them, and /sys */

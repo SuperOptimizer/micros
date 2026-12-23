@@ -8,7 +8,7 @@
 
 enum {
     O_ACCMODE = 3, O_RDONLY = 0, O_WRONLY = 1, O_CREAT = 0x40, O_EXCL = 0x80, O_TRUNC = 0x200, O_APPEND = 0x400, O_NONBLOCK = 0x800, O_DSYNC = 0x1000 /* O_SYNC has it too */, O_DIRECT = 0x4000,
-    O_DIRECTORY = 0x10000, O_NOFOLLOW = 0x20000, O_CLOEXEC = 0x80000,
+    O_NOCTTY = 0x100, O_DIRECTORY = 0x10000, O_NOFOLLOW = 0x20000, O_CLOEXEC = 0x80000,
     AT_FDCWD = -100, AT_SYMLINK_NOFOLLOW = 0x100, AT_REMOVEDIR = 0x200, AT_EMPTY_PATH = 0x1000, O_PATH = 0x200000,
     FEW = 64, PIPE_SIZE = 65536,
 };
@@ -589,7 +589,7 @@ static const struct {
     uint16_t rdev; /* major << 8 | minor, Linux's numbers */
     const FileOps *ops;
 } devs[] = {{"null", 0x103, &null_ops},     {"zero", 0x105, &zero_ops}, {"full", 0x107, &full_ops}, {"random", 0x108, &random_ops}, {"urandom", 0x109, &random_ops},
-            {"tty", 0x500, &tty_ops},       {"console", 0x501, &tty_ops},  {"vfio/vfio", VFIO_RDEV, &vfio_ops}};
+            {"tty", 0x500, &tty_ops},       {"console", 0x501, &tty_ops}, {"ptmx", 0x502, &ptm_ops},  {"vfio/vfio", VFIO_RDEV, &vfio_ops}};
 
 /* mmap with MAP_SHARED: the file's own pages at va, where there is nothing yet, all of them from now on; there is nothing behind its
    end. Only a file in memory has such pages. What fails leaves some, for the caller to take away. */
@@ -894,13 +894,13 @@ Files *files_new(void)
     long err;
     Files *fs = files_empty();
     Node *n = fs ? kwalk("/dev/console", &err) : nullptr;
-    File *f = n ? file_new(&tty_ops, 2 /* read and write */, n) : nullptr;
+    File *f = n ? file_new(&tty_ops, 2 /* read and write */ | O_NOCTTY, n) : nullptr;
     if (!f) {
         if (n) node_put(n);
         kfree(fs);
         return nullptr;
     }
-    f->refs = 3;
+    tty_open(f), f->refs = 3;
     fs->fd[0] = fs->fd[1] = fs->fd[2] = f;
     return fs;
 }
@@ -962,6 +962,7 @@ static long open_node(Proc *p, Node *n /* its reference is taken */, uint64_t fl
     for (unsigned i = 0; TYPE(n) == S_IFCHR && i < countof(devs); i++)
         if (devs[i].rdev == n->rdev) ops = devs[i].ops;
     if (TYPE(n) == S_IFCHR && n->rdev >> 8 == VFIO_GROUP_MAJOR) ops = &vfio_group_ops;
+    if (TYPE(n) == S_IFCHR && (n->rdev >> 8 & 0xfff) == PTS_MAJOR) ops = &tty_ops;
     if (flags & O_PATH) ops = &path_ops, flags &= O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, acc = 0; /* only the place, to start from or to ask about */
     long r = TYPE(n) == S_IFLNK && ops != &path_ops ? -ELOOP : (flags & O_DIRECTORY) && TYPE(n) != S_IFDIR ? -ENOTDIR : TYPE(n) == S_IFDIR && acc ? -EISDIR : TYPE(n) == S_IFSOCK && !ops ? -ENXIO : !ops ? -ENODEV : 0;
     if (!r && TYPE(n) == S_IFREG && (flags & O_TRUNC) && acc && !(n->made && (n->mode & 0200))) r = node_truncate(n, 0);
@@ -972,6 +973,7 @@ static long open_node(Proc *p, Node *n /* its reference is taken */, uint64_t fl
     }
     if (ops == &pipe_ops) r = pipe_open(f);
     if (ops == &blk_ops) r = blk_open(f);
+    if (ops == &tty_ops || ops == &ptm_ops) r = tty_open(f);
     if (ops == &vfio_ops || ops == &vfio_group_ops || ops == &vfio_bar_ops) r = vfio_open(f);
     if (r || (r = fd_put(p->files, f, 0, -1, flags & O_CLOEXEC)) < 0) file_put(f);
     return r;
@@ -1069,8 +1071,10 @@ static long rw(Proc *p, uint64_t fd, uint64_t buf, uint64_t n, bool write, const
     uint32_t acc = f->flags & O_ACCMODE;
     long r;
     n = MIN(n, 0x7ffff000);
-    if ((write ? !acc : acc == O_WRONLY) || !op)
+    if ((write ? !acc : acc == O_WRONLY) || f->ops == &path_ops)
         r = -EBADF;
+    else if (!op)
+        r = f->ops == &dir_ops && !write ? -EISDIR : -EINVAL;
     else if (!f->ops->seek)
         r = at ? -ESPIPE : op(f, buf, n, 0);
     else if (at)
@@ -1957,6 +1961,31 @@ void fs_disk(const Blk *b, uint64_t rdev, bool gone)
     }
     mutex_unlock(&tree);
 }
+bool dev_pts(int index, uint64_t rdev, bool gone)
+{
+    char name[12];
+    Node *dir = nullptr, *n = nullptr;
+    size_t l = (size_t)ksnprintf(name, sizeof name, "%d", index);
+    mutex_lock(&tree);
+    Node *dev = find(root, "dev");
+    if (dev && TYPE(dev) == S_IFDIR) dir = find(dev, "pts");
+    Ent *e = dir && TYPE(dir) == S_IFDIR ? ent_find(dir, name, l) : nullptr;
+    if (gone && e) ent_remove(dir, e);
+    if (!gone && dir && !e && !dir->vol && (n = node_new(S_IFCHR | 0620, nullptr))) {
+        n->rdev = rdev;
+        bool ok = link(dir, name, n);
+        node_put(n);
+        if (!ok) n = nullptr;
+    }
+    mutex_unlock(&tree);
+    return n;
+}
+long dev_open(Proc *p, const char *path, uint64_t flags)
+{
+    long err;
+    Node *n = kwalk(path, &err);
+    return n ? open_node(p, n, flags) : err;
+}
 static void disk_node(Blk *b, uint64_t rdev, void *) { fs_disk(b, rdev, false); }
 void fs_init(void)
 {
@@ -1996,7 +2025,7 @@ void fs_init(void)
     if (blks) parts_find();
     parts_each(disk_node, nullptr);
     make(root, "tmp", S_IFDIR | 01777), make(root, "run", S_IFDIR | 0755);
-    make(dev, "shm", S_IFDIR | 01777), proc_files_init(make, root);
+    make(dev, "shm", S_IFDIR | 01777), make(dev, "pts", S_IFDIR | 0755), proc_files_init(make, root);
     static const char *const links[][2] = {{"fd", "/proc/self/fd"}, {"stdin", "/proc/self/fd/0"}, {"stdout", "/proc/self/fd/1"}, {"stderr", "/proc/self/fd/2"}};
     for (unsigned i = 0; i < countof(links); i++) {
         Node *n = make(dev, links[i][0], S_IFLNK | 0777);

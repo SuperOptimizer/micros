@@ -186,6 +186,7 @@ void thread_die(int status)
     while (p->unreaped) wq_sleep(&p->thread_wait, &p->sig); /* so that whoever waits for the process finds all of it gone */
     spin_unlock(&p->sig, f);
     alarm_cancel(p, true);
+    tty_leave(p, true);
     thread_leave_user();
     space_put(p->space), files_put(p->files), node_put(p->cwd), node_put(p->root), kfree(p->exe);
     thread_charge(t, now_ns()); /* giving everything back was its work too */
@@ -278,8 +279,10 @@ long put_rusage(uint64_t to, const uint64_t t[2])
     uint64_t r[18] = {t[0] / 1000000000, t[0] % 1000000000 / 1000, t[1] / 1000000000, t[1] % 1000000000 / 1000};
     return copy_out(to, r, sizeof r);
 }
-/* A child's end: its number and *status, and its time; 0: not yet, and nobody was to wait; or an error. keep: it stays to be asked about again. */
-static long wait_for(Proc *p, long pid, bool wait, bool keep, int *status, uint64_t t[2])
+/* A child's end, or that it stopped or goes on: its number and *status, and its time; 0: not yet, and nobody was to wait; or an error. KEEP: it stays
+   to be asked about again. */
+enum { NOHANG = 1, STOPPED = 2, ENDED = 4, CONTINUED = 8, KEEP = 0x1000000 }; /* waitid(2)'s, and wait4's but for ENDED, which it always means */
+static long wait_for(Proc *p, long pid, uint32_t how, int *status, uint64_t t[2])
 {
     uint64_t f = spin_lock(&procs);
     for (;;) {
@@ -288,9 +291,17 @@ static long wait_for(Proc *p, long pid, bool wait, bool keep, int *status, uint6
         for (; (c = *pp); pp = &c->sibling) { /* pid: that child; -1: any; 0 or -group: any in the group */
             if (pid > 0 ? c->pid != pid : pid != -1 && c->pgid != (pid ? -pid : p->pgid)) continue;
             any = true;
-            if (c->exited) break;
+            if (c->exited ? how & ENDED : c->news & how) break;
+        }
+        if (c && !c->exited) {
+            int id = c->pid;
+            *status = c->news == STOPPED ? c->stopsig << 8 | 0x7f : 0xffff, t[0] = t[1] = 0;
+            if (!(how & KEEP)) c->news = 0;
+            spin_unlock(&procs, f);
+            return id;
         }
         if (c) {
+            bool keep = how & KEEP;
             int id = c->pid;
             *status = c->status;
             t[0] = c->spent[0] + c->kids[0], t[1] = c->spent[1] + c->kids[1];
@@ -299,7 +310,7 @@ static long wait_for(Proc *p, long pid, bool wait, bool keep, int *status, uint6
             if (!keep) reap(c);
             return id;
         }
-        if (!any || !wait) {
+        if (!any || (how & NOHANG)) {
             spin_unlock(&procs, f);
             return any ? 0 : -ECHILD;
         }
@@ -313,12 +324,12 @@ long proc_wait4(Proc *p, long pid, uint64_t ustatus, uint64_t options, uint64_t 
 {
     int status;
     uint64_t t[2];
-    long r = wait_for(p, pid, !(options & 1 /* WNOHANG */), false, &status, t);
+    long r = wait_for(p, pid, (options & (NOHANG | STOPPED | CONTINUED)) | ENDED, &status, t);
     return r > 0 && ((ustatus && copy_out(ustatus, &status, 4)) || (rusage && put_rusage(rusage, t))) ? -EFAULT : r;
 }
 long proc_waitid(Proc *p, int which, long id, uint64_t uinfo, uint64_t options, uint64_t rusage)
 {
-    enum { P_ALL, P_PID, P_PGID, P_PIDFD, NOHANG = 1, EXITED = 4, NOWAIT = 0x1000000 };
+    enum { P_ALL, P_PID, P_PGID, P_PIDFD };
     int32_t info[32] = {0}, status;
     uint64_t t[2];
     if (which == P_PIDFD) {
@@ -327,11 +338,15 @@ long proc_waitid(Proc *p, int which, long id, uint64_t uinfo, uint64_t options, 
         if (f) file_put(f);
         if (id < 0) return -EBADF;
     }
-    if (which < 0 || which > P_PIDFD || (which == P_PID && id <= 0) || id < 0 || !(options & (EXITED | 2 | 8))) return -EINVAL;
-    if (!(options & EXITED)) return options & NOHANG ? 0 : -EINVAL; /* (nothing stops here, or goes on) */
-    long r = wait_for(p, which == P_ALL ? -1 : which != P_PGID ? id : id ? -id : 0, !(options & NOHANG), options & NOWAIT, &status, t);
+    if (which < 0 || which > P_PIDFD || (which == P_PID && id <= 0) || id < 0 || !(options & (ENDED | STOPPED | CONTINUED))) return -EINVAL;
+    long r = wait_for(p, which == P_ALL ? -1 : which != P_PGID ? id : id ? -id : 0, (uint32_t)options, &status, t);
     if (r < 0) return r;
-    if (r) info[0] = 17, info[2] = status & 0x7f ? 2 /* CLD_KILLED */ : 1, info[4] = (int)r, info[6] = status & 0x7f ? status & 0x7f : status >> 8;
+    if (r) {
+        int low = status & 0x7f;
+        info[0] = 17, info[4] = (int)r;
+        info[2] = status == 0xffff ? 6 /* CLD_CONTINUED */ : low == 0x7f ? 5 /* CLD_STOPPED */ : low ? 2 /* CLD_KILLED */ : 1;
+        info[6] = status == 0xffff ? 18 : low && low != 0x7f ? low : status >> 8;
+    }
     return (uinfo && copy_out(uinfo, info, sizeof info)) || (r && rusage && put_rusage(rusage, t)) ? -EFAULT : 0;
 }
 bool proc_info(int pid, int tid, ProcInfo *i)
@@ -341,8 +356,9 @@ bool proc_info(int pid, int tid, ProcInfo *i)
     bool ok = p;
     if (p) {
         *i = (ProcInfo){.pid = pid, .tid = tid ? tid : pid, .ppid = p->parent ? p->parent->pid : 0, .pgid = p->pgid, .sid = p->sid, .adj = p->adj, .umask = p->umask, .state = 'Z', .born = p->born,
-                        .kids = {p->kids[0], p->kids[1]}, .tty = 0x501, .fg = tty_group()};
+                        .kids = {p->kids[0], p->kids[1]}, };
         spin_acquire(&p->sig);
+        tty_info(p, &i->tty, &i->fg);
         memcpy(i->name, p->name, sizeof i->name);
         i->nthreads = p->nthreads, i->pending = p->sigpending;
         for (int s = 0; s < 64; s++) i->ignored |= (uint64_t)(p->act[s].handler == 1) << s, i->caught |= (uint64_t)(p->act[s].handler > 1) << s;
@@ -354,6 +370,7 @@ bool proc_info(int pid, int tid, ProcInfo *i)
             i->nice = t->nice, i->cpu = atomic_load(&t->cpu)->id, i->blocked = t->sigmask, i->mine = t->sigpending;
             if (tid) memcpy(i->name, t->name, sizeof i->name);
         }
+        if (p->stopped && i->state != 'Z') i->state = 'T';
         ok = !tid || i->state != 'Z';
         spin_release(&p->sig);
     }
@@ -510,9 +527,63 @@ long proc_pgid(Proc *p, int pid, int set)
     if (!t && set < 0) /* reading: anyone's */
         for (t = all; t && t->pid != pid; t = t->next) {}
     long r = t ? t->pgid : -ESRCH;
-    if (t && set >= 0) t->pgid = set ? set : t->pid, r = 0;
+    if (t && set >= 0) {
+        int g = set ? set : t->pid;
+        Proc *in = all;
+        while (in && (in->pgid != g || in->sid != p->sid)) in = in->next;
+        r = t->sid == t->pid || t->sid != p->sid || (g != t->pid && !in) ? -EPERM : 0; /* who began a session leads its first group for good */
+        if (!r) t->pgid = g;
+    }
     spin_unlock(&procs, f);
     return r;
+}
+long proc_setsid(Proc *p)
+{
+    uint64_t f = spin_lock(&procs);
+    Proc *o = all;
+    while (o && o->pgid != p->pid) o = o->next; /* a group of its own cannot be in two sessions */
+    spin_unlock(&procs, f);
+    if (o) return -EPERM;
+    tty_leave(p, false);
+    f = spin_lock(&procs), p->sid = p->pgid = p->pid, spin_unlock(&procs, f);
+    return p->pid;
+}
+long proc_getsid(Proc *p, int pid)
+{
+    uint64_t f = spin_lock(&procs);
+    Proc *t = pid ? of(pid) : p;
+    long r = t ? t->sid : -ESRCH;
+    spin_unlock(&procs, f);
+    return r;
+}
+long proc_group_in(int pgid, int sid)
+{
+    uint64_t f = spin_lock(&procs);
+    Proc *p = all;
+    while (p && p->pgid != pgid) p = p->next;
+    long r = !p ? -ESRCH : p->sid != sid ? -EPERM : 0;
+    spin_unlock(&procs, f);
+    return r;
+}
+static bool orphans(int pgid) /* procs held */
+{
+    for (Proc *p = all; p; p = p->next)
+        if (p->pgid == pgid && !p->exited && p->parent && p->parent->pgid != pgid && p->parent->sid == p->sid) return false;
+    return true;
+}
+bool proc_orphans(int pgid)
+{
+    uint64_t f = spin_lock(&procs);
+    bool r = orphans(pgid);
+    spin_unlock(&procs, f);
+    return r;
+}
+static void tell(Proc *p, int news) /* procs held: p has stopped, or goes on */
+{
+    p->news = (uint8_t)news;
+    if (!p->parent) return;
+    sig_news(p->parent, p, news == STOPPED ? 5 : 6, news == STOPPED ? p->stopsig : 18);
+    wq_wake(&p->parent->child_wait, ALL);
 }
 long proc_nice(Proc *self, int which, int who, const int *set) /* which: 0 a thread, 1 a process group, 2 a user, of whom there is one */
 {
@@ -561,7 +632,19 @@ long proc_kill(Proc *from, long pid, int tid, int sig)
             if (r == -ESRCH && !tid) r = 0;
             continue;
         }
-        long one = sig ? sig_send(p, tid, sig, &info) : 0;
+        long one = 0;
+        int halt = -1;
+        if (sig_stops(sig)) {
+            bool lone = orphans(p->pgid);
+            spin_acquire(&p->sig), halt = sig_halt(p, sig, lone), spin_release(&p->sig);
+            if (halt > 0) tell(p, STOPPED);
+        } else if (sig == 18 /* SIGCONT */) {
+            spin_acquire(&p->sig);
+            bool was = sig_go(p);
+            spin_release(&p->sig);
+            if (was) tell(p, CONTINUED);
+        }
+        if (sig && halt < 0) one = sig_send(p, tid, sig, &info);
         if (r) r = one;
     }
     spin_unlock(&procs, f);
@@ -770,7 +853,7 @@ Proc *proc_spawn(const char *path, const char *const argv[], int cpu)
         return nullptr;
     }
     t->tid = p->pid, p->threads = t, p->nthreads = 1;
-    tty_foreground(p->pgid); /* what the kernel starts has the terminal */
+    tty_console(p); /* what the kernel starts has the console */
     uint64_t f = spin_lock(&procs);
     list(p);
     spin_unlock(&procs, f);
@@ -818,6 +901,7 @@ long proc_clone(Frame *f, uint64_t flags, uint64_t stack, uint64_t ptid, uint64_
         }
         fl = spin_lock(&p->sig), c->cwd = node_ref(p->cwd), c->root = node_ref(p->root), spin_unlock(&p->sig, fl);
         if (p->exe && (c->exe = kmalloc(strlen(p->exe) + 1))) memcpy(c->exe, p->exe, strlen(p->exe) + 1);
+        c->tty = tty_inherit(p);
         c->threads = n, c->nthreads = 1;
         fl = spin_lock(&p->sig);
         memcpy(c->act, p->act, sizeof c->act);
@@ -835,6 +919,7 @@ long proc_clone(Frame *f, uint64_t flags, uint64_t stack, uint64_t ptid, uint64_
     if (!c) {
         fl = spin_lock(&p->sig);
         bool dying = p->exiting;
+        if (p->stopped) atomic_fetch_or(&n->attention, ATT_STOP);
         if (!dying) n->pnext = p->threads, p->threads = n, p->nthreads++;
         spin_unlock(&p->sig, fl);
         if (dying) { /* the process is ending under us: no new thread, and we are about to find out why */

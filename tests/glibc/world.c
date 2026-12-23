@@ -297,6 +297,39 @@ static void from_file_to_file(void)
     CHECK(!unlink("/tmp/wl") && !unlink("/tmp/wa") && !unlink("/tmp/wb") && !close(a) && !close(b) && !close(p[0]) && !close(p[1]));
 }
 
+/* Signals and timers as files: signalfd, timerfd. */
+static void signal_files(void)
+{
+    enum { SFD = 289, TCREATE = 283, TSET = 286, TGET = 287 };
+    unsigned long set = 1ul << (SIGUSR1 - 1) | 1ul << (SIGCHLD - 1), n;
+    unsigned info[32];
+    long ts[4] = {0, 0, 0, 30000000}, was[4];
+    int fd, st;
+    CHECK(!syscall(14 /* rt_sigprocmask */, 0, &set, 0l, 8l));
+    CHECK((fd = (int)syscall(SFD, -1, &set, 8l, O_NONBLOCK | O_CLOEXEC)) >= 0 && fails(read(fd, info, sizeof info), EAGAIN) && fails(read(fd, info, 100), EINVAL));
+    struct pollfd p = {fd, POLLIN, 0};
+    CHECK(poll(&p, 1, 0) == 0 && !kill(getpid(), SIGUSR1) && poll(&p, 1, 0) == 1 && p.revents == POLLIN);
+    CHECK(read(fd, info, sizeof info) == 128 && info[0] == SIGUSR1 && (int)info[2] == 0 && info[3] == (unsigned)getpid() && poll(&p, 1, 0) == 0);
+    pid_t pid = fork();
+    if (!pid) usleep(20000), _exit(7);
+    CHECK(poll(&p, 1, 3000) == 1 && read(fd, info, sizeof info) == 128 && info[0] == SIGCHLD && info[2] == 1 && info[3] == (unsigned)pid && info[10] == 7 && waitpid(pid, &st, 0) == pid);
+    CHECK(syscall(SFD, fd, &(unsigned long){1ul << (SIGUSR2 - 1)}, 8l, 0l) == fd && !kill(getpid(), SIGUSR1) && poll(&p, 1, 0) == 0 && syscall(SFD, fd, &set, 8l, 0l) == fd && poll(&p, 1, 0) == 1);
+    CHECK(!fcntl(fd, F_SETFL, 0) && read(fd, info, sizeof info) == 128 && fails(syscall(SFD, 0, &set, 8l, 0l), EINVAL));
+    if (!(pid = fork())) usleep(20000), _exit(kill(getppid(), SIGUSR1));
+    CHECK(read(fd, info, sizeof info) == 128 && info[0] == SIGUSR1 && info[3] == (unsigned)pid && waitpid(pid, &st, 0) == pid && read(fd, info, sizeof info) == 128 && info[0] == SIGCHLD);
+    CHECK(!close(fd) && !syscall(14, 1, &set, 0l, 8l));
+
+    CHECK((fd = (int)syscall(TCREATE, 1, O_NONBLOCK)) >= 0 && fails(read(fd, &n, 8), EAGAIN) && !syscall(TGET, fd, was) && !was[2] && !was[3]);
+    p = (struct pollfd){fd, POLLIN, 0};
+    CHECK(poll(&p, 1, 0) == 0 && !syscall(TSET, fd, 0l, ts, 0l) && !syscall(TGET, fd, was) && was[3] > 0 && was[3] <= 30000000 && poll(&p, 1, 3000) == 1 && read(fd, &n, 8) == 8 && n == 1 && poll(&p, 1, 0) == 0);
+    ts[1] = 10000000, ts[3] = 1;
+    CHECK(!syscall(TSET, fd, 0l, ts, 0l) && !usleep(55000) && read(fd, &n, 8) == 8 && n >= 5 && !fcntl(fd, F_SETFL, 0) && read(fd, &n, 8) == 8 && n >= 1);
+    ts[1] = ts[3] = 0;
+    CHECK(!syscall(TSET, fd, 0l, ts, was) && was[1] == 10000000 && !usleep(20000) && !fcntl(fd, F_SETFL, O_NONBLOCK) && fails(read(fd, &n, 8), EAGAIN));
+    ts[2] = 1; /* a time long gone */
+    CHECK(!syscall(TSET, fd, 1l, ts, 0l) && poll(&p, 1, 3000) == 1 && read(fd, &n, 8) == 8 && n == 1 && fails(write(fd, &n, 8), EINVAL) && fails(syscall(TSET, 0, 0l, ts, 0l), EINVAL) && !close(fd));
+}
+
 int main(int argc, char **argv)
 {
     char c;
@@ -309,6 +342,7 @@ int main(int argc, char **argv)
     families();
     numbers();
     from_file_to_file();
+    signal_files();
     if (!failed) printf("world: ok\n");
     return failed != 0;
 }

@@ -526,7 +526,7 @@ static void call(Frame *f)
     case 10: r = sys_mprotect(s, a, b, c); break;
     case 11: r = sys_munmap(s, a, b); break;
     case 12: r = sys_brk(s, a); break;
-    case 13: case 14: case 34: case 36: case 37: case 38: case 62: case 127: case 128: case 130: case 131: case 200: case 222: case 223: case 224: case 225: case 226: case 234:
+    case 13: case 14: case 34: case 36: case 37: case 38: case 62: case 127: case 128: case 130: case 131: case 200: case 222: case 223: case 224: case 225: case 226: case 234: case 282: case 283: case 286: case 287: case 289:
         r = sig_syscall(t, f, nr, arg);                                        /* signals and alarms */
         break;
     case 15:                                                                   /* rt_sigreturn: every register is the frame's, rax too */
@@ -571,10 +571,10 @@ static void call(Frame *f)
     case 109: r = proc_pgid(p, (int)a, (int)b); break;                         /* setpgid */
     case 110: r = proc_ppid(p); break;                                         /* getppid */
     case 111: r = p->pgid; break;                                              /* getpgrp */
-    case 112: r = p->sid = p->pgid = p->pid; break;                            /* setsid */
+    case 112: r = proc_setsid(p); break;                          /* setsid */
     case 115: r = 0; break;                                                    /* getgroups: none */
     case 121: r = proc_pgid(p, (int)a, -1); break;                             /* getpgid */
-    case 124: r = p->sid; break;                                               /* getsid */
+    case 124: r = proc_getsid(p, (int)a); break;                                              /* getsid */
     case 135: r = a == 0xffffffff || !(a & 0xff) ? 0 : -EINVAL; break;          /* personality: Linux's, whatever is asked beside that */
     case 142: r = b ? 0 : -EINVAL; break;                                      /* sched_setparam and the like: there is one way of taking turns */
     case 143: r = b ? copy_out(b, zero, 4) : -EINVAL; break;                   /* sched_getparam */
@@ -582,6 +582,7 @@ static void call(Frame *f)
     case 145: r = 0; break;                                                    /* sched_getscheduler */
     case 146: case 147: r = a == 1 || a == 2 ? (nr == 146 ? 99 : 1) : a <= 5 ? 0 : -EINVAL; break; /* sched_get_priority_max, _min */
     case 157: r = proc_prctl(p, a, b, c, d); break;
+    case 153: r = 0; break;                                                    /* vhangup: getty then opens it anew anyway */
     case 170: r = sys_sethostname(a, b); break;
     case 171: r = b > 64 ? -EINVAL : 0; break;                                  /* setdomainname */
     case 247: r = proc_waitid(p, (int)a, (int)b, c, d, arg[4]); break;         /* waitid */
