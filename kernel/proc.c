@@ -85,7 +85,12 @@ static Space *space_clone(Space *from) /* the caller's own, copied: fork */
     for (Vma *v = from->vmas; v && (c = kmalloc(sizeof *c)); v = v->next, pp = &c->next) *c = (Vma){v->start, v->end, nullptr}, *pp = c;
     bool ok = c || !from->vmas;
     for (const Vma *v = from->unforked; ok && v; v = v->next) ok = vma_remove(&s->vmas, v->start, v->end);
-    if (!ok || uvm_copy(s->root, from->root, from->unforked)) space_put(s), s = nullptr;
+    if (ok) { /* no disk is writing to what is to be left to both: who writes to that gets another page */
+        rw_lock(&from->lent, true);
+        ok = !uvm_copy(s->root, from->root, from->unforked);
+        rw_unlock(&from->lent);
+    }
+    if (!ok) space_put(s), s = nullptr;
     return s;
 }
 
@@ -536,9 +541,7 @@ long space_read(Space *s, uint64_t va, void *buf, uint64_t n)
     mutex_lock(&s->lock); /* nothing goes from under us */
     for (uint64_t c; n; va += c, buf = (char *)buf + c, n -= c) {
         c = MIN(n, PAGE - va % PAGE);
-        uint64_t pa = uvm_resolve(s->root, va);
-        if (!pa && !uvm_flags(s->root, va)) break;
-        pa ? memcpy(buf, P2V(pa), c) : memset(buf, 0, c);
+        if (uvm_read(s->root, va, buf, c)) break;
     }
     mutex_unlock(&s->lock);
     return n ? -EFAULT : 0;
@@ -685,6 +688,13 @@ long proc_kill(Proc *from, long pid, int tid, int sig)
     return r == -ESRCH && refused ? -EPERM : r;
 }
 
+bool ureach(uint64_t dst, uint64_t n)
+{
+    if (!urange(dst, n)) return false;
+    for (uint64_t va = DOWN(dst, PAGE); va < dst + n; va += PAGE)
+        if (uvm_touch(cur()->space->root, va, PTE_W, false) <= 0) return false;
+    return true;
+}
 bool proc_trap(Frame *f)
 {
     static const uint8_t sigs[32] = {[0] = 8, [1] = 5, [3] = 5, [6] = 4, [16] = 8, [17] = 7, [19] = 8}; /* FPE TRAP ILL BUS; else SEGV */
@@ -696,7 +706,7 @@ bool proc_trap(Frame *f)
         Space *s = p->space;
         bool copying = !(f->cs & 3) && (f->rip == (uint64_t)ucopy_fault || f->rip == (uint64_t)ucopy_faultq); /* the kernel, for it */
         int there = 0;
-        if (!(f->err & 1) && addr < USER_END && ((f->cs & 3) || copying)) { /* nothing there: is something promised? */
+        if ((!(f->err & 1) || (f->err & 0xb) == 3) && addr < USER_END && ((f->cs & 3) || copying)) { /* nothing there, or not to be written to: is something promised, or a fork's? */
             if (f->rflags & 0x200) irq_on(); /* (off if the kernel copies with a lock held) */
             there = uvm_touch(s->root, addr, f->err & 2 ? PTE_W : 0, f->err & 16);
             irq_off();

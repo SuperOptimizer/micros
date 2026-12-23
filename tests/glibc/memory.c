@@ -1,5 +1,5 @@
 /* mremap: a mapping made shorter and longer, where it is and elsewhere, with small and large pages, and what is refused; and realloc,
-   which uses it. Then memory that is shared with children, and locks and semaphores in it; and files in memory, mapped. Says "memory: ok" and exits with 0, or says what failed. */
+   which uses it. What a fork leaves to both. Then memory that is shared with children, and locks and semaphores in it; and files in memory, mapped. Says "memory: ok" and exits with 0, or says what failed. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "lacks.h"
@@ -56,6 +58,158 @@ static int ended(pid_t pid)
     int st;
     return waitpid(pid, &st, 0) == pid && WIFEXITED(st) && !WEXITSTATUS(st);
 }
+/* fork: each has what was there, and nobody sees what another writes, on pages small and large, whatever is done to them before that. */
+#define THREADS 3
+static volatile int over;
+static uint64_t *counts; /* six pages, in each of which every thread has a word */
+static uint64_t *told;   /* how far each has come, in memory that no fork makes two of */
+static void *counting(void *x) /* none of what is written is ever lost, though another thread writes to the same page; and who has been told of it sees it */
+{
+    uintptr_t me = (uintptr_t)x, other = (me + 1) % THREADS;
+    for (uint64_t i = 0; !over; i++) {
+        uint64_t n = __atomic_load_n(&told[other], __ATOMIC_ACQUIRE);
+        for (int k = 0; k < 6; k++) {
+            volatile uint64_t *a = counts + (size_t)k * P / 8;
+            if (a[other] < n) return "not seen";
+            if (a[me] != i) return "lost";
+            a[me] = i + 1;
+        }
+        __atomic_store_n(&told[me], i + 1, __ATOMIC_RELEASE);
+    }
+    return NULL;
+}
+static void *watching(void *) /* the same, by one that writes nothing, and so never gets another page by itself */
+{
+    while (!over)
+        for (int t = 0; t < THREADS; t++) {
+            uint64_t n = __atomic_load_n(&told[t], __ATOMIC_ACQUIRE);
+            for (int k = 0; k < 6; k++)
+                if (((volatile uint64_t *)counts)[(size_t)k * P / 8 + (size_t)t] < n) return "not seen by who only reads";
+        }
+    return NULL;
+}
+static void forked(void)
+{
+    enum { RW = PROT_READ | PROT_WRITE, N = 5 * M + 3 * P };
+    char *a = map(NULL, N, RW, 0), *b, *ro = map(NULL, 3 * P, RW, 0);
+    int st, p[2];
+    pid_t pid, more = 0;
+    CHECK(a && ro);
+    fill(a, 0, N), fill(ro, 0, 3 * P);
+    CHECK(!mprotect(ro, 3 * P, PROT_READ));
+    for (int round = 0; round < 3; round++) { /* the child writes first; the parent does; both, while a grandchild looks on */
+        CHECK(!pipe(p));
+        if (!(pid = fork())) {
+            char c;
+            int ok = is(a, N, 0);
+            close(p[1]);
+            if (round) ok = ok && read(p[0], &c, 1) == 0 && is(a, N, 0); /* the parent has written */
+            if (round == 2 && !(more = fork())) {
+                usleep(20000);
+                _exit(!(is(a, N, 0) && !munmap(a, M) && is(a + M, N - M, M)));
+            }
+            for (size_t i = 0; i < N; i += P) *(uint64_t *)(a + i) = i;
+            for (size_t i = 0; i < N; i += P) ok = ok && *(uint64_t *)(a + i) == i;
+            ok = ok && !mprotect(ro, P, RW) && (ro[8] = 5) && is(ro, 3 * P, 0);
+            ok = ok && !madvise(a, 3 * M, MADV_DONTNEED) && zero(a, 3 * M) && (round != 2 || ended(more));
+            _exit(!ok);
+        }
+        close(p[0]);
+        if (round)
+            for (size_t i = round == 1 ? 0 : N - P;; i = round == 1 ? i + P : i - P) { /* upwards, downwards */
+                *(uint64_t *)(a + i) = ~i;
+                if (i == (round == 1 ? N - P : 0)) break;
+            }
+        close(p[1]);
+        CHECK(ended(pid) && !ro[8]);
+        if (round) {
+            int ok = 1;
+            for (size_t i = 0; i < N; i += P) ok = ok && *(uint64_t *)(a + i) == ~i;
+            CHECK(ok);
+        }
+        fill(a, 0, N);
+    }
+    /* what the parent does to them while the child has them: protection, moving, giving back; and what the kernel writes there */
+    CHECK(!pipe(p));
+    if (!(pid = fork())) {
+        char c;
+        close(p[1]);
+        _exit(!(read(p[0], &c, 1) == 0 && is(a, N, 0) && is(ro, 3 * P, 0) && !ro[8]));
+    }
+    close(p[0]);
+    CHECK(!mprotect(a, M, PROT_READ) && !mprotect(a + P, P, RW) && (a[P] = 1));
+    CHECK(!mprotect(ro, 2 * P, RW) && (ro[8] = 1));
+    b = mremap(a + 2 * M, 2 * M + P, 2 * M + P, MREMAP_MAYMOVE | MREMAP_FIXED, map(NULL, 2 * M + P, PROT_NONE, 0));
+    CHECK(b != MAP_FAILED && is(b, 2 * M + P, 2 * M) && (b[P] = 9) && !munmap(b, M) && !madvise(b + M, M, MADV_DONTNEED) && zero(b + M, M));
+    int q[2], fd = open("/dev/zero", O_RDONLY);
+    CHECK(!pipe(q) && write(q[1], "from a pipe", 12) == 12 && read(q[0], a + M + P - 5, 12) == 12 && !strcmp(a + M + P - 5, "from a pipe") && read(fd, a + M + 4 * P, 2 * P) == 2 * P && zero(a + M + 4 * P, 2 * P));
+    CHECK(fcntl(q[0], F_SETFL, O_NONBLOCK) != -1 && read(q[0], a, 1) == -1 && write(q[1], "x", 1) == 1 && read(q[0], ro + 2 * P, 1) == -1 && errno == EFAULT && read(q[0], a + M, 5) == 1 && a[M] == 'x');
+    CHECK(gone(a + 2 * M) && !close(p[1]) && ended(pid) && !munmap(a, N) && !munmap(ro, 3 * P) && !munmap(b + M, M + P));
+    close(q[0]), close(q[1]), close(fd);
+    for (int kind = 0; kind < 4; kind++) { /* sockets, into pages that a child has, in pieces; and a look before that */
+        char *to = map(NULL, 4 * P, RW, 0), text[3 * P];
+        fill(to, 0, 4 * P);
+        for (int i = 0; i < 3 * P; i++) text[i] = (char)(i * 7 + kind);
+        CHECK(!pipe(p) && !socketpair(AF_UNIX, kind % 2 ? SOCK_SEQPACKET : SOCK_STREAM, 0, q));
+        if (!(pid = fork())) {
+            char c;
+            close(p[1]);
+            _exit(!(read(p[0], &c, 1) == 0 && is(to, 4 * P, 0)));
+        }
+        struct iovec v[2] = {{to + 9, P}, {to + 9 + P + 8, 2 * P}};
+        struct msghdr m = {.msg_iov = v, .msg_iovlen = 2};
+        CHECK(write(q[1], text, P) == P && (kind % 2 || write(q[1], text + P, 2 * P) == 2 * P));
+        ssize_t n = recvmsg(q[0], &m, kind / 2 ? MSG_PEEK : 0), want = kind % 2 ? P : 3 * P;
+        CHECK(n == want && !memcmp(to + 9, text, P) && (kind % 2 || !memcmp(to + 9 + P + 8, text + P, 2 * P)));
+        if (kind / 2) CHECK(recvmsg(q[0], &m, 0) == want && !memcmp(to + 9, text, P));
+        CHECK(!close(p[0]) && !close(p[1]) && ended(pid) && !munmap(to, 4 * P) && !close(q[0]) && !close(q[1]));
+    }
+
+    /* nothing is copied that nobody writes to: more children than there would be memory for (32 of 128 MiB) */
+    if ((a = map(NULL, 128 * M, RW, 0))) {
+        pid_t kid[32];
+        fill(a, 0, 128 * M);
+        CHECK(!pipe(p));
+        for (int i = 0; i < 32; i++)
+            if (!(kid[i] = fork())) {
+                char c;
+                close(p[1]);
+                a[(size_t)i * 4 * M] = 3;
+                _exit(!(read(p[0], &c, 1) == 0 && a[(size_t)i * 4 * M] == 3 && *(uint64_t *)(a + (size_t)i * 4 * M + P) == ((size_t)i * 4 * M + P) * 0x9e3779b97f4a7c15 + 1));
+            }
+        close(p[0]), close(p[1]);
+        for (int i = 0; i < 32; i++) CHECK(kid[i] > 0 && ended(kid[i]));
+        CHECK(is(a, 128 * M, 0) && !munmap(a, 128 * M));
+    }
+
+    /* threads that write while the process is forked, time and again: nothing they write is lost, and no child sees it change */
+    pthread_t t[THREADS + 1];
+    counts = (uint64_t *)map(NULL, 2 * M, RW, 0), told = mmap(NULL, P, RW, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    for (uintptr_t i = 0; i < THREADS; i++) CHECK(!pthread_create(&t[i], NULL, counting, (void *)i));
+    CHECK(!pthread_create(&t[THREADS], NULL, watching, NULL));
+    for (int i = 0; i < 200; i++) {
+        if (!(pid = fork())) {
+            uint64_t was[6], bad = 0;
+            for (int k = 0; k < 6; k++) was[k] = counts[k * P / 8];
+            for (int j = 0; j < 20; j++)
+                for (int k = 0; k < 6; k++) bad |= was[k] ^ ((volatile uint64_t *)counts)[k * P / 8];
+            for (int k = 0; k < 6; k++) counts[k * P / 8 + 100] = 7;
+            _exit(bad != 0);
+        }
+        if (waitpid(pid, &st, 0) != pid || st) {
+            CHECK(!"what a child of a process with threads sees");
+            break;
+        }
+    }
+    over = 1;
+    for (int i = 0; i <= THREADS; i++) {
+        void *r = NULL;
+        CHECK(!pthread_join(t[i], &r));
+        if (r) printf("memory: of what threads write during a fork, some is %s\n", (char *)r), failed++;
+    }
+    CHECK(!counts[100] && !munmap(counts, 2 * M) && !munmap(told, P));
+}
+
 /* Memory that a process and its children all write to, on pages small and large, beside some that each has for itself. */
 static void shared(void)
 {
@@ -453,7 +607,7 @@ int main(int argc, char **argv)
     free(r), free(other);
 
     alarm(60); /* (whoever waits for ever has failed) */
-    shared();
+    forked(), shared();
     files();
 
     if (!failed) printf("memory: ok\n");

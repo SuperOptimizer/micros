@@ -369,9 +369,10 @@ static long madvise(Space *s, uint64_t addr, uint64_t len, uint64_t how)
     if (how == DONTNEED) { /* zeroes from now on (and a program's code again); but no disk is writing to what is given back */
         mutex_lock(&s->lock);
         rw_lock(&s->lent, true);
-        uvm_forget(s->root, addr, len);
+        int r = uvm_forget(s->root, addr, len);
         rw_unlock(&s->lent);
         mutex_unlock(&s->lock);
+        if (r) return -ENOMEM;
     }
     return 0;
 }

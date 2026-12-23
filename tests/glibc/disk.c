@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #define FITRIM 0xc0185879ul /* linux/fs.h's */
@@ -393,7 +394,7 @@ static void crowd(void)
 
 /* O_DIRECT: from the disk to where the program wants it, and still never anything but what the file holds. (Elsewhere a read that is not
    aligned may be refused.) */
-enum { AREA = 6 << 20 };
+enum { AREA = 6 << 20, MEG = 1 << 20 };
 static unsigned char *area_new(void)
 {
     unsigned char *p = mmap(NULL, AREA, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -459,6 +460,46 @@ static void *lender(void *arg)
     }
     if (fd >= 0) close(fd);
     return NULL;
+}
+/* Forks while a disk writes to the process's memory or reads from it: what comes is all there, whatever the children have and write; and theirs is theirs. */
+static atomic_int forking;
+static void *forker(void *arg)
+{
+    unsigned char *a = arg;
+    for (int i = 0, st; atomic_load(&forking); i++) {
+        pid_t pid = fork();
+        if (!pid) {
+            uint64_t sum[2] = {0};
+            for (size_t at = (size_t)(i % 4) * 4096; at < MEG; at += 4 * 4096) a[at] = 0xee;
+            for (int k = 0; k < 2; k++, usleep(i % 2 ? 2000 : 0)) /* it still has them while the parent goes on: they stay what they are */
+                for (size_t at = 0; at < MEG; at += 512) sum[k] = sum[k] * 31 + *(volatile uint64_t *)(a + at);
+            if (sum[0] != sum[1]) _exit(1);
+            for (size_t at = (size_t)(i % 4) * 4096; at < MEG; at += 4 * 4096)
+                if (a[at] != 0xee) _exit(1);
+            _exit(0);
+        }
+        CHECK(pid > 0 && waitpid(pid, &st, 0) == pid && !st);
+    }
+    return NULL;
+}
+static void split(void)
+{
+    unsigned char *a = area_new();
+    int fd = open("big", O_RDONLY | O_DIRECT), out = open("split", O_RDWR | O_CREAT | O_TRUNC | O_DIRECT, 0600);
+    pthread_t t;
+    atomic_store(&forking, 1);
+    CHECK(fd >= 0 && out >= 0 && !pthread_create(&t, NULL, forker, a));
+    double end = now() + 0.7;
+    for (int i = 0; now() < end; i++) {
+        off_t at = (off_t)(i * 7 % (BIG >> 20)) * MEG;
+        for (int k = 0; k < 40; k++) CHECK(pread(fd, a, MEG, (off_t)((i + k) % (BIG >> 20)) * MEG) == MEG); /* one after another: so that a fork comes in the middle of one */
+        CHECK(pread(fd, a, MEG, at) == MEG && same(a, (uint64_t)at, MEG, 7));
+        CHECK(pwrite(out, a, MEG, 0) == MEG);
+        fill(a, 0, MEG, (uint32_t)i); /* (not what is written) */
+        CHECK(pread(out, a, MEG, 0) == MEG && same(a, (uint64_t)at, MEG, 7));
+    }
+    atomic_store(&forking, 0);
+    CHECK(!pthread_join(t, NULL) && !close(fd) && !close(out) && !unlink("split"));
 }
 /* O_DIRECT, writing: from the program's memory to the disk, among writes and reads that go by way of the cache, over what is there, into holes, past
    the end; `shadow` is what the file should be. */
@@ -743,7 +784,7 @@ int main(int argc, char **argv)
         double t1 = now();
         big_check();
         double t2 = now();
-        direct(), taken(), direct_write(), overs(), given(), crowd();
+        direct(), split(), taken(), direct_write(), overs(), given(), crowd();
         sparse(0), mess_check(mess(-1)), small_check(1);
         for (int i = 0; i < WRITERS; i++) {
             char name[32];

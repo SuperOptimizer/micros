@@ -192,6 +192,7 @@ static void orphan(const char *at)
         volatile uint32_t *r = vfio_map(dev, 0, 0);
         unsigned char *m = page(64 << 12);
         memset(m, MARK, 64 << 12);
+        CHECK(!madvise(m, 64 << 12, 10 /* MADV_DONTFORK */)); /* what a device knows the place of is not to be shared by a fork */
         CHECK(r && !vfio_master(dev));
         copy(r, vfio_phys(m), 0x40000, 4096, 0);
         while (((volatile uint64_t *)r)[CMD] & 1) usleep(1000);

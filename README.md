@@ -82,7 +82,7 @@ real machine" is how to try, and what it will and will not do to the machine.
   executable runs unchanged: the test programs are linked against glibc (start-up code, thread-local storage, stdio,
   malloc from the heap and from mmap, floating point). What a program only reads or runs is in memory once for all
   processes that run it, and for the next: starting mcc (7 MB) from a shell takes 3 ms in QEMU without KVM, where
-  copying it took 38. `mremap` moves pages, not what is in them. What `madvise` says a child is not to have (`MADV_DONTFORK`), fork leaves out: neither copied nor mapped. Memory
+  copying it took 38. `mremap` moves pages, not what is in them. What `madvise` says a child is not to have (`MADV_DONTFORK`), fork leaves out. Memory
   mapped shared (`MAP_SHARED | MAP_ANONYMOUS`) is the same for a process and the children it makes, and locks and semaphores in it work between them. fork, vfork and `posix_spawn`; execve with arguments, an
   environment and `#!` scripts; exit, wait and orphans; process groups and sessions as numbers. A program that breaks
   the rules (16 ways are tested) is killed with the signal Linux would send, and nothing else notices.
@@ -206,7 +206,7 @@ securebits; files have owners, on volumes too (`tools/mfs.py put --owners` keeps
 their owner. What is missing: attributes of files with names (so also capabilities of programs), access lists, namespaces, `inotify`.
 
 `bench` (`tests/glibc/bench.c`, in the initrd) says what the kernel's everyday work costs, and runs on Linux as well. Under the same QEMU without KVM, against
-Linux 6.8, mapping and touching memory, `mprotect`, threads, files, exec and loopback TCP take a tenth to a half of its time, fork about half, a wake across a pipe
+Linux 6.8, mapping and touching memory, `mprotect`, threads, files, exec and loopback TCP take a tenth to a half of its time, a wake across a pipe
 three quarters, and a plain system call a fifth more. An emulator's times are not a processor's.
 
 **micros builds micros.** `SELF=1 microbuild`, there, makes the whole image that a machine starts from in 3.6 s, in QEMU without
@@ -219,10 +219,9 @@ On Linux `MCC=../microc/build/stage0/mcc microbuild` uses mcc for the kernel and
 do. The code is about a third larger than clang's; how fast it is has not been measured. No linker for Windows executables is needed,
 though firmware wants one of those: the loader is linked like any other program, and its first bytes are the headers, by hand (`boot/head.S`).
 
-Not there yet: stopping and continuing a process (^Z does nothing), choosing a thread's processor
+Not there yet: choosing a thread's processor
 (`sched_setaffinity` is accepted and ignored), an epoll inside an epoll,
-IPv6, datagrams and names outside the tree for sockets within the machine, the rest of `/proc` (so `ps`
-has nothing to show), memory that a forked child has without its contents (`MADV_WIPEONFORK` is accepted and ignored), writable shared mappings of
+IPv6, datagrams and names outside the tree for sockets within the machine, memory that a forked child has without its contents (`MADV_WIPEONFORK` is accepted and ignored), writable shared mappings of
 files on a volume, devices on a volume, a volume mounted on a directory of another or only for reading, changing the partitions
 of a disk that has a volume mounted. What is not under a volume's name is gone at reboot.
 System calls return through `iretq`; the `sysretq` fast path is not written.
@@ -408,8 +407,11 @@ requeue is written and not tested: the C library the tests are linked against do
   interrupts no other processor. `MADV_DONTNEED` gives memory back and promises it anew. Who wants memory at once, for a training loop without page faults,
   says so: `MAP_POPULATE`, `MADV_POPULATE_WRITE`, `mlock`, or `mlockall(MCL_FUTURE)` for all that is to come. What is shared with other processes or comes from a file is
   still there at once. More may be promised than there is: only one request for more than the whole machine has gets `ENOMEM` (not with `MAP_NORESERVE`), and a
-  process that touches memory when none is left is killed. fork copies all that the parent has and can write there and then, but for `MADV_DONTFORK`'s. A
-  big process starts others with vfork or `posix_spawn`, which copy nothing.
+  process that touches memory when none is left is killed.
+- **fork copies nothing.** Parent and child have the same pages, large ones as well, until one of them writes: that one gets a copy, of more pages at a
+  time the more it writes in a row (up to 256 KiB), or the page itself if nobody else has it any more. A copy is not written to before every processor has
+  dropped the old page, so threads see each other's writes in order. A disk that is writing straight into the process's memory finishes first.
+  Memory whose place a device knows (`vfio_phys`) has to be `MADV_DONTFORK`, as on Linux.
 - **A volume is a log.** All a volume holds besides the files' data is one log of small changes, each with a checksum:
   read once at boot, in memory from then on, so that opening a file or finding a block never waits for the disk. Data
   goes to the disk before the records that name it, and freed blocks are used again only once that is on record. When the log

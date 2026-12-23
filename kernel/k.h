@@ -188,6 +188,9 @@ uint64_t pmm_top(void); /* all of it is below */
 #define PTE_DEVICE 0x800ull        /* a device's registers or memory (always with PTE_SHARED): a child does not get it */
 #define PTE_PROMISE (1ull << 52)   /* not present: memory that is there as soon as it is touched, with the entry's U, W and NX */
 #define PTE_LOOK (1ull << 53)      /* a page of a file that the process may only read: mprotect does not let it write there either */
+#define PTE_FORK (1ull << 54)      /* a process's own memory that a fork left with others too, as it is: counted like PTE_COMMON's, and never with PTE_W */
+#define PTE_COW  (1ull << 55)      /* and that this one may write to: then it gets a copy, or the page itself if nobody else has it any more */
+#define PTE_NEW  (1ull << 56)      /* with PTE_COW: that copy, while a processor may still read the old page: not to be written to yet */
 #define PTE_NX   (1ull << 63)
 #define PTE_ADDR 0x000ffffffffff000ull
 #define PTE_WC   PTE_PWT           /* PAT entry 1, write-combining (cpu.c) */
@@ -208,12 +211,13 @@ uint64_t space_new(void);                                               /* or 0 
 void space_free(uint64_t root);                                         /* and all its memory; not while a processor uses it */
 int uvm_alloc(uint64_t root, uint64_t va, uint64_t len, uint64_t flags); /* zeroed memory where there is none yet; 0 or -1 */
 int uvm_promise(uint64_t root, uint64_t va, uint64_t len, uint64_t flags); /* the same, but only when it is touched; 0, or -1: no memory for the tables */
-int uvm_touch(uint64_t root, uint64_t va, uint64_t want, bool run); /* what is promised at va, now, if the page may be used for `want`: 1; 0: no such promise; -1: no memory */
+int uvm_touch(uint64_t root, uint64_t va, uint64_t want, bool run); /* the memory at va, promised or a fork's, ready for `want`, if it may be used for that: 1; 0: it may not, or (interrupts being off) other processors would have to hear of it; -1: no memory */
 int uvm_populate(uint64_t root, uint64_t va, uint64_t len); /* all that is promised in there; 0 or -1 */
 void uvm_free(uint64_t root, uint64_t va, uint64_t len);
 int uvm_protect(uint64_t root, uint64_t va, uint64_t len, uint64_t flags); /* shared pages that are to be written become the process's own: 0, or -1 without memory for that */
 bool uvm_looks(uint64_t root, uint64_t va, uint64_t len); /* there is some of PTE_LOOK */
-void uvm_forget(uint64_t root, uint64_t va, uint64_t len); /* the process's own pages are given back, and zeroes promised in their place */
+int uvm_forget(uint64_t root, uint64_t va, uint64_t len); /* the process's own pages are given back, and zeroes promised in their place; 0, or -1: not all, for want of memory */
+int uvm_read(uint64_t root, uint64_t va, void *dst, uint64_t n); /* what is there within one page; zeroes for a promise; 0, or -1: nothing is */
 int uvm_write(uint64_t root, uint64_t va, const void *src, uint64_t n); /* into a space that need not be the current one */
 uint64_t uvm_resolve(uint64_t root, uint64_t va);
 int uvm_move(uint64_t root, uint64_t from, uint64_t to, uint64_t len); /* pages to addresses where there are none; 0, or -1 and nothing moved */
@@ -862,7 +866,9 @@ long ucopy(void *dst, const void *src, size_t n); /* entry.S: a copy that may fa
 static inline bool urange(uint64_t a, uint64_t n) { return a < USER_END && n <= USER_END - a; }
 long kbuf_in(void *dst, uint64_t src, uint64_t n); /* it was not the program's memory: Thread.kbuf, or -EFAULT */
 static inline long copy_in(void *dst, uint64_t src, uint64_t n) { return urange(src, n) && !ucopy(dst, (void *)src, n) ? 0 : kbuf_in(dst, src, n); }
+/* (With a spin lock held this can fail because a fork left the page to several processes: then let go of the lock, and if ureach() can do something about it, try again.) */
 static inline long copy_out(uint64_t dst, const void *src, uint64_t n) { return urange(dst, n) && !ucopy((void *)dst, src, n) ? 0 : -EFAULT; }
+bool ureach(uint64_t dst, uint64_t n); /* proc.c: may the running program write there? Its memory is ready for that then. No lock held */
 long copy_str(char *dst, uint64_t src, uint64_t max); /* a string of the process's, NUL included, into max bytes: its length or an error */
 uint64_t rand64(void);
 

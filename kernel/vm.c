@@ -3,7 +3,8 @@
    (which never changes: vm_init) and whose lower half is its memory. Memory of its own is promised when it is mapped: an
    entry that is not present says so, and what the page may be used for, at the level of the largest page that fits. Who touches
    it gets the memory (uvm_touch), more of it at a time the more was touched before it, up to a 2 MiB page. Nothing else is filled
-   in by page faults; and a promise that is kept takes no other processor's attention, so that the kernel may touch one with a lock held. */
+   in by page faults; and a promise that is kept takes no other processor's attention, so that the kernel may touch one with a lock held.
+   A fork copies nothing: parent and child have the same pages until one writes to them (uvm_copy, own). */
 #include "k.h"
 
 uint64_t kernel_cr3;
@@ -11,11 +12,14 @@ static uint64_t *kroot;
 static Spin lock;                    /* all page tables, for now */
 static uint64_t kva_next = KVA_BASE; /* KVA is handed out upwards and not taken back yet */
 static bool has_1g;
-/* Memory that several processes have (PTE_COMMON): for each of its pages how many have it besides the first, in a table of which only
+/* Memory that several processes have (PTE_COMMON, PTE_FORK): for each of its pages how many have it besides the first, in a table of which only
    the parts that were ever needed are there. */
 #define PART 2048 /* pages that a page of the table is for */
 static uint16_t **holders;
 static Spin holders_lock;
+static atomic_int forks; /* going on: some process's memory is no more to be written to, and not every processor may know (own) */
+static atomic_int news;  /* somewhere there may be PTE_NEW */
+#define COUNTED (PTE_COMMON | PTE_FORK)
 #define SIZE(level) (PAGE << 9 * (level)) /* what an entry at a level maps: 0 4 KiB, 1 2 MiB, 2 1 GiB */
 
 
@@ -49,6 +53,7 @@ static uint64_t *leaf(uint64_t *root, uint64_t va, int *level)
         t = P2V(*e & PTE_ADDR);
     }
 }
+static uint64_t may(uint64_t e) { return e & PTE_COW ? e | PTE_W : e; } /* as an entry that says itself what the process may do */
 #define NEXT(va, level) (DOWN(va, SIZE(level)) + SIZE(level)) /* past the entry that covers va */
 static uint64_t resolve(uint64_t *root, uint64_t va)
 {
@@ -178,41 +183,60 @@ void vm_drop_low(void)
 
 /* ---- a process's ---- */
 
-static bool hold(uint64_t pa, int level) /* one more has it; false: no memory to note that, or no number that high */
+static bool hold(uint64_t pa, int level) /* holders_lock held: one more has it; false: no memory to note that, or no number that high */
 {
-    uint64_t f = spin_lock(&holders_lock), n = SIZE(level) / PAGE, i;
-    for (i = 0; i < n; i++) {
-        uint64_t pfn = pa / PAGE + i, new;
-        uint16_t **part = &holders[pfn / PART];
+    enum { TOP = 0xff00 }; /* (some more for a moment, in own) */
+    uint64_t pfn = pa / PAGE, n = SIZE(level) / PAGE, done = 0, new, i;
+    for (uint64_t c; done < n; done += c) {
+        uint16_t **part = &holders[(pfn + done) / PART], *h;
+        c = MIN(n - done, PART - (pfn + done) % PART);
         if (!*part && (new = page_zalloc(0))) *part = P2V(new);
-        if (!*part || (*part)[pfn % PART] == 0xffff) break;
-        (*part)[pfn % PART]++;
+        if (!*part) break;
+        h = *part + (pfn + done) % PART;
+        for (i = 0; i < c && h[i] < TOP; i++) h[i]++;
+        if (i == c) continue;
+        done += i;
+        break;
     }
-    bool ok = i == n;
-    while (!ok && i--) holders[(pa / PAGE + i) / PART][(pa / PAGE + i) % PART]--;
-    spin_unlock(&holders_lock, f);
-    return ok;
+    if (done == n) return true;
+    while (done--) holders[(pfn + done) / PART][(pfn + done) % PART]--;
+    return false;
+}
+static bool alone(uint64_t pa, uint64_t n) /* holders_lock held: nobody else has any of these pages */
+{
+    for (uint64_t pfn = pa / PAGE, end = pfn + n, c; pfn < end; pfn += c) {
+        const uint16_t *part = holders[pfn / PART];
+        c = MIN(end - pfn, PART - pfn % PART);
+        for (uint64_t i = 0; part && i < c; i++)
+            if (part[pfn % PART + i]) return false;
+    }
+    return true;
 }
 static void let_go(uint64_t e, unsigned order) /* what an entry that is no more mapped, which no processor can reach any longer */
 {
     uint64_t pa = e & PTE_ADDR & ~((PAGE << order) - 1), f;
-    if (!(e & PTE_COMMON)) {
+    if (!(e & COUNTED)) {
         page_free(pa, order);
         return;
     }
     f = spin_lock(&holders_lock);
-    for (uint64_t pfn = pa / PAGE, end = pfn + (1ull << order); pfn < end; pfn++) { /* (page by page: another may have only some of a large one) */
-        uint16_t *part = holders[pfn / PART];
-        if (part && part[pfn % PART]) part[pfn % PART]--;
-        else page_free(pfn * PAGE, 0);
-    }
+    if (alone(pa, 1ull << order)) page_free(pa, order);
+    else
+        for (uint64_t pfn = pa / PAGE, end = pfn + (1ull << order); pfn < end; pfn++) { /* (page by page: another may have only some of a large one) */
+            uint16_t *part = holders[pfn / PART];
+            if (part && part[pfn % PART]) part[pfn % PART]--;
+            else page_free(pfn * PAGE, 0);
+        }
     spin_unlock(&holders_lock, f);
 }
 void page_put(uint64_t pa) { let_go(pa | PTE_COMMON, 0); }
 int uvm_common_map(uint64_t root, uint64_t va, uint64_t pa, uint64_t flags)
 {
-    if (pmm_free_bytes() < RESERVE || !hold(pa, 0)) return -1;
-    uint64_t f = spin_lock(&lock), *d = entry(P2V(root), va, 0, true);
+    uint64_t f = spin_lock(&holders_lock), *d;
+    bool ok = pmm_free_bytes() >= RESERVE && hold(pa, 0);
+    spin_unlock(&holders_lock, f);
+    if (!ok) return -1;
+    f = spin_lock(&lock), d = entry(P2V(root), va, 0, true);
     if (d) *d = pa | flags | PTE_P | PTE_COMMON;
     spin_unlock(&lock, f);
     if (!d) page_put(pa);
@@ -274,69 +298,69 @@ uint64_t uvm_resolve(uint64_t root, uint64_t va) { return resolve(P2V(root), va)
 
 /* What `e`, an entry at `level`, is for the part of its page at `off`, as an entry one level down. */
 static uint64_t part(uint64_t e, int level, uint64_t off) { return e & PTE_PROMISE ? e : (e & ~(level == 1 ? PTE_PS : 0)) + off; }
-static uint64_t promise(uint64_t flags) { return (flags & (PTE_U | PTE_W | PTE_NX)) | PTE_PROMISE; }
+static uint64_t promise(uint64_t flags) { return (may(flags) & (PTE_U | PTE_W | PTE_NX)) | PTE_PROMISE; }
 
-/* One page of `from`, at `level`, copied into `to` at the same address with the same permissions. A 2 MiB page stays
-   one if there is a free block for it, and becomes 512 small ones if not. A page that is an image's, or
-   memory that is shared, is mapped, not copied. */
-static int copy_page(uint64_t *to, uint64_t va, uint64_t e, int level)
+/* fork: all of one process's memory in another's empty address space as well. Nothing is copied: a page of the process's own is from now
+   on both of theirs, as it is, and who writes to it first gets a copy (own). What is an image's, or shared, is mapped again. */
+typedef struct {
+    uint64_t *to, share; /* share: PTE_SHARED if every page is to be the other's as an image's is; or 0 */
+    const Vma *but;      /* it is not to have these */
+    uint64_t *small, at; /* its table for the 2 MiB from `at` on, the last one used */
+    bool wrote;          /* something can be written to no more that could be before */
+} Copy;
+static int give(Copy *c, uint64_t va, uint64_t e, int level) /* both locks held */
 {
-    uint64_t src = e & PTE_ADDR & ~(SIZE(level) - 1), flags = e & ~PTE_ADDR, pa;
-    if (e & PTE_DEVICE) return 0; /* the one process has it */
-    if (e & PTE_PROMISE) {
-        uint64_t f = spin_lock(&lock), *d = entry(to, va, level, true);
-        if (d) *d = e;
-        spin_unlock(&lock, f);
-        return d ? 0 : -1;
-    }
-    if (pmm_free_bytes() < RESERVE + SIZE(e & (PTE_SHARED | PTE_COMMON) ? 0 : level)) return -1;
-    if (e & (PTE_SHARED | PTE_COMMON)) {
-        if ((e & PTE_COMMON) && !hold(src, level)) return -1;
-        uint64_t f = spin_lock(&lock), *d = entry(to, va, level, true);
-        if (d) *d = e;
-        spin_unlock(&lock, f);
-        if (!d && (e & PTE_COMMON)) let_go(e, 9 * (unsigned)level);
-        return d ? 0 : -1;
-    }
-    if (level && !(pa = page_alloc(9 * (unsigned)level))) {
+    const Vma *v = c->but;
+    while (v && v->start >= va + SIZE(level)) v = v->next;
+    if ((e & PTE_DEVICE) /* the one process has it */ || (v && v->start <= va && v->end >= va + SIZE(level))) return 0;
+    if (v && v->end > va) { /* a part of a large page */
         for (uint64_t off = 0; off < SIZE(level); off += SIZE(level - 1))
-            if (copy_page(to, va + off, part(src | flags, level, off), level - 1)) return -1;
+            if (give(c, va + off, part(e, level, off), level - 1)) return -1;
         return 0;
     }
-    if (!level && !(pa = page_alloc(0))) return -1;
-    memcpy(P2V(pa), P2V(src), SIZE(level)); /* not under the lock: the tables are not touched */
-    uint64_t f = spin_lock(&lock), *d = entry(to, va, level, true);
-    if (d) *d = pa | flags;
-    spin_unlock(&lock, f);
-    if (!d) page_free(pa, 9 * (unsigned)level);
-    return d ? 0 : -1;
-}
-/* The same, but for what the list has of it. */
-static int copy_but(uint64_t *to, uint64_t va, uint64_t e, int level, const Vma *but)
-{
-    const Vma *v = but;
-    while (v && v->start >= va + SIZE(level)) v = v->next;
-    if (!v || v->end <= va) return copy_page(to, va, e, level);
-    if (v->start <= va && v->end >= va + SIZE(level)) return 0;
-    for (uint64_t off = 0; off < SIZE(level); off += SIZE(level - 1)) /* a part of a large page */
-        if (copy_but(to, va + off, part(e, level, off), level - 1, v)) return -1;
+    uint64_t *d;
+    if (!level && c->small && c->at == DOWN(va, SIZE(1)))
+        d = &c->small[va / PAGE & 511];
+    else if ((d = entry(c->to, va, level, true)) && !level)
+        c->small = d - (va / PAGE & 511), c->at = DOWN(va, SIZE(1));
+    if (!d || ((e & COUNTED) && !hold(e & PTE_ADDR & ~(SIZE(level) - 1), level))) return -1;
+    *d = e & ~PTE_NEW; /* (nobody has read the old one there) */
     return 0;
 }
-static int copy_table(uint64_t *to, uint64_t *t, int level, uint64_t va, int n, uint64_t share /* or PTE_SHARED: every page */, const Vma *but)
+static bool gets(const Copy *c, uint64_t va, int level) /* some of it */
 {
-    for (int i = 0; i < n; i++) {
-        uint64_t e = *(volatile uint64_t *)&t[i], at = va + (uint64_t)i * SIZE(level); /* (another thread may touch a promise meanwhile) */
+    const Vma *v = c->but;
+    while (v && v->start > va) v = v->next;
+    return !v || v->end < va + SIZE(level);
+}
+static int copy_table(Copy *c, uint64_t *t, int level, uint64_t va, int n)
+{
+    int r = 0;
+    uint64_t f = spin_lock(&lock); /* another thread may touch a promise meanwhile, or write to what an earlier fork left */
+    spin_acquire(&holders_lock);
+    for (int i = 0; i < n && !r; i++, va += SIZE(level)) {
+        uint64_t e = t[i];
         if (!(e & (PTE_P | PTE_PROMISE))) continue;
-        if (level == 0 || (e & (PTE_PS | PTE_PROMISE)) ? copy_but(to, at, e | share, level, but) : copy_table(to, P2V(e & PTE_ADDR), level - 1, at, 512, share, but)) return -1;
+        if (pmm_free_bytes() < RESERVE) {
+            r = -1;
+            break;
+        }
+        bool table = level && (e & (PTE_P | PTE_PS)) == PTE_P;
+        if (!table) {
+            if ((e & PTE_P) && !(e & (PTE_SHARED | COUNTED)) && !c->share && gets(c, va, level)) {
+                if (e & PTE_W) c->wrote = true;
+                t[i] = e = (e & ~PTE_W) | PTE_FORK | (e & PTE_W ? PTE_COW : 0);
+            }
+            r = give(c, va, e | c->share, level);
+            if (!level) continue;
+        }
+        spin_release(&holders_lock), spin_unlock(&lock, f); /* (a moment for interrupts) */
+        if (table) r = copy_table(c, P2V(e & PTE_ADDR), level - 1, va, 512);
+        f = spin_lock(&lock), spin_acquire(&holders_lock);
     }
-    return 0;
+    spin_release(&holders_lock), spin_unlock(&lock, f);
+    return r;
 }
-/* All of one process's memory again in another's empty address space: fork. The process whose memory it is must be
-   the caller, so nothing but promises changes under the copy. 0, or -1 when memory runs out (what was copied stays, for the caller
-   to free with the space). */
-int uvm_copy(uint64_t to, uint64_t from, const Vma *but) { return copy_table(P2V(to), P2V(from), 3, 0, 256, 0, but); }
-int uvm_share(uint64_t to, uint64_t from) { return copy_table(P2V(to), P2V(from), 3, 0, 256, PTE_SHARED, nullptr); }
-
 /* A large page, or the promise of one, as 512 of the next size with the same permissions: for an unmap or a protection change of part of
    it. The buddy allocator takes the pieces back one by one just as well. */
 static bool split(uint64_t *e, int level)
@@ -380,10 +404,28 @@ static void flush_user(uint64_t root, uint64_t va, uint64_t len)
         }
 }
 
+/* The process whose memory it is must be the caller, with its space locked, so that nothing is mapped or unmapped meanwhile. 0, or -1 when memory
+   runs out (what was given stays, for the caller to free with the space). Other threads may go on writing until their processors have been told; the
+   child does not run yet, and sees it or not. */
+int uvm_copy(uint64_t to, uint64_t from, const Vma *but)
+{
+    Copy c = {.to = P2V(to), .but = but};
+    atomic_fetch_add(&forks, 1);
+    int r = copy_table(&c, P2V(from), 3, 0, 256);
+    if (c.wrote) flush_user(from, 0, USER_END);
+    atomic_fetch_sub(&forks, 1);
+    return r;
+}
+int uvm_share(uint64_t to, uint64_t from)
+{
+    Copy c = {.to = P2V(to), .share = PTE_SHARED};
+    return copy_table(&c, P2V(from), 3, 0, 256);
+}
+
 uint64_t uvm_flags(uint64_t root, uint64_t va)
 {
     int level;
-    uint64_t f = spin_lock(&lock), *e = leaf(P2V(root), va, &level), flags = e ? *e & (PTE_U | PTE_W | PTE_NX | PTE_COMMON | PTE_LOOK) : 0;
+    uint64_t f = spin_lock(&lock), *e = leaf(P2V(root), va, &level), flags = e ? may(*e) & (PTE_U | PTE_W | PTE_NX | PTE_COMMON | PTE_LOOK) : 0;
     spin_unlock(&lock, f);
     return flags;
 }
@@ -393,8 +435,8 @@ UvmRun uvm_run(uint64_t root, uint64_t va)
     UvmRun r = {.end = va};
     uint64_t f = spin_lock(&lock), *e;
     for (int level, n = 1; r.end < USER_END && (e = leaf(P2V(root), r.end, &level)); n++) {
-        if (r.end == va) r.flags = *e & what;
-        else if ((*e & what) != r.flags) break;
+        if (r.end == va) r.flags = may(*e) & what;
+        else if ((may(*e) & what) != r.flags) break;
         uint64_t next = NEXT(r.end, level);
         if (*e & PTE_P) r.there += (next - r.end) / PAGE;
         r.end = next;
@@ -483,11 +525,95 @@ static int keep(uint64_t *r, uint64_t va, uint64_t n)
     spin_unlock(&lock, f);
     return ret;
 }
+/* The page at va, which is there, the process's alone to write to, if it may: a copy, or the page itself if no other process has it any more. Who writes to
+   one page after another gets more at a time, up to 256 KiB. 1; 0: it may not, or other processors would have to be told, and `wait` says that this one
+   cannot wait for them; -1: no memory. */
+static int own(uint64_t root, uint64_t va, bool wait)
+{
+    enum { MOST = 64 };
+    uint64_t *r = P2V(root), src[MOST], at = DOWN(va, MOST * PAGE), n = 1, pa = 0, f, *e, *t;
+    int level;
+    for (;;) {
+        f = spin_lock(&lock);
+        e = leaf(r, va, &level);
+        if (!e || !(*e & PTE_P) || (*e & PTE_W) || !(*e & PTE_COW)) {
+            int ret = e && (*e & PTE_P) && (*e & PTE_W);
+            return spin_unlock(&lock, f), ret;
+        }
+        if (*e & PTE_NEW) { /* another thread is at it */
+            spin_unlock(&lock, f), cpu_relax();
+            return wait;
+        }
+        if (!level) break;
+        spin_acquire(&holders_lock);
+        bool mine = alone(*e & PTE_ADDR & ~(SIZE(level) - 1), SIZE(level) / PAGE);
+        spin_release(&holders_lock);
+        if (mine) *e = (*e & ~(PTE_FORK | PTE_COW)) | PTE_W;
+        bool ok = mine || (pmm_free_bytes() >= RESERVE && split(e, level));
+        spin_unlock(&lock, f);
+        if (!ok) return -1;
+    }
+#define FORKED(e) (((e) & (PTE_P | PTE_COW | PTE_NEW)) == (PTE_P | PTE_COW))
+#define OWNED(e) (((e) & (PTE_P | PTE_W | PTE_SHARED | COUNTED)) == (PTE_P | PTE_W))
+    unsigned me = va / PAGE % MOST, lo = me;
+    t = e - me;
+    spin_acquire(&holders_lock);
+    for (unsigned i = 0; i < MOST; i++) /* what others have left, all around */
+        if (FORKED(t[i]) && alone(t[i] & PTE_ADDR, 1)) t[i] = (t[i] & ~(PTE_FORK | PTE_COW)) | PTE_W;
+    if ((*e & PTE_W) || !wait) {
+        int ret = *e & PTE_W ? 1 : 0;
+        spin_release(&holders_lock), spin_unlock(&lock, f);
+        return ret; /* (another processor that does not know yet finds out when it tries) */
+    }
+    while (n < MOST && !(lo & (2 * n - 1)) && lo >= n && OWNED(t[lo - n])) n *= 2; /* as many as were written to just before it */
+    if (n == 1)
+        for (unsigned end = me + 1; n < MOST && !(end & (2 * n - 1)) && end + n <= MOST && OWNED(t[end + n - 1]);) n *= 2, lo = end - (unsigned)n;
+    for (; n && !pa; n /= 2)
+        if (pmm_free_bytes() >= RESERVE + n * PAGE && (pa = page_alloc((unsigned)__builtin_ctzll(n)))) break;
+    lo = me & ~((unsigned)n - 1);
+    for (unsigned i = 0; pa && i < n; i++) { /* held, so that they stay what they are while they are copied */
+        src[i] = FORKED(t[lo + i]) ? t[lo + i] & PTE_ADDR : 0;
+        if (src[i]) holders[src[i] / PAGE / PART][src[i] / PAGE % PART]++;
+    }
+    spin_release(&holders_lock), spin_unlock(&lock, f);
+    if (!pa) return -1;
+    at += lo * PAGE;
+    if (atomic_load(&forks)) flush_user(root, at, n * PAGE); /* a thread of the process may still write to them, if it is being forked */
+    for (unsigned i = 0; i < n; i++)
+        if (src[i]) memcpy(P2V(pa + i * PAGE), P2V(src[i]), PAGE);
+    uint64_t in = 0; /* those that took their place */
+    atomic_fetch_add(&news, 1);
+    f = spin_lock(&lock);
+    for (unsigned i = 0; i < n; i++) {
+        e = entry(r, at + i * PAGE, 0, false); /* another thread may have done the same meanwhile, or unmapped it */
+        if (!src[i] || !e || !FORKED(*e) || (*e & PTE_ADDR) != src[i]) continue;
+        *e = (*e & ~PTE_ADDR) | (pa + i * PAGE) | PTE_NEW, in |= 1ull << i;
+    }
+    spin_unlock(&lock, f);
+    if (in) flush_user(root, at, n * PAGE);
+    /* Now no thread reads the old ones any more, and not before, one may write to the new: else what it writes and tells another of would be missing there. */
+    f = spin_lock(&lock), spin_acquire(&holders_lock);
+    for (unsigned i = 0; i < n; i++) {
+        e = in >> i & 1 ? entry(r, at + i * PAGE, 0, false) : nullptr;
+        if (!e || !(*e & PTE_P) || !(*e & PTE_NEW) || (*e & PTE_ADDR) != pa + i * PAGE) continue;
+        *e &= ~PTE_NEW;
+        if ((*e & PTE_COW) && alone(*e & PTE_ADDR, 1)) *e = (*e & ~(PTE_FORK | PTE_COW)) | PTE_W; /* (or it has been forked again) */
+    }
+    spin_release(&holders_lock), spin_unlock(&lock, f);
+    atomic_fetch_sub(&news, 1);
+    for (unsigned i = 0; i < n; i++) {
+        if (in >> i & 1) page_put(src[i]);
+        else page_free(pa + i * PAGE, 0);
+        if (src[i]) page_put(src[i]);
+    }
+    return 1; /* (or it is tried again) */
+}
 int uvm_touch(uint64_t root, uint64_t va, uint64_t want, bool run)
 {
     uint64_t has = uvm_flags(root, va);
     if (!(has & PTE_U) || (want & ~has) || (run && (has & PTE_NX))) return 0;
-    return keep(P2V(root), va, 0);
+    int r = keep(P2V(root), va, 0);
+    return r > 0 && (want & PTE_W) ? own(root, va, rdflags() & 0x200) : r;
 }
 static bool whole(uint64_t *r, uint64_t va, uint64_t n) /* there is memory for all of it */
 {
@@ -498,6 +624,14 @@ static bool whole(uint64_t *r, uint64_t va, uint64_t n) /* there is memory for a
 }
 int uvm_populate(uint64_t root, uint64_t va, uint64_t len)
 {
+    int level;
+    for (uint64_t at = va, end = va + len; at < end;) { /* what is there is not to be copied later either */
+        uint64_t f = spin_lock(&lock), *e = leaf(P2V(root), at, &level);
+        bool forked = e && (*e & PTE_COW);
+        spin_unlock(&lock, f);
+        if (!forked) at = NEXT(at, level);
+        else if (own(root, at, true) < 0) return -1;
+    }
     for (uint64_t end = va + len, n; va < end; va += n * PAGE) {
         if ((va = uvm_next(root, va, end, true)) >= end) break;
         for (n = 512; (va & (n * PAGE - 1)) || end - va < n * PAGE;) n /= 2;
@@ -515,6 +649,13 @@ uint32_t uvm_pages(uint64_t root, uint64_t va, uint32_t n, bool into, uint64_t *
     while (k < n && va < USER_END) {
         int level;
         uint64_t *e = leaf(P2V(root), va, &level);
+        if (e && (*e & PTE_NEW)) break;
+        if (e && (*e & PTE_FORK)) { /* only if nobody else has it any more: a disk is not to use what another may give back, or the program change for a copy */
+            spin_acquire(&holders_lock);
+            if (alone(*e & PTE_ADDR & ~(SIZE(level) - 1), SIZE(level) / PAGE)) *e = may(*e) & ~(PTE_FORK | PTE_COW);
+            spin_release(&holders_lock);
+            if (*e & PTE_FORK) break;
+        }
         if (!e || (*e & (PTE_U | (into ? PTE_W : 0) | PTE_SHARED)) != (PTE_U | (into ? PTE_W : 0))) break;
         if (*e & PTE_PROMISE) {
             uint64_t m = 512;
@@ -572,6 +713,12 @@ int uvm_move(uint64_t root, uint64_t from, uint64_t to, uint64_t len)
         }
         if (FITS(s, d)) level = 1, e = s;
         else d = entry(r, to + off, level = 0, false);
+        if (atomic_load(&news) && (*e & PTE_P)) /* nobody has read an old page at the new address, and who made the copy will not find it there (own) */
+            for (int i = 0; i < 512; i++) {
+                uint64_t *one = !level ? e : *e & PTE_PS ? nullptr : (uint64_t *)P2V(*e & PTE_ADDR) + i;
+                if (one) *one &= ~PTE_NEW;
+                if (!level || !one) break;
+            }
         *d = *e, *e = 0;
         off += SIZE(level);
         spin_unlock(&lock, f);
@@ -636,7 +783,7 @@ static uint64_t alike(const uint64_t *t)
 {
     const uint64_t what = PTE_U | PTE_W | PTE_NX, others = PTE_SHARED | PTE_COMMON;
     for (int i = 0; i < 512; i++)
-        if (!(t[i] & (PTE_P | PTE_PROMISE)) || (t[i] & others) || ((t[i] ^ t[0]) & what)) return 0;
+        if (!(t[i] & (PTE_P | PTE_PROMISE)) || (t[i] & others) || ((may(t[i]) ^ may(t[0])) & what)) return 0;
     return promise(t[0]);
 }
 /* Every page in [va, va + len) that is there: freed, given `flags`, or forgotten: promised again (an image's is what it always was
@@ -676,7 +823,8 @@ static int uvm_each(uint64_t root, uint64_t va, uint64_t len, int op, uint64_t f
         if (level && ((va & (SIZE(level) - 1)) || end - va < SIZE(level))) { /* part of a large page */
             if (!split(e, level)) {
                 uint64_t n = MIN(end, NEXT(va, level)) - va;
-                if (op == FORGET) memset((char *)P2V(*e & PTE_ADDR & ~(SIZE(level) - 1)) + (va & (SIZE(level) - 1)), 0, n);
+                if (op == FORGET && (*e & PTE_FORK)) ret = -1;
+                else if (op == FORGET) memset((char *)P2V(*e & PTE_ADDR & ~(SIZE(level) - 1)) + (va & (SIZE(level) - 1)), 0, n);
                 va += n;
                 continue;
             }
@@ -699,12 +847,14 @@ static int uvm_each(uint64_t root, uint64_t va, uint64_t len, int op, uint64_t f
             memcpy(P2V(pa), P2V(old), SIZE(level));
             f = spin_lock(&lock);
             *e = pa | (*e & PTE_PS) | flags | PTE_P;
-        } else if (op == PROTECT)
+        } else if (op == PROTECT && (*e & PTE_FORK))
+            *e = (*e & (PTE_ADDR | PTE_PS | PTE_FORK | PTE_NEW)) | (flags & ~PTE_W) | (flags & PTE_W ? PTE_COW : 0) | PTE_P;
+        else if (op == PROTECT)
             *e = (*e & (PTE_ADDR | PTE_PS | PTE_SHARED | PTE_COMMON | PTE_LOOK)) | flags | PTE_P;
         else if (*e & PTE_SHARED)
             *e = 0;
         else {
-            gone[ngone++] = (*e & PTE_ADDR & ~(SIZE(level) - 1)) | (*e & PTE_COMMON) | 9 * (unsigned)level;
+            gone[ngone++] = (*e & PTE_ADDR & ~(SIZE(level) - 1)) | (*e & COUNTED ? PTE_COMMON : 0) | 9 * (unsigned)level;
             *e = op == FORGET ? promise(*e) : 0;
         }
         va += SIZE(level);
@@ -728,11 +878,20 @@ bool uvm_looks(uint64_t root, uint64_t va, uint64_t len)
     return any;
 }
 int uvm_protect(uint64_t root, uint64_t va, uint64_t len, uint64_t flags) { return uvm_each(root, va, len, PROTECT, flags); }
-void uvm_forget(uint64_t root, uint64_t va, uint64_t len) { uvm_each(root, va, len, FORGET, 0); }
+int uvm_forget(uint64_t root, uint64_t va, uint64_t len) { return uvm_each(root, va, len, FORGET, 0); }
+int uvm_read(uint64_t root, uint64_t va, void *dst, uint64_t n)
+{
+    int level;
+    uint64_t f = spin_lock(&lock), *e = leaf(P2V(root), va, &level); /* held: a write by the process would put another page there, and this one could go */
+    if (e && (*e & PTE_P)) memcpy(dst, (char *)P2V(*e & PTE_ADDR & ~(SIZE(level) - 1)) + (va & (SIZE(level) - 1)), n);
+    else if (e) memset(dst, 0, n);
+    spin_unlock(&lock, f);
+    return e ? 0 : -1;
+}
 int uvm_write(uint64_t root, uint64_t va, const void *src, uint64_t n)
 {
     while (n) {
-        uint64_t pa = keep(P2V(root), va, 0) > 0 ? uvm_resolve(root, va) : 0, c = MIN(n, PAGE - (va & (PAGE - 1)));
+        uint64_t pa = keep(P2V(root), va, 0) > 0 && own(root, va, true) > 0 ? uvm_resolve(root, va) : 0, c = MIN(n, PAGE - (va & (PAGE - 1)));
         if (!pa) return -1;
         memcpy(P2V(pa), src, c);
         va += c, src = (const char *)src + c, n -= c;

@@ -693,6 +693,7 @@ static long pipe_read(File *f, uint64_t buf, uint64_t n, uint64_t)
     Pipe *p = f->priv;
     long r = 0;
     if (!n) return 0;
+again:;
     uint64_t fl = spin_lock(&p->lock);
     while (!p->len && p->writers && !(f->flags & O_NONBLOCK))
         if (wq_wait(&p->rwait, &p->lock, 0, ATT_SIG | ATT_KILL) == INTERRUPTED) {
@@ -700,11 +701,13 @@ static long pipe_read(File *f, uint64_t buf, uint64_t n, uint64_t)
             return -ERESTART;
         }
     if (p->len) {
-        /* Copied under the lock: a fault in the process's buffer is fixed up or grows its stack without sleeping. */
+        /* Copied under the lock: a fault in the process's buffer is fixed up, or gets what is promised there, without sleeping. */
         uint32_t c = (uint32_t)MIN(n, p->len), c1 = MIN(c, PIPE_SIZE - p->head);
-        if (copy_out(buf, p->buf + p->head, c1) || copy_out(buf + c1, p->buf, c - c1))
-            r = -EFAULT;
-        else {
+        if (copy_out(buf, p->buf + p->head, c1) || copy_out(buf + c1, p->buf, c - c1)) {
+            spin_unlock(&p->lock, fl);
+            if (ureach(buf, c)) goto again;
+            return -EFAULT;
+        } else {
             p->head = (p->head + c) % PIPE_SIZE, p->len -= c, r = c;
             wq_wake(&p->wwait, ALL);
             poll_notify();

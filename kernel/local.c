@@ -72,6 +72,17 @@ static long move(Where *w, uint8_t *k, uint64_t n, bool out)
     return 0;
 }
 
+static bool reaches(Where w, uint64_t n) /* the program may write to the next n bytes of it, and can now also with a lock held (k.h: copy_out) */
+{
+    for (uint64_t v[2], c; n; w.left -= c, w.at += c, n -= c) {
+        for (; !w.left; w.at = v[0], w.left = v[1], w.iov += 16, w.n--)
+            if (!w.n || copy_in(v, w.iov, 16)) return false;
+        c = MIN(n, w.left);
+        if (!ureach(w.at, c)) return false;
+    }
+    return true;
+}
+
 static void files_drop(File **f, uint32_t n)
 {
     for (uint32_t i = 0; i < n; i++) file_put(f[i]);
@@ -165,6 +176,7 @@ static long get(File *f, Where *w, uint64_t total, uint64_t flags, File ***file,
     uint64_t done = 0, until = s->patience[0] ? poll_deadline(s->patience[0]) : 0;
     long err = 0, whole = -1;
     Lot *read = nullptr;
+    Where start = *w;
     *file = nullptr, *nfile = 0;
     if (!p) return -ENOTCONN;
     if (stream && !total) return 0;
@@ -180,7 +192,15 @@ static long get(File *f, Where *w, uint64_t total, uint64_t flags, File ***file,
             continue;
         }
         uint32_t c = (uint32_t)MIN(total - done, q->len - q->at);
-        if ((err = move(w, q->data + q->at, c, true))) break; /* (under the lock, as a pipe's) */
+        Where was = *w;
+        if (move(w, q->data + q->at, c, true)) { /* (under the lock, as a pipe's) */
+            spin_unlock(&p->lock, fl);
+            if (!reaches(was, c)) err = -EFAULT;
+            fl = spin_lock(&p->lock);
+            if (peek) was = start, done = 0, whole = -1; /* (what has been looked at may be gone) */
+            *w = was, at = &in->first;
+            continue;
+        }
         done += c;
         if (!stream) whole = q->len;
         if (peek) {

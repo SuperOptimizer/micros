@@ -305,8 +305,10 @@ static long tty_read(File *f, uint64_t buf, uint64_t n, uint64_t)
             if (v == END) stop = lines;
             else tmp[c++] = (char)v, stop = lines && v == '\n';
         }
+        spin_unlock(&y->lock, fl);
         if (copy_out(buf + done, tmp, c)) r = -EFAULT, stop = true;
         else done += c;
+        fl = spin_lock(&y->lock);
     }
     if (lines && !stop && done == n && y->n && y->buf[y->head] == END) y->head = (y->head + 1) % countof(y->buf), y->n--; /* it ended just there */
     if (y->index >= 0) wq_wake(&y->room, ALL), poll_notify();
@@ -364,6 +366,7 @@ static long ptm_read(File *f, uint64_t buf, uint64_t n, uint64_t)
     Tty *y = f->priv;
     long r = 0;
     if (!n) return 0;
+again:;
     uint64_t fl = spin_lock(&y->lock);
     while (!y->no && !r)
         if (y->gone) r = -EIO;
@@ -372,8 +375,12 @@ static long ptm_read(File *f, uint64_t buf, uint64_t n, uint64_t)
     if (!r) {
         uint32_t kind = y->packets, c, c1; /* a zero first: what comes is data */
         c = (uint32_t)MIN(n - kind, y->no), c1 = MIN(c, OUT - y->ohead);
-        if ((kind && copy_out(buf, "", 1)) || copy_out(buf + kind, y->out + y->ohead, c1) || copy_out(buf + kind + c1, y->out, c - c1)) r = -EFAULT;
-        else y->ohead = (y->ohead + c) % OUT, y->no -= c, r = c + kind;
+        if ((kind && copy_out(buf, "", 1)) || copy_out(buf + kind, y->out + y->ohead, c1) || copy_out(buf + kind + c1, y->out, c - c1)) {
+            spin_unlock(&y->lock, fl);
+            if (ureach(buf, c + kind)) goto again;
+            return -EFAULT;
+        }
+        y->ohead = (y->ohead + c) % OUT, y->no -= c, r = c + kind;
         wq_wake(&y->room, ALL), poll_notify();
     }
     spin_unlock(&y->lock, fl);
