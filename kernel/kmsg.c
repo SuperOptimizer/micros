@@ -86,13 +86,14 @@ static long kread(File *f, uint64_t buf, uint64_t cap, uint64_t)
     kfree(t);
     return r;
 }
-static long kwrite(File *f, uint64_t buf, uint64_t len, uint64_t) /* "<priority>text": a record */
+static long kmany(File *f, void *w, uint64_t len, bool write) /* "<priority>text": a record */
 {
     char t[LINE + 1];
     size_t m = MIN(len, LINE), i = 0;
     int prio = 12; /* a user's, a warning */
+    if (!write) return -ENOSYS;
     if (f->ops != &kmsg_ops) return -EINVAL;
-    if (copy_in(t, buf, m)) return -EFAULT;
+    if (where_move(w, (uint8_t *)t, m, false)) return -EFAULT;
     t[m] = 0;
     if (t[0] == '<') {
         int v = 0;
@@ -119,8 +120,9 @@ static uint32_t kpoll(File *f, uint32_t *stamp)
     spin_unlock(&lock, fl);
     return m | POLLOUT;
 }
+static long kwrite(File *f, uint64_t buf, uint64_t len, uint64_t) { return kmany(f, &(Where){.at = buf, .left = len}, len, true); }
 static void kclose(File *) { atomic_fetch_sub(&readers, 1); }
-const FileOps kmsg_ops = {.seek = true, .read = kread, .write = kwrite, .poll = kpoll, .close = kclose}, kmsg_text_ops = {.read = kread, .write = kwrite, .poll = kpoll, .close = kclose};
+const FileOps kmsg_ops = {.seek = true, .read = kread, .write = kwrite, .poll = kpoll, .close = kclose, .many = kmany}, kmsg_text_ops = {.read = kread, .write = kwrite, .poll = kpoll, .close = kclose};
 void kmsg_open(void) { atomic_fetch_add(&readers, 1); }
 long kmsg_seek(File *f, uint64_t off, uint64_t whence)
 {

@@ -32,6 +32,8 @@ typedef struct Pair { /* a connection */
     struct Pair *next; /* waiting to be accepted (names) */
 } Pair;
 typedef struct Local { /* a socket */
+    struct Local *after, **before; /* all there are (every) */
+    uint64_t ino; /* its file's number */
     int type, refs; /* refs: its file, and those that wait for it to accept them (names) */
     _Atomic(Pair *) pair; /* once it is connected, for good. It is then end `side` */
     int side;
@@ -53,6 +55,8 @@ typedef struct Local { /* a socket */
 } Local;
 static Spin names; /* every Node's `local`, and what is said above */
 static Local *abstract;
+static Spin every; /* last of all; none of them loses its file or name without it */
+static Local *all;
 
 long where_move(Where *w, uint8_t *k, uint64_t n, bool out)
 {
@@ -360,6 +364,22 @@ static long local_write(File *f, uint64_t buf, uint64_t n, uint64_t)
     Where w = {.at = buf, .left = n};
     return ((Local *)f->priv)->type == DGRAM ? mail(f, &w, n, 0, nullptr, nullptr, 0, who) : put(f, &w, n, 0, nullptr, 0, who);
 }
+static long local_many(File *f, void *w, uint64_t total, bool write)
+{
+    File **file;
+    Lot *q;
+    uint32_t nfile, said = 0, who[3];
+    bool mails = ((Local *)f->priv)->type == DGRAM;
+    who_am_i(who);
+    if (write) return mails ? mail(f, w, total, 0, nullptr, nullptr, 0, who) : put(f, w, total, 0, nullptr, 0, who);
+    if (mails) {
+        long r = fetch(f, 0, &q);
+        return r || !q ? r : lot_out(q, w, total, 0, &said);
+    }
+    long r = get(f, w, total, 0, &file, &nfile, &said, who);
+    files_drop(file, nfile);
+    return r;
+}
 static uint32_t local_poll(File *f, uint32_t *stamp)
 {
     Local *s = f->priv;
@@ -393,7 +413,10 @@ static void local_close(File *f)
     Pair *p = atomic_load(&s->pair), *waiting;
     Node *n = s->node;
     int side = s->side;
-    uint64_t fl = spin_lock(&names);
+    uint64_t fl = spin_lock(&every);
+    if ((*s->before = s->after)) s->after->before = s->before;
+    spin_unlock(&every, fl);
+    fl = spin_lock(&names);
     if (n && n->local == s) n->local = nullptr;
     waiting = s->pending, s->listens = false, s->pending = nullptr;
     wq_wake(&s->room, ALL);
@@ -428,12 +451,12 @@ static long local_ioctl(File *f, uint64_t cmd, uint64_t arg)
         return copy_out(arg, &v, 4);
     }
     if (cmd == 0x5411) return copy_out(arg, &v, 4); /* TIOCOUTQ: it is all with the other end */
-    if (cmd != 0x5421) return -ENOTTY; /* FIONBIO */
+    if (cmd != 0x5421) return net_ioctl(cmd, arg); /* FIONBIO */
     if (copy_in(&v, arg, 4)) return -EFAULT;
     f->flags = (f->flags & ~(uint32_t)O_NONBLOCK) | (v ? O_NONBLOCK : 0);
     return 0;
 }
-const FileOps local_ops = {.read = local_read, .write = local_write, .poll = local_poll, .close = local_close, .ioctl = local_ioctl};
+const FileOps local_ops = {.read = local_read, .write = local_write, .poll = local_poll, .close = local_close, .ioctl = local_ioctl, .many = local_many};
 
 static File *local_new(int type, uint64_t flags, Pair *p, int side) /* p: a connection it is to be an end of; that stays the caller's if there is no memory */
 {
@@ -442,8 +465,26 @@ static File *local_new(int type, uint64_t flags, Pair *p, int side) /* p: a conn
     if (!f) return kfree(s), nullptr;
     s->type = type, s->refs = 1, s->last = &s->pending, s->name.len = 2, s->pair = p, s->side = side, tray_init(&s->tray, 512);
     if (p) s->name = p->name[side];
-    f->priv = s;
+    f->priv = s, s->ino = (uint64_t)f >> 6;
+    uint64_t fl = spin_lock(&every);
+    if ((s->after = all)) all->before = &s->after;
+    s->before = &all, all = s;
+    spin_unlock(&every, fl);
     return f;
+}
+size_t local_list(SockInfo *to, size_t room)
+{
+    size_t n = 0;
+    uint64_t fl = spin_lock(&every);
+    for (Local *s = all; s; s = s->after) {
+        if (n++ >= room) continue;
+        SockInfo *i = &to[n - 1];
+        *i = (SockInfo){.type = s->type, .state = s->listens ? 10 : atomic_load(&s->pair) || s->to ? 1 : 7, .ino = s->ino, .in = s->listens ? s->npending : 0, .out = s->listens ? s->backlog : 0};
+        if (s->name.len > 2) memcpy(i->path, s->name.path, MIN(s->name.len - 2u, sizeof i->path - 1));
+        if (s->name.len > 2 && !*i->path) *i->path = '@';
+    }
+    spin_unlock(&every, fl);
+    return n;
 }
 static bool kind(int type) { return type == STREAM || type == SEQPACKET || type == DGRAM; }
 long local_open(Proc *p, uint64_t type)

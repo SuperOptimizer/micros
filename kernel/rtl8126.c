@@ -221,7 +221,7 @@ static int rtl_send(Nic *nic, const Piece *p, int np, const Rest *rest, bool mor
             n->tx_head = (i + 1) % NDESC;
         }
         atomic_store(&n->tx[first].opts1, OWN | one0); /* last: with it the card may start */
-        n->untold = true;
+        n->untold = true, net_went(nic, len, rest);
         r = 0;
     }
     if (n->untold && (!more || r)) n->untold = false, w16(n, TXPOLL, 1);
@@ -382,6 +382,7 @@ static bool attach(PciDev *d)
             mac[3], mac[4], mac[5], n->poll ? ", no MSI-X: looked at 1000 times a second" : "");
     if (n->nic.sums) kprintf("%s: checksums and segments are left to the card (offload=on)\n", n->nic.name);
     cards[ncards++] = n;
+    n->nic.pci = d, n->nic.driver = d->driver = "r8169";
     net_attach(&n->nic);
     thread_spawn(rtl_thread, n, n->nic.name, -1);
     return true;

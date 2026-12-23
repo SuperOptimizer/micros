@@ -411,7 +411,7 @@ static void tidy(char *s, const uint8_t *src, int n)
 }
 
 /* One namespace as a disk, if it is one we can use: blocks of 512 to 4096 bytes with no metadata beside them. */
-static void namespace(Nvme *n, uint32_t nsid, uint64_t max_bytes, uint8_t *id, const char *model, const char *serial)
+static void namespace(Nvme *n, uint32_t nsid, uint64_t max_bytes, uint8_t *id, const char *model, const char *serial, const char *rev)
 {
     Cmd c = {.opc = 6, .nsid = nsid, .prp1 = V2P(id)}; /* identify: the namespace */
     memset(id, 0, PAGE);
@@ -427,6 +427,9 @@ static void namespace(Nvme *n, uint32_t nsid, uint64_t max_bytes, uint8_t *id, c
     }
     Ns *ns = kzalloc(sizeof *ns);
     if (!ns) return;
+    BlkFrom *from = kzalloc(sizeof *from);
+    if (from) *from = (BlkFrom){.pci = n->pci, .index = n->index, .ns = nsid}, memcpy(from->model, model, sizeof from->model), memcpy(from->serial, serial, sizeof from->serial), memcpy(from->rev, rev, sizeof from->rev);
+    ns->blk.from = from;
     ns->n = n, ns->nsid = nsid, ns->lba_shift = shift;
     ns->max_blocks = (uint32_t)(MIN(max_bytes, 512 * PAGE) >> shift); /* 512 pages: what one PRP list page holds */
     ksnprintf(ns->blk.name, sizeof ns->blk.name, "nvme%dn%u", n->index, nsid);
@@ -479,10 +482,11 @@ static void attach(PciDev *d, int index)
 
     ctrls[nctrls++] = n; /* (the watcher sees it from here on) */
     uint8_t *id = P2V(page_zalloc(0));
-    char model[41], serial[21];
+    char model[41] = "", serial[21] = "", rev[9] = "";
     Cmd c = {.opc = 6, .prp1 = V2P(id), .cdw10 = 1}; /* identify: the controller */
     if (submit(n, &n->admin, &c, nullptr, "looking at the controller")) return;
-    tidy(model, id + 24, 40), tidy(serial, id + 4, 20);
+    tidy(model, id + 24, 40), tidy(serial, id + 4, 20), tidy(rev, id + 64, 8);
+    d->driver = "nvme";
     n->cached = id[525] & 1;
     if (id[520] & 1 << 2) n->trim_runs = BLK_RUNS, n->trim_most = ~0u, n->trim_sum = ~0ull;
     uint32_t want_mem, least_mem, piece;
@@ -508,7 +512,7 @@ static void attach(PciDev *d, int index)
     if (!submit(n, &n->admin, &c, nullptr, "listing the namespaces"))
         while (nns < MAX_NS && list[nns]) nsids[nns] = list[nns], nns++;
     page_free(V2P(list), 0);
-    for (uint32_t i = 0; i < nns; i++) namespace(n, nsids[i], max_bytes, id, model, serial);
+    for (uint32_t i = 0; i < nns; i++) namespace(n, nsids[i], max_bytes, id, model, serial, rev);
     if (!nns) kprintf("nvme%d: %s (%s) has no namespace in use\n", index, model, serial);
     page_free(V2P(id), 0);
 }

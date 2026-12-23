@@ -576,7 +576,7 @@ long tty_open(File *f)
     Tty *y;
     if (f->ops == &ptm_ops) return ptm_open(f);
     if (rdev == 0x500) y = p ? own_tty(p) : nullptr;
-    else if (rdev == 0x501) y = tty_ref(&console);
+    else if (rdev == 0x501 || rdev == TTYS0) y = tty_ref(&console);
     else {
         fl = spin_lock(&ptys_lock), y = index < NPTS ? ptys[index] : nullptr;
         for (int n; y;) { /* one that is just going does not come back */

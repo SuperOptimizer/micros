@@ -678,6 +678,8 @@ static long random_read(File *, uint64_t buf, uint64_t n, uint64_t)
     }
     return (long)n;
 }
+static long pci_read(File *f, uint64_t buf, uint64_t n, uint64_t off) { return sys_pci_read(f->node, buf, n, off); }
+static const FileOps pci_ops = {.seek = true, .read = pci_read};
 static const FileOps reg_ops = {.seek = true, .read = reg_read, .write = reg_write}, dir_ops = {.seek = true, .read = dir_read}, made_ops = {.seek = true, .read = made_read, .write = made_write}, path_ops = {0}, pagemap_ops = {.seek = true, .read = pagemap_read},
                      null_ops = {.read = null_read, .write = null_write}, zero_ops = {.read = zero_read, .write = null_write}, full_ops = {.read = zero_read, .write = full_write},
                      random_ops = {.read = random_read, .write = null_write}, ns_ops = {0}, mounts_ops = {.seek = true, .read = mounts_read, .write = made_write, .poll = mounts_poll};
@@ -686,7 +688,7 @@ static const struct {
     uint16_t rdev; /* major << 8 | minor, Linux's numbers */
     const FileOps *ops;
 } devs[] = {{"null", 0x103, &null_ops},     {"zero", 0x105, &zero_ops}, {"full", 0x107, &full_ops}, {"random", 0x108, &random_ops}, {"urandom", 0x109, &random_ops}, {"kmsg", 0x10b, &kmsg_ops},
-            {"tty", 0x500, &tty_ops},       {"console", 0x501, &tty_ops}, {"ptmx", 0x502, &ptm_ops},  {"vfio/vfio", VFIO_RDEV, &vfio_ops}};
+            {"tty", 0x500, &tty_ops},       {"console", 0x501, &tty_ops}, {"ptmx", 0x502, &ptm_ops}, {"ttyS0", TTYS0, &tty_ops},  {"vfio/vfio", VFIO_RDEV, &vfio_ops}};
 
 /* mmap with MAP_SHARED: the file's own pages at va, where there is nothing yet, all of them from now on; there is nothing behind its
    end. Only a file in memory has such pages. What fails leaves some, for the caller to take away. */
@@ -1060,7 +1062,7 @@ static long open_place(Proc *p, Place at /* the references are taken */, uint64_
 {
     uint32_t acc = flags & O_ACCMODE;
     Node *n = at.n;
-    const FileOps *ops = TYPE(n) == S_IFREG ? (n->made == NS_FILE ? &ns_ops : n->made == PID_PAGEMAP ? &pagemap_ops : n->made == SYS_BAR ? &vfio_bar_ops : n->made == PROC_KMSG ? &kmsg_text_ops : n->made == PID_MOUNTS || n->made == PID_MOUNTINFO || n->made == PROC_SWAPS ? &mounts_ops : n->made ? &made_ops : &reg_ops) : TYPE(n) == S_IFDIR ? &dir_ops : TYPE(n) == S_IFIFO ? &pipe_ops : TYPE(n) == S_IFBLK ? &blk_ops : nullptr;
+    const FileOps *ops = TYPE(n) == S_IFREG ? (n->made == NS_FILE ? &ns_ops : n->made == PID_PAGEMAP ? &pagemap_ops : n->made == SYS_BAR ? &vfio_bar_ops : n->made == PROC_KMSG ? &kmsg_text_ops : n->made == SYS_PCI ? &pci_ops : n->made == PID_MOUNTS || n->made == PID_MOUNTINFO || n->made == PROC_SWAPS ? &mounts_ops : n->made ? &made_ops : &reg_ops) : TYPE(n) == S_IFDIR ? &dir_ops : TYPE(n) == S_IFIFO ? &pipe_ops : TYPE(n) == S_IFBLK ? &blk_ops : nullptr;
     for (unsigned i = 0; TYPE(n) == S_IFCHR && i < countof(devs); i++)
         if (devs[i].rdev == n->rdev) ops = devs[i].ops;
     if (TYPE(n) == S_IFCHR && n->rdev >> 8 == VFIO_GROUP_MAJOR) ops = &vfio_group_ops;
@@ -1208,6 +1210,15 @@ static long rwv(Proc *p, uint64_t fd, uint64_t iov, uint64_t n, bool write, cons
 {
     long total = 0;
     if (n > 1024) return -EINVAL;
+    File *f = n > 1 && !at ? fd_get(p, fd) : nullptr;
+    if (f && f->ops->many && f->ops != &path_ops && (write ? f->flags & O_ACCMODE : (f->flags & O_ACCMODE) != O_WRONLY)) {
+        uint64_t all = 0, v[2];
+        for (uint64_t i = 0; i < n && !total; i++) total = copy_in(v, iov + 16 * i, 16), all += MIN(v[1], 0x7ffff000);
+        if (!total) total = f->ops->many(f, &(Where){.iov = iov, .n = n}, all, write);
+        if (total != -ENOSYS) return file_put(f), total;
+        total = 0;
+    }
+    if (f) file_put(f);
     for (uint64_t i = 0; i < n; i++) {
         uint64_t v[2], pos = at ? *at + (uint64_t)total : 0;
         long r = copy_in(v, iov + 16 * i, 16);
@@ -2114,6 +2125,7 @@ void fs_disk(const Blk *b, uint64_t rdev, bool gone)
         }
     }
     mutex_unlock(&tree);
+    sys_disk(b, rdev, gone);
 }
 bool dev_pts(int index, uint64_t rdev, bool gone)
 {
@@ -2141,6 +2153,11 @@ long pts_open(Proc *p, int index, uint64_t flags) /* TIOCGPTPEER */
     if (n) node_ref(n);
     mutex_unlock(&tree);
     return n ? open_place(p, (Place){.n = n}, flags, false) : -EIO;
+}
+static void dev_each(void (*f)(const char *name, uint64_t rdev))
+{
+    for (unsigned i = 0; i < countof(devs); i++)
+        if (devs[i].rdev != VFIO_RDEV && (devs[i].rdev != TTYS0 || uart_present())) f(devs[i].name, devs[i].rdev);
 }
 static void disk_node(Blk *b, uint64_t rdev, void *) { fs_disk(b, rdev, false); }
 void fs_init(void)
@@ -2180,7 +2197,7 @@ void fs_init(void)
     pts_root = super_only("devpts", 0755);
     cgroup_init();
     for (unsigned i = 0; i < countof(devs); i++)
-        if (devs[i].rdev != VFIO_RDEV) make(dev, devs[i].name, S_IFCHR | (devs[i].ops == &kmsg_ops ? 0644 : 0666))->rdev = devs[i].rdev;
+        if (devs[i].rdev != VFIO_RDEV && (devs[i].rdev != TTYS0 || uart_present())) make(dev, devs[i].name, S_IFCHR | (devs[i].ops == &kmsg_ops ? 0644 : 0666))->rdev = devs[i].rdev;
     if (blks) parts_find();
     parts_each(disk_node, nullptr);
     make(root, "tmp", S_IFDIR | 01777), make(root, "run", S_IFDIR | 0755);
@@ -2194,6 +2211,7 @@ void fs_init(void)
     Node *etc = make(root, "etc", S_IFDIR | 0755), *names = find(etc, "resolv.conf") ? nullptr : make(etc, "resolv.conf", S_IFLNK | 0777);
     static const char pnp[] = "/proc/net/pnp"; /* who knows names, unless the initrd says */
     if (names && (names->link = kzalloc(sizeof pnp))) memcpy(names->link, pnp, sizeof pnp), names->size = sizeof pnp - 1;
+    sys_init(sys, dev_each);
     vfio_files(make, sys, dev);
     mounts_init(root, make);
     kprintf("fs: %lu files from the initrd, %lu KiB\n", files, bytes / KiB);

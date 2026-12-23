@@ -396,6 +396,7 @@ static void test_user(void)
         CHECK(run("memory", "all") == 0); /* mremap */
         CHECK(run("mounts", "all") == 0);
         CHECK(run("service", "all") == 0);
+        CHECK(run("links", "all") == 0); /* the network's setup, devices */
         CHECK(run("world", "all") == 0); /* /proc, timers, orphans, limits */
         CHECK(run("pty", "all") == 0);   /* pseudo-terminals, job control */
         CHECK(run("users", "all") == 0); /* who may do what */

@@ -78,6 +78,8 @@ struct Tcp {
     uint32_t came, full; /* for poll's stamp: connections to accept, and how often there was no room for what was written */
     Tcp *next, **prev, *hnext; /* `table`: all there are; those with the same place in `found` */
     bool hashed;
+    uint64_t ino; /* its file's number, and whose it is, for lists */
+    uint32_t uid;
 };
 static Spin door, table;
 static Tcp *conns, *found[256]; /* found: by both ends, or a listener by its port */
@@ -150,7 +152,8 @@ static int segment(Tcp *c, uint32_t seq, uint8_t flags, uint32_t off, uint32_t n
     uint32_t free = BUF - c->r_len, at = (c->s_head + off) % BUF, n1 = MIN(n, BUF - at);
     bool syn = flags & SYN;
     if (syn) { /* what we can do; in answer to a SYN, only what that one offered */
-        memcpy(opt, (uint8_t[]){2, 4, MSS >> 8, MSS & 255}, 4), ol = 4;
+        uint32_t most = MIN(MSS, net_mtu(c->rip) - 40);
+        memcpy(opt, (uint8_t[]){2, 4, (uint8_t)(most >> 8), (uint8_t)most}, 4), ol = 4;
         if (c->sack) memcpy(opt + ol, (uint8_t[]){1, 1, 4, 2}, 4), ol += 4;
         if (c->rcv_ws) memcpy(opt + ol, (uint8_t[]){1, 3, 3, WSCALE}, 4), ol += 4;
     } else if (!n && c->sack && c->nahead) { /* what is here ahead of its turn, the latest first */
@@ -381,7 +384,7 @@ static void options(Tcp *c, const uint8_t *s, size_t hl, bool syn)
                 if (LT(a, b) && !LT(c->snd_nxt, b)) range_add(c->sacked, &c->nsacked, a, b);
             }
         if (s[i] == 4 && s[i + 1] == 2) sack = true;
-        if (syn && s[i] == 2 && s[i + 1] == 4) c->mss = MIN(MAX(get16(s + i + 2), 64), MSS);
+        if (syn && s[i] == 2 && s[i + 1] == 4) c->mss = (uint16_t)MIN(MIN(MAX(get16(s + i + 2), 64), MSS), net_mtu(c->rip) - 40);
         if (syn && s[i] == 3 && s[i + 1] == 3) c->snd_ws = MIN(s[i + 2], 14), scaled = true;
         i += s[i + 1];
     }
@@ -471,7 +474,7 @@ static void come_in(Tcp *l, uint32_t dst, uint32_t src, uint16_t sport, const ui
     if (!ok) return;
     if (c) {
         c->state = SYN_RCVD, c->lport = get16(s + 2);
-        c->rcv_nxt = get32(s + 4) + 1, c->snd_una = (uint32_t)rand64(), c->snd_nxt = c->snd_una + 1, c->snd_wnd = get16(s + 14);
+        c->rip = src, c->rcv_nxt = get32(s + 4) + 1, c->snd_una = (uint32_t)rand64(), c->snd_nxt = c->snd_una + 1, c->snd_wnd = get16(s + 14);
         options(c, s, hl, true);
         atomic_fetch_add(&c->refs, 1);
         spin_acquire(&c->lock);
@@ -717,9 +720,9 @@ static long bind_locked(Tcp *c, uint32_t ip, uint16_t port) /* its lock and the 
     c->lip = ip, c->lport = port;
     return 0;
 }
-long tcp_bind(Tcp *c, uint32_t ip, uint16_t port)
+long tcp_bind(Tcp *c, uint32_t ip, uint16_t port, bool early)
 {
-    if (ip && ip >> 24 != 127 && ip != net_src(ip)) return -EADDRNOTAVAIL;
+    if (ip && !early && net_to(ip) != 2) return -EADDRNOTAVAIL;
     uint64_t f = spin_lock(&c->lock);
     spin_acquire(&table);
     long r = bind_locked(c, ip, port);
@@ -739,8 +742,8 @@ long tcp_listen(Tcp *c, int backlog)
 }
 long tcp_connect(Tcp *c, uint32_t ip, uint16_t port, bool nonblock)
 {
-    uint32_t from = net_src(ip);
-    if (!from) return -ENETUNREACH;
+    uint32_t from = c->lip ? c->lip : net_src(ip);
+    if (!from || !net_src(ip)) return -ENETUNREACH;
     if (!ip || !port) return -ECONNREFUSED;
     net_reach(ip); /* so that the first segment is not lost to not knowing where to send it */
     uint64_t f = spin_lock(&c->lock);
@@ -972,6 +975,23 @@ int tcp_error(Tcp *c)
     c->err = 0;
     spin_unlock(&c->lock, f);
     return e;
+}
+void tcp_owned(Tcp *c, uint64_t ino, uint32_t uid) { c->ino = ino, c->uid = uid; }
+size_t tcp_list(SockInfo *to, size_t room)
+{
+    static const uint8_t says[] = {[CLOSED] = 7, [LISTEN] = 10, [SYN_SENT] = 2, [SYN_RCVD] = 3, [ESTABLISHED] = 1, [FIN_WAIT_1] = 4, [FIN_WAIT_2] = 5, [CLOSE_WAIT] = 8, [CLOSING] = 11, [LAST_ACK] = 9, [TIME_WAIT] = 6};
+    size_t n = 0;
+    uint64_t f = spin_lock(&table);
+    for (Tcp *c = conns; c; c = c->next) { /* (as far as can be told without their locks) */
+        int state = c->state;
+        if (state == CLOSED) continue;
+        if (n++ >= room) continue;
+        bool listens = state == LISTEN;
+        to[n - 1] = (SockInfo){.type = 1, .state = says[state], .lip = c->lip, .rip = listens ? 0 : c->rip, .lport = c->lport, .rport = listens ? 0 : c->rport, .in = listens ? (uint32_t)c->naccept : c->r_len,
+                               .out = listens ? (uint32_t)c->backlog : c->s_len, .uid = c->uid, .ino = c->orphan ? 0 : c->ino};
+    }
+    spin_unlock(&table, f);
+    return n;
 }
 void tcp_names(Tcp *c, uint32_t *lip, uint16_t *lport, uint32_t *rip, uint16_t *rport)
 {

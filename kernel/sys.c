@@ -453,6 +453,46 @@ static long sys_settime(uint64_t at, uint64_t unit) /* the time of day, in secon
     clock_was_set();
     return 0;
 }
+/* clock_adjtime, adjtimex: how well the clock is known to go, as whoever sets it by others says, and what it is off by. That is put right at once, not
+   little by little; and it always goes at the pace of the processor's counter. */
+static long sys_adjtime(uint64_t at)
+{
+    enum { OFFSET = 1, MAXERROR = 4, ESTERROR = 8, STATUS = 16, TIMECONST = 32, SETOFFSET = 0x100, NANO = 0x2000, UNSYNC = 0x40, SAYS_NANO = 0x2000, SETTABLE = 0xff, ERROR = 5 };
+    static long max_error = 16000000, est_error = 16000000, slow = 2;
+    static int status = UNSYNC;
+    struct {
+        uint32_t modes, pad;
+        long offset, freq, maxerror, esterror;
+        int status, pad2;
+        long constant, precision, tolerance, sec, part, tick, ppsfreq, jitter;
+        int shift, pad3;
+        long stabil, jitcnt, calcnt, errcnt, stbcnt;
+        int tai, pad4[11];
+    } x;
+    static_assert(sizeof x == 208);
+    if (copy_in(&x, at, sizeof x)) return -EFAULT;
+    if (x.modes && !can(CAP_SYS_TIME)) return -EPERM;
+    long unit = x.modes & NANO || (!(x.modes & SETOFFSET) && status & SAYS_NANO) ? 1 : 1000, by = 0;
+    if (x.modes & SETOFFSET) {
+        if (x.part < 0 || x.part >= 1000000000 / unit || x.sec >> 32 > 0 || x.sec >> 32 < -1) return -EINVAL;
+        by = x.sec * 1000000000 + x.part * unit;
+    } else if (x.modes & OFFSET) by = MIN(MAX(x.offset, -500000000 / unit), 500000000 / unit) * unit;
+    if (by) {
+        if ((long)wall_base + by < 0) return -EINVAL;
+        wall_base += (uint64_t)by;
+        clock_was_set();
+    }
+    if (x.modes & STATUS) status = (status & ~SETTABLE) | (x.status & SETTABLE);
+    if (x.modes & NANO) status |= SAYS_NANO;
+    if (x.modes & 0x1000) status &= ~SAYS_NANO; /* MICRO */
+    if (x.modes & MAXERROR) max_error = x.maxerror;
+    if (x.modes & ESTERROR) est_error = x.esterror;
+    if (x.modes & TIMECONST) slow = x.constant;
+    uint64_t t = wall_base + now_ns();
+    x = (typeof(x)){.modes = x.modes, .maxerror = max_error, .esterror = est_error, .status = status, .constant = slow, .precision = 1, .tolerance = 32768000, .sec = (long)(t / 1000000000),
+                    .part = (long)(t % 1000000000) / (status & SAYS_NANO ? 1 : 1000), .tick = 10000};
+    return copy_out(at, &x, sizeof x) ? -EFAULT : status & UNSYNC ? ERROR : 0;
+}
 static long sys_arch_prctl(uint64_t code, uint64_t arg)
 {
     uint64_t v;
@@ -640,6 +680,8 @@ static void call(Frame *f)
     case 204: r = sys_affinity(b, c); break;                                   /* sched_getaffinity: how many processors there are */
     case 218: t->tid_addr = a, r = t->tid; break;                              /* set_tid_address */
     case 164: r = a ? sys_settime(a, 1000000) : 0; break; /* settimeofday (the time zone is the programs' own affair) */
+    case 159: r = sys_adjtime(a); break;
+    case 305: r = a ? -EINVAL : sys_adjtime(b); break; /* clock_adjtime */
     case 227: r = a ? -EINVAL : sys_settime(b, 1000000000); break; /* clock_settime */
     case 228: r = a > 11 ? -EINVAL : put_time(b, wall(a) ? wall_ns() : a == 2 || a == 3 ? cpu_ns(t, p, a == 3) : now_ns(), 1); break; /* clock_gettime */
     case 229: r = a > 11 ? -EINVAL : b ? put_time(b, 1, 1) : 0; break;         /* clock_getres */

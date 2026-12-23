@@ -67,17 +67,10 @@ void vfio_init(void)
     }
 }
 static bool free_for(PciDev *d) { return !d->used && !d->header && d->class != 6; } /* programs: not a bridge */
-static Node *text(Node *(*make)(Node *, const char *, uint32_t), Node *dir, const char *name, const char *t)
-{
-    Node *n = make(dir, name, S_IFREG | 0444);
-    char *c = kmalloc(strlen(t) + 1);
-    if (c) memcpy(c, t, strlen(t)), n->ro = (uint8_t *)c, n->size = strlen(t);
-    return n;
-}
 void vfio_files(Node *(*make)(Node *dir, const char *name, uint32_t mode), Node *sys, Node *devs_dir)
 {
     enum { DIR = S_IFDIR | 0755 };
-    Node *all = make(make(make(sys, "bus", DIR), "pci", DIR), "devices", DIR), *groups = make(make(sys, "kernel", DIR), "iommu_groups", DIR), *dev = nullptr;
+    Node *groups = make(make(sys, "kernel", DIR), "iommu_groups", DIR), *dev = nullptr;
     int n = 0;
     for (PciDev *d = pci_devs; d; d = d->next) n += free_for(d);
     if (on && (devs = kzalloc((size_t)MAX(n, 1) * sizeof *devs))) {
@@ -85,24 +78,9 @@ void vfio_files(Node *(*make)(Node *dir, const char *name, uint32_t mode), Node 
         make(dev, "vfio", S_IFCHR | 0666)->rdev = VFIO_RDEV;
     }
     for (PciDev *d = pci_devs; d; d = d->next) {
-        char t[512], name[24];
-        ksnprintf(name, sizeof name, "%04x:%02x:%02x.%x", d->seg, d->bus, d->dev, d->fn);
-        Node *dir = make(all, name, DIR);
-        const struct {
-            const char *name;
-            const char *how;
-            uint32_t v;
-        } what[] = {{"vendor", "0x%04x\n", d->vendor}, {"device", "0x%04x\n", d->device}, {"class", "0x%06x\n", (uint32_t)d->class << 16 | (uint32_t)d->subclass << 8 | d->progif}, {"revision", "0x%02x\n", d->rev},
-                    {"subsystem_vendor", "0x%04x\n", d->header ? 0 : pci_r16(d, 0x2c)}, {"subsystem_device", "0x%04x\n", d->header ? 0 : pci_r16(d, 0x2e)}};
-        for (unsigned i = 0; i < countof(what); i++) ksnprintf(t, sizeof t, what[i].how, what[i].v), text(make, dir, what[i].name, t);
-        size_t l = 0;
-        for (int i = 0; i < 6; i++) { /* where each BAR is, its last byte, and what it is: Linux's flags */
-            PciBar *b = &d->bar[i];
-            uint32_t f = !b->size ? 0 : b->io ? 0x40101 : 0x40200 | (b->is64 ? 0x100000 : 0) | (b->prefetch ? 0x2000 : 0);
-            l += (size_t)ksnprintf(t + l, sizeof t - l, "0x%016lx 0x%016lx 0x%016lx\n", b->size ? b->base : 0, b->size ? b->base + b->size - 1 : 0, (uint64_t)f);
-        }
-        text(make, dir, "resource", t);
-        if (!dev || !free_for(d)) continue;
+        char t[64], name[24];
+        Node *dir = sys_pci(d);
+        if (!dir || !dev || !free_for(d)) continue;
         Dev *v = &devs[ndevs];
         v->pci = d, v->number = ndevs++;
         for (int i = 0; i < VECTORS; i++) v->slot[i].d = v;
@@ -117,9 +95,7 @@ void vfio_files(Node *(*make)(Node *dir, const char *name, uint32_t mode), Node 
         g->rdev = DEV(VFIO_GROUP_MAJOR, v->number);
         ksnprintf(name, sizeof name, "%d", v->number);
         make(groups, name, DIR);
-        ksnprintf(t, sizeof t, "../../../../kernel/iommu_groups/%d", v->number);
-        Node *link = make(dir, "iommu_group", S_IFLNK | 0777);
-        if ((link->link = kzalloc(strlen(t) + 1))) memcpy(link->link, t, strlen(t)), link->size = strlen(t);
+        ksnprintf(t, sizeof t, "/kernel/iommu_groups/%d", v->number), sys_pci_link(d, "iommu_group", t);
     }
     if (dev) kprintf("vfio: programs can have %d PCI devices, and there is no I/O MMU: such a device reaches all memory\n", ndevs);
 }

@@ -1,9 +1,9 @@
 /* Netlink: messages between the kernel and programs about devices and the network, and among programs (udev tells the others what it has done).
    A socket has a number, and hears what is sent to the groups that it joined. Two kinds: what happens to devices (KOBJECT_UEVENT), and the
-   network's cards, addresses and routes (ROUTE), which can be asked for, but are not set here: only what is so already may be asked to become so. */
+   network's cards, addresses and routes (ROUTE), to ask for and to set; who listens hears of every change. (A third, GENERIC, only says that nothing else is to be had.) */
 #include "fs.h"
 
-enum { AF_NETLINK = 16, ROUTE = 0, UEVENT = 15, O_NONBLOCK = 0x800, O_CLOEXEC = 0x80000, MSG_PEEK = 2, MSG_DONTWAIT = 0x40, SOL_SOCKET = 1, SOL_NETLINK = 270, MOST = 200 * KiB };
+enum { AF_NETLINK = 16, ROUTE = 0, UEVENT = 15, GENERIC = 16, DIAG = 4, O_NONBLOCK = 0x800, O_CLOEXEC = 0x80000, MSG_PEEK = 2, MSG_DONTWAIT = 0x40, SOL_SOCKET = 1, SOL_NETLINK = 270, MOST = 200 * KiB };
 typedef struct {
     uint16_t family, pad;
     uint32_t port, groups;
@@ -13,24 +13,27 @@ typedef struct Sock {
     int protocol;
     uint32_t port, groups; /* (socks) */
     Addr to;
-    bool says_who;
+    bool says_who, says_group;
     uint64_t patience;
     Tray tray;
 } Sock;
 static Spin socks;
 static Sock *all;
 
-/* ---- the network ---- */
+/* ---- the network (what there is and how it is set: ifaces.c) ---- */
 
 typedef struct {
     uint32_t len;
     uint16_t type, flags;
     uint32_t seq, port;
 } Head;
-enum { ERROR = 2, DONE = 3, NEWLINK = 16, GETLINK = 18, SETLINK = 19, NEWADDR = 20, GETADDR = 22, NEWROUTE = 24, GETROUTE = 26, F_MULTI = 2, F_ACK = 4, F_DUMP = 0x300 };
+enum { ERROR = 2, DONE = 3, NEWLINK = 16, DELLINK, GETLINK, SETLINK, NEWADDR, DELADDR, GETADDR, NEWROUTE = 24, DELROUTE, GETROUTE, NEWNEIGH = 28, GETNEIGH = 30, NEWRULE = 32, GETRULE = 34, F_MULTI = 2, F_ACK = 4, F_DUMP = 0x300,
+       G_LINK = 1, G_ADDR = 1 << 4, G_ROUTE = 1 << 6, PART = 4000 /* of a long list, at a time: what a small buffer holds */ };
 typedef struct {
     uint8_t *t;
     size_t n, cap, msg; /* msg: where the message begins that is being written */
+    Lot *lot;
+    Sock *to;
 } Out;
 static void add(Out *o, const void *p, size_t n) /* and up to a multiple of 4 */
 {
@@ -47,27 +50,19 @@ static void attr32(Out *o, uint16_t type, uint32_t v) { attr(o, type, &v, 4); }
 static void end(Out *o)
 {
     uint32_t len = (uint32_t)(o->n - o->msg);
-    memcpy(o->t + o->msg, &len, 4);
+    if (len) memcpy(o->t + o->msg, &len, 4);
 }
-static void say_link(Out *o, const Head *re, uint16_t flags, const NetInfo *n)
+static void hand(Out *o, size_t room) /* what is written goes to who asked, if there is less room than that for more; 0: there is no more */
 {
-    struct {
-        uint8_t family, pad;
-        uint16_t type;
-        int32_t index;
-        uint32_t flags, change;
-    } b = {.type = n->loop ? 772 : 1, .index = n->index, .flags = n->loop ? 0x10049 : 0x1003 | (n->up ? 0x10040 : 0)}; /* UP, LOOPBACK or BROADCAST and MULTICAST, RUNNING, LOWER_UP */
-    begin(o, NEWLINK, flags, re, &b, sizeof b);
-    attr(o, 3, n->name, strlen(n->name) + 1);                    /* IFLA_IFNAME */
-    attr32(o, 13, 1000);                                         /* TXQLEN */
-    attr(o, 16, &(uint8_t){n->loop ? 0 : n->up ? 6 : 2}, 1);     /* OPERSTATE: unknown, up, down */
-    attr(o, 17, &(uint8_t){0}, 1);                               /* LINKMODE */
-    attr32(o, 4, n->loop ? 65536 : 1500);                        /* MTU */
-    attr32(o, 27, 0), attr32(o, 30, 0), attr32(o, 31, 1), attr32(o, 32, 1); /* GROUP, PROMISCUITY, NUM_TX_QUEUES, NUM_RX_QUEUES */
-    attr(o, 33, &(uint8_t){n->up}, 1);                           /* CARRIER */
-    attr(o, 6, n->loop ? "noqueue" : "mq", n->loop ? 8 : 3);     /* QDISC */
-    attr(o, 1, n->mac, 6), attr(o, 2, n->loop ? (const uint8_t[6]){0} : (const uint8_t[6]){255, 255, 255, 255, 255, 255}, 6);
-    end(o);
+    Addr kernel = {.family = AF_NETLINK};
+    if (room && o->lot && o->cap - o->n >= room) return;
+    if (o->lot && o->n) {
+        memcpy(o->t + o->n, o->t + o->cap, o->lot->fromlen), o->lot->len = (uint32_t)o->n;
+        if (tray_put(&o->to->tray, o->lot, false, 0)) lot_put(o->lot);
+    } else if (o->lot) lot_put(o->lot);
+    o->n = 0, o->cap = PART, o->lot = room ? lot_new(PART, &kernel, sizeof kernel) : nullptr;
+    if (o->lot) o->t = o->lot->data;
+    else o->cap = 0;
 }
 static uint32_t swap(uint32_t v) { return v << 24 | (v & 0xff00) << 8 | (v >> 8 & 0xff00) | v >> 24; }
 static uint8_t bits(uint32_t mask)
@@ -76,32 +71,61 @@ static uint8_t bits(uint32_t mask)
     for (; mask; mask <<= 1) n++;
     return n;
 }
-static void say_addr(Out *o, const Head *re, uint16_t flags, const NetInfo *n)
+static uint32_t mask_of(uint8_t bits) { return bits ? ~0u << (32 - MIN(bits, 32)) : 0; }
+static void say_link(Out *o, const Head *re, uint16_t flags, const NetIf *n)
 {
-    if (!n->ip) return;
+    struct {
+        uint8_t family, pad;
+        uint16_t type;
+        int32_t index;
+        uint32_t flags, change;
+    } b = {.type = n->loop ? 772 : 1, .index = n->index, .flags = net_if_flags(n)};
+    bool goes = n->on && n->link;
+    begin(o, NEWLINK, flags, re, &b, sizeof b);
+    attr(o, 3, n->name, strlen(n->name) + 1);                /* IFLA_IFNAME */
+    attr32(o, 13, 1000);                                     /* TXQLEN */
+    attr(o, 16, &(uint8_t){n->loop ? 0 : goes ? 6 : 2}, 1);  /* OPERSTATE: unknown, up, down */
+    attr(o, 17, &(uint8_t){0}, 1);                           /* LINKMODE */
+    attr32(o, 4, n->mtu), attr32(o, 50, n->loop ? 0 : 576), attr32(o, 51, n->loop ? 0 : 1500); /* MTU, and what it can be */
+    attr32(o, 27, 0), attr32(o, 30, 0), attr32(o, 31, 1), attr32(o, 32, 1); /* GROUP, PROMISCUITY, NUM_TX_QUEUES, NUM_RX_QUEUES */
+    attr(o, 33, &(uint8_t){goes}, 1);                        /* CARRIER */
+    attr(o, 6, n->loop ? "noqueue" : "mq", n->loop ? 8 : 3); /* QDISC */
+    attr(o, 1, n->mac, 6), attr(o, 2, n->loop ? (const uint8_t[6]){0} : (const uint8_t[6]){255, 255, 255, 255, 255, 255}, 6);
+    if (!n->loop) attr(o, 54, n->mac, 6);                    /* PERM_ADDRESS */
+    uint64_t count[24] = {n->count[NET_INS], n->count[NET_OUTS], n->count[NET_IN], n->count[NET_OUT]};
+    attr(o, 23, count, sizeof count);                        /* STATS64 */
+    end(o);
+}
+static void say_addr(Out *o, const Head *re, uint16_t type, uint16_t flags, const NetAddr *a)
+{
     struct {
         uint8_t family, bits, flags, scope;
         uint32_t index;
-    } b = {2, bits(n->mask), 0x80 /* PERMANENT */, n->loop ? 254 : 0, (uint32_t)n->index};
-    begin(o, NEWADDR, flags, re, &b, sizeof b);
-    attr32(o, 1, swap(n->ip)), attr32(o, 2, swap(n->ip));
-    if (!n->loop) attr32(o, 4, swap(n->ip | ~n->mask));
-    attr(o, 3, n->name, strlen(n->name) + 1), attr32(o, 8, 0x80);
-    attr(o, 6, (uint32_t[4]){~0u, ~0u}, 16); /* CACHEINFO: for ever */
+    } b = {2, bits(a->mask), (uint8_t)a->flags, a->scope, (uint32_t)a->card};
+    uint32_t was = (uint32_t)((now_ns() - a->since) / 1000000000), at = (uint32_t)(a->since / 10000000);
+    begin(o, type, flags, re, &b, sizeof b);
+    attr32(o, 1, swap(a->ip)), attr32(o, 2, swap(a->ip));
+    if (a->bcast) attr32(o, 4, swap(a->bcast));
+    if (*a->label) attr(o, 3, a->label, strlen(a->label) + 1);
+    attr32(o, 8, a->flags);
+    if (a->proto) attr(o, 11, &a->proto, 1);
+    if (a->metric) attr32(o, 9, a->metric);
+    attr(o, 6, (uint32_t[4]){a->preferred == ~0u ? ~0u : a->preferred - MIN(was, a->preferred), a->valid == ~0u ? ~0u : a->valid - MIN(was, a->valid), at, at}, 16); /* CACHEINFO */
     end(o);
 }
-static void say_route(Out *o, const Head *re, uint16_t flags, const NetInfo *n, bool gate)
+static void say_route(Out *o, const Head *re, uint16_t type, uint16_t flags, const NetRoute *r)
 {
-    if (!n->ip || n->loop || (gate && !n->gw)) return;
     struct {
         uint8_t family, dst, src, tos, table, protocol, scope, type;
         uint32_t flags;
-    } b = {.family = 2, .dst = gate ? 0 : bits(n->mask), .table = 254 /* main */, .protocol = gate ? 3 : 2 /* boot, kernel */, .scope = gate ? 0 : 253 /* link */, .type = 1 /* unicast */};
-    begin(o, NEWROUTE, flags, re, &b, sizeof b);
-    attr32(o, 15, 254);
-    if (gate) attr32(o, 5, swap(n->gw));
-    else attr32(o, 1, swap(n->ip & n->mask)), attr32(o, 7, swap(n->ip));
-    attr32(o, 4, (uint32_t)n->index);
+    } b = {.family = 2, .dst = bits(r->mask), .table = (uint8_t)(r->table < 256 ? r->table : 252), .protocol = r->proto, .scope = r->scope, .type = r->type, .flags = r->flags};
+    begin(o, type, flags, re, &b, sizeof b);
+    attr32(o, 15, r->table);
+    if (r->mask) attr32(o, 1, swap(r->dst));
+    if (r->metric) attr32(o, 6, r->metric);
+    if (r->gw) attr32(o, 5, swap(r->gw));
+    if (r->src) attr32(o, 7, swap(r->src));
+    if (r->type == 1) attr32(o, 4, (uint32_t)r->card);
     end(o);
 }
 static const uint8_t *attr_of(const uint8_t *m, size_t len, size_t at, uint16_t type, size_t *n)
@@ -110,85 +134,233 @@ static const uint8_t *attr_of(const uint8_t *m, size_t len, size_t at, uint16_t 
         if ((h[1] & 0x3fff) == type) return *n = h[0] - 4u, m + at + 4;
     return nullptr;
 }
-static int about(const uint8_t *m, const Head *h, const NetInfo *net, int n) /* which card a message about a link means; -1: none there is */
+static uint32_t word_of(const uint8_t *m, size_t len, size_t at, uint16_t type, uint32_t without)
 {
-    int32_t index = 0;
-    size_t len;
-    if (h->len >= sizeof *h + 16) memcpy(&index, m + sizeof *h + 4, 4);
-    const uint8_t *name = attr_of(m, h->len, sizeof *h + 16, 3, &len);
-    for (int i = 0; i < n; i++)
-        if (index > 0 ? net[i].index == index : name && len > strlen(net[i].name) && !memcmp(name, net[i].name, strlen(net[i].name) + 1)) return i;
-    return -1;
+    size_t n;
+    const uint8_t *p = attr_of(m, len, at, type, &n);
+    if (p && n >= 4) memcpy(&without, p, 4);
+    return without;
+}
+static uint32_t ip_of(const uint8_t *m, size_t len, size_t at, uint16_t type) { return swap(word_of(m, len, at, type, 0)); }
+static bool name_of(const uint8_t *m, size_t len, size_t at, uint16_t type, char to[16])
+{
+    size_t n;
+    const uint8_t *p = attr_of(m, len, at, type, &n);
+    memset(to, 0, 16);
+    if (p) memcpy(to, p, MIN(n, 15));
+    return p;
+}
+static long ask_link(Out *o, const uint8_t *m, const Head *h) /* about one card, or to set it */
+{
+    struct {
+        uint8_t family, pad;
+        uint16_t type;
+        int32_t index;
+        uint32_t flags, change;
+    } b;
+    enum { AT = sizeof *h + sizeof b };
+    char name[16];
+    NetIf i;
+    size_t n;
+    if (h->len < AT) return -EINVAL;
+    memcpy(&b, m + sizeof *h, sizeof b);
+    bool named = name_of(m, h->len, AT, 3, name);
+    if (!named) named = name_of(m, h->len, AT, 53, name); /* (ALT_IFNAME: there are none, but it may be its only one) */
+    int index = b.index > 0 ? b.index : named ? net_named(name) : 0;
+    if (!index || !net_if(index, &i)) return h->type == NEWLINK && (h->flags & 0x400) ? !can(CAP_NET_ADMIN) ? -EPERM : -EOPNOTSUPP /* a new one, made of nothing */ : -ENODEV;
+    if (h->type == GETLINK) return say_link(o, h, 0, &i), 0;
+    if (!can(CAP_NET_ADMIN)) return -EPERM;
+    if (h->type == DELLINK) return -EOPNOTSUPP;
+    if (h->type == NEWLINK && (h->flags & 0x200)) return -EEXIST;
+    const uint8_t *mac = attr_of(m, h->len, AT, 1, &n);
+    if (mac && (n != 6 || memcmp(mac, i.mac, 6))) return -EOPNOTSUPP;
+    if (word_of(m, h->len, AT, 10, 0)) return -EOPNOTSUPP; /* MASTER */
+    uint32_t change = b.change ? b.change : b.flags ? ~0u : 0;
+    return net_if_set(index, b.index > 0 && named ? name : nullptr, change & 1 ? (int)(b.flags & 1) : -1, word_of(m, h->len, AT, 4, 0));
+}
+static long set_addr(const uint8_t *m, const Head *h)
+{
+    struct {
+        uint8_t family, bits, flags, scope;
+        int32_t index;
+    } b;
+    enum { AT = sizeof *h + sizeof b };
+    NetIf i;
+    size_t n;
+    if (!can(CAP_NET_ADMIN)) return -EPERM;
+    if (h->len < AT) return -EINVAL;
+    memcpy(&b, m + sizeof *h, sizeof b);
+    if (b.family != 2) return b.family == 10 ? -EOPNOTSUPP : -EINVAL;
+    if (b.bits > 32) return -EINVAL;
+    if (!net_if(b.index, &i)) return -ENODEV;
+    NetAddr a = {.ip = ip_of(m, h->len, AT, 2), .mask = mask_of(b.bits), .bcast = ip_of(m, h->len, AT, 4), .metric = word_of(m, h->len, AT, 9, 0), .flags = word_of(m, h->len, AT, 8, b.flags),
+                 .valid = ~0u, .preferred = ~0u, .card = b.index, .scope = b.scope};
+    uint32_t peer = ip_of(m, h->len, AT, 1);
+    if (!a.ip) a.ip = peer;
+    if (h->type == DELADDR) return net_addr_drop(a.card, a.ip, a.mask);
+    if (peer && peer != a.ip) return -EOPNOTSUPP; /* the two ends of a line */
+    if (!name_of(m, h->len, AT, 3, a.label)) memcpy(a.label, i.name, sizeof a.label);
+    const uint8_t *time = attr_of(m, h->len, AT, 6, &n), *proto = attr_of(m, h->len, AT, 11, &n);
+    if (time) memcpy(&a.preferred, time, 4), memcpy(&a.valid, time + 4, 4);
+    if (proto) a.proto = *proto;
+    a.flags = a.valid == ~0u ? a.flags | 0x80 : a.flags & ~0x80u; /* PERMANENT */
+    return net_addr_set(&a, h->flags);
+}
+static bool route_in(const uint8_t *m, const Head *h, NetRoute *r)
+{
+    struct {
+        uint8_t family, dst, src, tos, table, protocol, scope, type;
+        uint32_t flags;
+    } b;
+    enum { AT = sizeof *h + sizeof b };
+    size_t n;
+    if (h->len < AT) return false;
+    memcpy(&b, m + sizeof *h, sizeof b);
+    if (b.family != 2 || b.dst > 32) return false;
+    *r = (NetRoute){.dst = ip_of(m, h->len, AT, 1), .mask = mask_of(b.dst), .gw = ip_of(m, h->len, AT, 5), .src = ip_of(m, h->len, AT, 7), .metric = word_of(m, h->len, AT, 6, 0),
+                    .table = word_of(m, h->len, AT, 15, b.table), .card = (int)word_of(m, h->len, AT, 4, 0), .proto = b.protocol, .scope = b.scope, .type = b.type, .flags = (uint8_t)(b.flags & 4)};
+    const uint8_t *hop = attr_of(m, h->len, AT, 9, &n); /* MULTIPATH: a list of ways, of which one can be had */
+    if (hop && n >= 8) {
+        uint16_t l;
+        memcpy(&l, hop, 2);
+        if (l < 8 || l != n) return false;
+        memcpy(&r->card, hop + 4, 4), r->gw = ip_of(hop, l, 8, 5), r->flags |= hop[2] & 4;
+    }
+    return true;
+}
+static long ask_route(Out *o, const uint8_t *m, const Head *h)
+{
+    NetRoute r;
+    NetWay w;
+    if (h->type != GETROUTE && !can(CAP_NET_ADMIN)) return -EPERM;
+    if (!route_in(m, h, &r)) return h->len > sizeof *h && m[sizeof *h] == 2 ? -EINVAL : -EOPNOTSUPP;
+    if (h->type == NEWROUTE) return net_route_set(r, h->flags);
+    if (h->type == DELROUTE) return net_route_drop(&r);
+    if (!net_way(r.dst, &w) || !w.src) return -ENETUNREACH; /* how one gets there */
+    r = (NetRoute){.dst = r.dst, .mask = ~0u, .gw = w.hop == r.dst ? 0 : w.hop, .src = w.src, .table = w.nic ? 254 : 255, .card = w.card, .type = 1};
+    begin(o, NEWROUTE, 0, h, &(uint8_t[12]){2, 32, 0, 0, (uint8_t)r.table, 0, 0, w.all ? 3 : w.nic ? 1 : 2}, 12);
+    attr32(o, 15, r.table), attr32(o, 1, swap(r.dst));
+    if (r.gw) attr32(o, 5, swap(r.gw));
+    attr32(o, 4, (uint32_t)w.card), attr32(o, 7, swap(w.src));
+    end(o);
+    return 0;
+}
+static void dump(Out *o, const uint8_t *m, const Head *h)
+{
+    uint8_t family = h->len > sizeof *h ? m[sizeof *h] : 0;
+    bool four = !family || family == 2;
+    NetIf n;
+    NetAddr a;
+    NetRoute r;
+    enum { ROOM = 600 };
+    if (h->type == GETLINK)
+        for (int i = 1; net_if(i, &n); i++) hand(o, ROOM), say_link(o, h, F_MULTI, &n);
+    if (h->type == GETADDR && four)
+        for (int i = 0; net_addr(i, &a); i++) hand(o, ROOM), say_addr(o, h, NEWADDR, F_MULTI, &a);
+    if (h->type == GETROUTE && four)
+        for (int i = 0; net_route(i, &r); i++) hand(o, ROOM), say_route(o, h, NEWROUTE, F_MULTI, &r);
+    if (h->type == GETRULE && four)
+        for (uint8_t i = 0; i < 3; i++) { /* the tables that are asked, in their order */
+            hand(o, ROOM), begin(o, NEWRULE, F_MULTI, h, &(uint8_t[12]){2, 0, 0, 0, (uint8_t)(255 - i), 0, 0, 1}, 12);
+            attr32(o, 15, 255u - i);
+            if (i) attr32(o, 6, i == 1 ? 32766 : 32767);
+            attr32(o, 14, ~0u), attr(o, 21, &(uint8_t){2}, 1);
+            end(o);
+        }
+    if (h->type == GETNEIGH && four) {
+        uint32_t ip;
+        uint8_t mac[6];
+        int card;
+        for (int i = 0; arp_list(i, &ip, mac, &card); i++) {
+            struct {
+                uint8_t family, pad[3];
+                int32_t index;
+                uint16_t state;
+                uint8_t flags, type;
+            } b = {.family = 2, .index = card, .state = 2 /* reachable */, .type = 1};
+            hand(o, ROOM), begin(o, NEWNEIGH, F_MULTI, h, &b, sizeof b), attr32(o, 1, swap(ip)), attr(o, 2, mac, 6), end(o);
+        }
+    }
+    hand(o, ROOM);
+    begin(o, DONE, F_MULTI, h, &(int32_t){0}, 4), end(o);
+}
+static void generic(Out *o, const uint8_t *m, const Head *h, long *err) /* the other netlink, of families with names; the one there is says which there are */
+{
+    char name[16];
+    enum { CTRL = 16 };
+    bool all = (h->flags & F_DUMP) == F_DUMP;
+    if (h->type != CTRL || h->len < sizeof *h + 4 || m[sizeof *h] != 3 /* GETFAMILY */) {
+        *err = h->type == CTRL ? -EOPNOTSUPP : -ENOENT;
+        return;
+    }
+    uint32_t id = word_of(m, h->len, sizeof *h + 4, 1, 0) & 0xffff;
+    bool named = name_of(m, h->len, sizeof *h + 4, 2, name);
+    if (!all && (named ? strcmp(name, "nlctrl") : id != CTRL)) {
+        *err = -ENOENT;
+        return;
+    }
+    begin(o, CTRL, all ? F_MULTI : 0, h, &(uint8_t[4]){1, 2}, 4);
+    attr(o, 2, "nlctrl", 7), attr(o, 1, &(uint16_t){CTRL}, 2), attr32(o, 3, 2), attr32(o, 4, 0), attr32(o, 5, 7);
+    end(o);
+    if (all) begin(o, DONE, F_MULTI, h, &(int32_t){0}, 4), end(o);
+}
+typedef struct {
+    Out *o;
+    const Head *h;
+    bool all;
+} Diag;
+static void diag_one(void *arg, const void *t, size_t n, const char *path, const SockInfo *s)
+{
+    Diag *d = arg;
+    hand(d->o, 300), begin(d->o, 20, d->all ? F_MULTI : 0, d->h, t, n);
+    if (*path) {
+        char at[110];
+        size_t l = strlen(path);
+        memcpy(at, path, l);
+        if (*at == '@') *at = 0;
+        attr(d->o, 0, at, l + (*at != 0));
+    }
+    if (n == 16) attr(d->o, 4, (uint32_t[2]){s->in, s->out}, 8); /* (one within the machine: UNIX_DIAG_RQLEN) */
+    end(d->o);
+}
+static void diag(Out *o, const uint8_t *m, const Head *h, long *err) /* which sockets there are (netstat.c) */
+{
+    Diag d = {o, h, (h->flags & F_DUMP) == F_DUMP};
+    *err = h->type != 20 ? -EINVAL : net_diag(m + sizeof *h, h->len - sizeof *h, d.all, diag_one, &d);
+    if (d.all && !*err) hand(o, 100), begin(o, DONE, F_MULTI, h, &(int32_t){0}, 4), end(o);
 }
 static void answer(Out *o, const uint8_t *m, const Head *h)
 {
-    NetInfo net[2];
-    int n = net_info(net), err = 0;
-    bool dump = (h->flags & F_DUMP) == F_DUMP, said = false;
-    uint16_t multi = dump ? F_MULTI : 0;
+    long err = 0;
+    bool all = (h->flags & F_DUMP) == F_DUMP;
+    hand(o, 1200);
     if (h->type < NEWLINK) err = 0; /* nothing is asked */
-    else if (!dump && (h->type == GETLINK || h->type == NEWLINK || h->type == SETLINK)) {
-        int i = about(m, h, net, n);
-        uint32_t want[2] = {0};
-        if (h->len >= sizeof *h + 16) memcpy(want, m + sizeof *h + 8, 8);
-        if (i < 0) err = -ENODEV;
-        else if (h->type == GETLINK) say_link(o, h, 0, &net[i]), said = true;
-        else if (!can(CAP_NET_ADMIN)) err = -EPERM;
-        else if ((want[1] & 1) && !(want[0] & 1)) err = -EOPNOTSUPP; /* they are all up, and stay so */
-    } else if (!dump && h->type == NEWADDR) {
-        size_t len;
-        const uint8_t *ip = attr_of(m, h->len, sizeof *h + 8, 2, &len);
-        uint32_t v = 0;
-        if (ip && len == 4) memcpy(&v, ip, 4);
-        err = !can(CAP_NET_ADMIN) ? -EPERM : -EOPNOTSUPP;
-        for (int i = 0; i < n; i++)
-            if (v && swap(v) == net[i].ip) err = -EEXIST;
-    } else if (!dump && h->type == GETROUTE) {
-        size_t len;
-        const uint8_t *ip = attr_of(m, h->len, sizeof *h + 12, 1, &len);
-        uint32_t v = 0;
-        if (ip && len == 4) memcpy(&v, ip, 4);
-        v = swap(v);
-        int i = v >> 24 == 127 ? 0 : n - 1;
-        if (!net[i].ip || (i && ((v ^ net[i].ip) & net[i].mask) && !net[i].gw)) err = -ENETUNREACH;
-        else {
-            begin(o, NEWROUTE, 0, h, &(uint8_t[12]){2, 32, 0, 0, 254, 0, 0, (uint8_t)(i ? 1 : 2)}, 12);
-            attr32(o, 1, swap(v)), attr32(o, 4, (uint32_t)net[i].index), attr32(o, 7, swap(net[i].ip));
-            if (i && ((v ^ net[i].ip) & net[i].mask)) attr32(o, 5, swap(net[i].gw));
-            end(o), said = true;
-        }
-    } else if (!dump) err = can(CAP_NET_ADMIN) ? -EOPNOTSUPP : -EPERM;
-    if (dump) {
-        for (int i = 0; i < n; i++) {
-            if (h->type == GETLINK) say_link(o, h, multi, &net[i]);
-            uint8_t family = h->len > sizeof *h ? m[sizeof *h] : 0;
-            if (h->type == GETADDR && (!family || family == 2)) say_addr(o, h, multi, &net[i]);
-            if (h->type == GETROUTE && (!family || family == 2)) say_route(o, h, multi, &net[i], true), say_route(o, h, multi, &net[i], false);
-        }
-        begin(o, DONE, F_MULTI, h, &(int32_t){0}, 4), end(o);
-    } else if (err || ((h->flags & F_ACK) && !said) || (h->flags & F_ACK)) {
+    else if (o->to->protocol == GENERIC) generic(o, m, h, &err);
+    else if (o->to->protocol == DIAG) diag(o, m, h, &err);
+    else if (h->type % 4 == 2 && all) dump(o, m, h);
+    else if (h->type <= SETLINK) err = ask_link(o, m, h);
+    else if (h->type == NEWADDR || h->type == DELADDR) err = set_addr(m, h);
+    else if (h->type >= NEWROUTE && h->type <= GETROUTE) err = ask_route(o, m, h);
+    else err = h->type % 4 == 2 || can(CAP_NET_ADMIN) ? -EOPNOTSUPP : -EPERM;
+    if (err || ((h->flags & F_ACK) && !all)) {
         struct {
             int32_t err;
             Head h;
-        } e = {err, *h};
-        begin(o, ERROR, 0x100 /* only the head of what it is about */, h, &e, sizeof e), end(o);
+        } e = {(int32_t)err, *h};
+        hand(o, 100), begin(o, ERROR, 0x100 /* only the head of what it is about */, h, &e, sizeof e), end(o);
     }
 }
-static long route(Sock *s, Lot *q)
+static long ask(Sock *s, Lot *q)
 {
     for (size_t at = 0; at + sizeof(Head) <= q->len;) {
         Head h;
         memcpy(&h, q->data + at, sizeof h);
         if (h.len < sizeof h || h.len > q->len - at) break;
         if (h.flags & 1) { /* REQUEST */
-            Addr kernel = {.family = AF_NETLINK};
-            Lot *re = lot_new(2048, &kernel, sizeof kernel);
-            if (!re) return -ENOBUFS;
-            Out o = {.t = re->data, .cap = re->len};
+            Out o = {.to = s};
             if (!h.port) h.port = s->port;
             answer(&o, q->data + at, &h);
-            memmove(re->data + o.n, re->data + re->len, re->fromlen), re->len = (uint32_t)o.n;
-            if (!o.n || tray_put(&s->tray, re, false, 0)) lot_put(re);
+            hand(&o, 0);
         }
         at += UP(h.len, 4);
     }
@@ -216,6 +388,28 @@ static void spread(int protocol, uint32_t groups, const Sock *not, const void *t
     mutex_unlock(&one);
 }
 void netlink_uevent(const char *t, size_t n) { spread(UEVENT, 1, nullptr, t, n, &(Addr){.family = AF_NETLINK, .groups = 1}, (uint32_t[3]){0}); }
+
+static void tell(uint32_t group, Out *o) { spread(ROUTE, group, nullptr, o->t, o->n, &(Addr){.family = AF_NETLINK, .groups = group}, (uint32_t[3]){0}); }
+void netlink_link(int index)
+{
+    NetIf i;
+    uint8_t *t = kmalloc(1024);
+    Out o = {.t = t, .cap = 1024};
+    if (t && net_if(index, &i)) say_link(&o, &(Head){0}, 0, &i), tell(G_LINK, &o);
+    kfree(t);
+}
+void netlink_addr(bool gone, const NetAddr *a)
+{
+    uint8_t t[256];
+    Out o = {.t = t, .cap = sizeof t};
+    say_addr(&o, &(Head){0}, gone ? DELADDR : NEWADDR, 0, a), tell(G_ADDR, &o);
+}
+void netlink_route(bool gone, const NetRoute *r)
+{
+    uint8_t t[256];
+    Out o = {.t = t, .cap = sizeof t};
+    say_route(&o, &(Head){0}, gone ? DELROUTE : NEWROUTE, 0, r), tell(G_ROUTE, &o);
+}
 
 static bool taken(int protocol, uint32_t port) /* socks held */
 {
@@ -260,7 +454,7 @@ static long nl_send(File *f, Where *w, uint64_t total, const Addr *to)
             spin_unlock(&socks, fl);
             if (!r) return (long)total;
         }
-    } else if (s->protocol == ROUTE) r = route(s, q);
+    } else if (s->protocol != UEVENT) r = ask(s, q);
     else r = -ECONNREFUSED;
     lot_put(q);
     return r ? r : (long)total;
@@ -278,6 +472,14 @@ static long nl_read(File *f, uint64_t buf, uint64_t n, uint64_t)
     return r || !q ? r : lot_out(q, &(Where){.at = buf, .left = n}, n, 0, &said);
 }
 static long nl_write(File *f, uint64_t buf, uint64_t n, uint64_t) { return nl_send(f, &(Where){.at = buf, .left = n}, n, nullptr); }
+static long nl_many(File *f, void *w, uint64_t total, bool write)
+{
+    Lot *q;
+    uint32_t said = 0;
+    if (write) return nl_send(f, w, total, nullptr);
+    long r = nl_get(f, 0, &q);
+    return r || !q ? r : lot_out(q, w, total, 0, &said);
+}
 static uint32_t nl_poll(File *f, uint32_t *stamp) { return tray_poll(&((Sock *)f->priv)->tray, stamp, nullptr) | POLLOUT; }
 static void nl_close(File *f)
 {
@@ -300,17 +502,18 @@ static long nl_ioctl(File *f, uint64_t cmd, uint64_t arg)
         if (!tray_get(&((Sock *)f->priv)->tray, false, 0, true, &q) && q) v = (int)q->len, lot_put(q);
         return copy_out(arg, &v, 4);
     }
+    if (cmd >> 8 == 0x89) return net_ioctl(cmd, arg);
     if (cmd != 0x5421) return -ENOTTY; /* FIONBIO */
     if (copy_in(&v, arg, 4)) return -EFAULT;
     f->flags = (f->flags & ~(uint32_t)O_NONBLOCK) | (v ? O_NONBLOCK : 0);
     return 0;
 }
-static const FileOps nl_ops = {.read = nl_read, .write = nl_write, .poll = nl_poll, .close = nl_close, .ioctl = nl_ioctl};
+static const FileOps nl_ops = {.read = nl_read, .write = nl_write, .poll = nl_poll, .close = nl_close, .ioctl = nl_ioctl, .many = nl_many};
 bool netlink_is(File *f) { return f->ops == &nl_ops; }
 long netlink_open(Proc *p, uint64_t type, uint64_t protocol)
 {
     if ((type & 0xf) != 2 && (type & 0xf) != 3) return -ESOCKTNOSUPPORT;
-    if (protocol != ROUTE && protocol != UEVENT) return -EPROTONOSUPPORT;
+    if (protocol != ROUTE && protocol != UEVENT && protocol != GENERIC && protocol != DIAG) return -EPROTONOSUPPORT;
     Sock *s = kzalloc(sizeof *s);
     File *f = s ? file_new(&nl_ops, 2 | (type & O_NONBLOCK), nullptr) : nullptr;
     if (!f) return kfree(s), -ENOMEM;
@@ -350,6 +553,7 @@ static long option(Sock *s, bool set, uint64_t level, uint64_t opt, uint64_t uva
             s->groups = opt == 1 ? s->groups | bit : s->groups & ~bit;
             spin_unlock(&socks, fl);
         }
+        if (level == SOL_NETLINK && opt == 3) s->says_group = (uint32_t)v[0];
         return 0; /* the rest is of no consequence here: a filter only spares a program what it looks at itself again */
     }
     if (copy_in(&len, ulen, 4)) return -EFAULT;
@@ -402,6 +606,15 @@ long netlink_call(Proc *, File *f, uint64_t nr, const uint64_t a[6])
         if ((r = lot_out(q, &w, total, a[2], &said)) < 0) return r;
         if (m.name && addr_out(m.name, a[1] + 8, &from)) return -EFAULT;
         if (s->says_who) used = who_out(m.control, m.controllen, who, &said);
+        if (s->says_group) { /* PKTINFO: the group it was for, by number, or 0 */
+            struct {
+                uint64_t len;
+                uint32_t level, type, group, pad;
+            } c = {.len = 20, .level = SOL_NETLINK, .type = 3, .group = from.groups ? (uint32_t)__builtin_ctz(from.groups) + 1 : 0};
+            if (m.controllen < used + 20) said |= 8; /* CTRUNC */
+            else if (copy_out(m.control + used, &c, MIN(m.controllen - used, sizeof c))) return -EFAULT;
+            else used = MIN(used + sizeof c, m.controllen);
+        }
         return msg_done(a[1], used, said) ? -EFAULT : r;
     case 48: return -EOPNOTSUPP;
     case 54: return option(s, true, a[1], a[2], a[3], a[4]);

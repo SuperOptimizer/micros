@@ -133,7 +133,7 @@ real machine" is how to try, and what it will and will not do to the machine.
   (shared, slave, private), `umount` of what is still in use (`MNT_DETACH`), `pivot_root`. A process may have mounts of its own (`unshare`, `clone` and `setns` with
   `CLONE_NEWNS`). `root=nvme0n1p2`, or `root=LABEL=name`, on the command line makes a volume `/`, and `init=` says which program on it is first.
 - **For a service manager:** control groups (`cgroup2`: what belongs together, whether any of it still runs, ending all of it; no controllers, so nothing is held to an
-  amount), `inotify`, netlink (events of devices, among programs as well; the cards, addresses and routes there are, to be asked for but not set), what the kernel has said
+  amount), `inotify`, netlink (events of devices, among programs as well; the cards, addresses and routes, to be asked for, set and heard about; which sockets there are), what the kernel has said
   (`/dev/kmsg`, `/proc/kmsg`, `syslog`), timers that say when the clock is set.
 - **Files in memory:** a tree filled from the initrd (a tar archive inside the loader, read in place until a file is
   written): directories, symbolic and hard links, rename, truncate, stat, the `*at` calls; descriptors with dup, fcntl
@@ -144,14 +144,20 @@ real machine" is how to try, and what it will and will not do to the machine.
 - **`/proc`, as much as our tools ask for:** `cpuinfo` (with the features under Linux's names, which is how
   `-march=native` finds them), `meminfo`, `self/exe`. Processes and threads know the processor time they took, their
   own and the kernel's for them: `time`, `times`, `getrusage`, `wait4`, the CPU clocks.
-- **Terminal:** the serial port, input by interrupt, with the line discipline programs expect through termios: a line
+- **`/sys`, as udev and those who ask it need it** (`kernel/sysdev.c`): PCI devices, disks and partitions, network cards, terminals, processors, each with its `uevent`, by where it
+  hangs and by its kind; whoever listens hears of what comes, goes or gets another name.
+- **Terminal:** the serial port (`/dev/console`, and `/dev/ttyS0`), input by interrupt, with the line discipline programs expect through termios: a line
   at a time with editing and echo, or key by key; ^C and ^\ signal the foreground process group.
 - **Network:** drivers for the Realtek RTL8126 (5 Gb/s) and for `virtio-net`, the card of a virtual machine (QEMU, KVM; the form of
   version 1 and later, over PCI), and over either Ethernet, ARP, IPv4, ICMP echo both ways, UDP
   and TCP; the loopback address, which needs no card. An address from the command line (`ip=192.0.2.5/24
   gw=192.0.2.1`) or, with none given, by DHCP, renewed at half its time. **Names** are looked up by programs, as on Linux: whom to
   ask is in `/etc/resolv.conf`, which leads to `/proc/net/pnp`, and that says what DHCP named or the command line
-  (`dns=192.0.2.1,192.0.2.2`), unless the initrd brings a file of its own. **The console over the network**
+  (`dns=192.0.2.1,192.0.2.2`), unless the initrd brings a file of its own. With a volume as `/` (`root=`) the network is left to the programs on it, unless
+  `ip=` is given (`ip=dhcp` for DHCP by the kernel), too. **Set up by programs,** as on Linux: addresses (some for a time only), routes with metrics, cards' names, up and
+  down, by netlink or `ioctl`, several cards at once (`kernel/ifaces.c`); packets as they come and go with a BPF filter (`AF_PACKET`), raw IP and echo sockets
+  (`kernel/packet.c`); `/proc/net` and `sock_diag`, for `ss` and `ip`. There is no IPv6, no fragments (over the loopback address a datagram may have all of its 65507 bytes) and nothing joins a
+  multicast group. **The console over the network**
   (`netcon=ADDRESS`): everything the console says goes to that machine by UDP, from the first line of the boot, and
   what it sends back is typed at the terminal; a panic's report is pushed out before the machine stops, and the last
   lines before the power goes. `ping=ADDRESS` sends four echo requests and logs what came of them. A card whose
@@ -213,8 +219,9 @@ securebits; files have owners, on volumes too (`tools/mfs.py put --owners` keeps
 their owner. What is missing: attributes of files with names (so also capabilities of programs), access lists, namespaces other than of mounts.
 
 **Ubuntu itself starts, too:** with a whole Ubuntu 24.04 on a volume, and `root=LABEL=ubuntu init=/sbin/init` on the command line, its own systemd takes over: journald, udevd, resolved, logind, D-Bus,
-rsyslog and cron run, no unit fails, and one can log in on the serial console. In QEMU without KVM that takes 4 to 5 s, and `systemctl poweroff` stops all of it in order. The volume has to be
-one of ours (`tools/mfs.py`), not ext4. Not there yet: networking set up by Ubuntu (micros does it before), a login on the screen, disks and cards in `/sys` as udev looks for them.
+rsyslog and cron run, no unit fails, and one can log in on the serial console. udev finds the disks (`/dev/disk/by-id`) and names the card (`enp0s4`), systemd-networkd gets it an address by DHCP and tells
+resolved whom to ask for names, and `ssh` gets in. In QEMU without KVM that takes 4 to 5 s, and `systemctl poweroff` stops all of it in order. The volume has to be
+one of ours (`tools/mfs.py`), not ext4. Not there yet: a login on the screen, and files on a volume mapped shared and writable, without which journald keeps its log in memory only.
 
 `bench` (`tests/glibc/bench.c`, in the initrd) says what the kernel's everyday work costs, and runs on Linux as well. Under the same QEMU without KVM, against
 Linux 6.8, mapping and touching memory, `mprotect`, threads, files, exec and loopback TCP take a tenth to a half of its time, a wake across a pipe
@@ -383,6 +390,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/*.c           main, cpu, trap, apic, time, smp, sched; pmm, vm, kmalloc; acpi, pci, nvme; uart, fbcon, printk;
                          power (off, restart, the button), iommu, vfio (devices for programs), report (what the machine is; the pager)
     kernel/net.c         Ethernet, ARP, IPv4, ICMP, UDP, DHCP and the console over UDP; rtl8126.c, virtio.c: the cards
+    kernel/ifaces.c      cards, addresses, routes; packet.c: packets for programs; netstat.c: /proc/net; sysdev.c: devices in /sys
     kernel/tcp.c         TCP; sock.c: sockets, as Linux's calls see it and UDP
     kernel/local.c       sockets within the machine; netlink.c: those to the kernel
     kernel/proc.c        processes and their threads: clone, exec, exit and wait; image.c: executables, and what of them is shared; library.c: files that

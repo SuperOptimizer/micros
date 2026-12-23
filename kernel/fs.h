@@ -172,6 +172,10 @@ uint64_t who_out(uint64_t at, uint64_t len, const uint32_t who[3], uint32_t *sai
 extern const FileOps kmsg_ops, kmsg_text_ops; /* /dev/kmsg, /proc/kmsg */
 void kmsg_open(void);
 long kmsg_seek(File *f, uint64_t off, uint64_t whence);
+/* packet.c */
+long packet_open(Proc *p, uint64_t family, uint64_t type, uint64_t protocol);
+long packet_call(Proc *p, File *f, uint64_t nr, const uint64_t a[6]);
+bool packet_is(File *f);
 /* netlink.c */
 long netlink_open(Proc *p, uint64_t type, uint64_t protocol);
 long netlink_call(Proc *p, File *f, uint64_t nr, const uint64_t a[6]);
@@ -218,9 +222,23 @@ extern const FileOps blk_ops;
 long blk_open(File *f);
 long blk_sync(const Node *n);
 
+/* netstat.c */
+void net_text(Text *x, int what); /* NET_... below */
+long net_diag(const uint8_t *body, size_t n, bool all, void (*put)(void *arg, const void *t, size_t n, const char *path, const SockInfo *s), void *arg);
+
+/* sysdev.c: what devices there are, in /sys */
+void sys_init(Node *sys, void (*each)(void (*f)(const char *name, uint64_t rdev)));
+Node *sys_pci(PciDev *d);
+void sys_pci_link(PciDev *d, const char *name, const char *to);
+void sys_disk(const Blk *b, uint64_t rdev, bool gone);
+void sys_text(Text *x, const Node *n);
+long sys_write(const Node *n, const char *t);
+long sys_pci_read(const Node *n, uint64_t buf, uint64_t len, uint64_t off);
+const Blk *part_whole(const Blk *b, int *index, uint64_t *start); /* part.c: the disk, and which part of it b is (0: all) */
+
 /* vfio.c */
 extern const FileOps vfio_ops, vfio_group_ops, vfio_bar_ops;
-enum { PTS_MAJOR = 136 };
+enum { PTS_MAJOR = 136, TTYS0 = 0x440 /* the console by another name, if it is at a serial port */ };
 enum { VFIO_RDEV = DEV(10, 196), VFIO_GROUP_MAJOR = 240 };
 long vfio_open(File *f);
 void vfio_files(Node *(*make)(Node *dir, const char *name, uint32_t mode), Node *sys, Node *dev); /* the files for them */
@@ -265,6 +283,8 @@ enum { /* Node.made */
     PID_PAGEMAP, SYS_BAR /* a device's memory: vfio.c */, NS_FILE,
     PROC_SELF, PROC_THREAD_SELF, PID_EXE, PID_CWD, PID_ROOT, PID_FD /* number `rdev` */, /* links */
     PID_NS, PID_NSS,
+    NET_TCP, NET_UDP, NET_UNIX, NET_DEV, NET_ROUTE, NET_ARP, NET_SOCKSTAT, /* netstat.c */
+    SYS_TEXT /* `link` */, SYS_UEVENT, SYS_NET, SYS_SEQNUM, SYS_PCI, /* sysdev.c */
     CG_DIR, CG_PROCS, CG_THREADS, CG_CONTROLLERS, CG_CONTROL, CG_STAT, CG_MAX, CG_EVENTS, CG_TYPE, CG_KILL, /* cgroup.c */
     PROC_TOP, PROC_PID, PID_FDS, PID_FDINFOS, PID_TASKS, PID_TASK, /* directories */
 };

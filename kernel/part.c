@@ -68,7 +68,7 @@ static Blk **add(Blk **tail, Blk *of, int index, uint64_t start, uint64_t n) /* 
     static uint32_t minor;
     Part *p = kzalloc(sizeof *p);
     if (!p) return tail;
-    p->blk = (Blk){.nblocks = n, .block_size = of->block_size, .rw = rw, .pages = pages, .begin = begin, .flush = flush, .dev = p}, p->of = of, p->start = start, p->index = index, p->rdev = DEV(BLK_MAJOR, minor), minor++;
+    p->blk = (Blk){.nblocks = n, .block_size = of->block_size, .rw = rw, .pages = pages, .begin = begin, .flush = flush, .dev = p, .from = of->from}, p->of = of, p->start = start, p->index = index, p->rdev = DEV(BLK_MAJOR, minor), minor++;
     if (of->trim) p->blk.trim = trim, p->blk.trim_unit = start ? (uint32_t)MIN(of->trim_unit, start & -start) : of->trim_unit; /* (where it starts between two units there is only a smaller one) */
     ksnprintf(p->blk.name, sizeof p->blk.name, index ? "%sp%d" : "%s", of->name, index);
     return *tail = &p->blk, &p->blk.next;
@@ -139,6 +139,11 @@ static long rescan(Blk *whole)
     }
     mutex_unlock(&taking);
     return r;
+}
+const Blk *part_whole(const Blk *b, int *index, uint64_t *start)
+{
+    const Part *p = b->dev;
+    return *index = p->index, *start = p->start, p->of;
 }
 bool part_parted(const Blk *b) { return ((const Part *)b->dev)->parted; }
 bool part_take(Blk *b, bool mount)

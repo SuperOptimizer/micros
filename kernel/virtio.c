@@ -158,7 +158,7 @@ static int virtio_send(Nic *nic, const Piece *p, int np, const Rest *rest, bool 
             }
         if (len < 60) memset(b + used, 0, 60 - len), used += 60 - len; /* the least a frame may be, less its check sequence */
         q->desc[id].len = (uint32_t)used, q->desc[id].flags = 0;
-        hand(q, first), q->untold = true;
+        hand(q, first), q->untold = true, net_went(nic, len, rest);
         r = 0;
     }
     if (q->untold && (!more || r || !n->nfree)) tell(q);
@@ -360,6 +360,7 @@ static const char *attach(Virtio *n) /* what is wrong with it, or null */
     if (n->nic.sums || has(n, F_SUM_IN))
         kprintf("%s: checksums%s are left to the device%s\n", n->nic.name, n->nic.most ? " and segments" : "", has(n, F_CUT_IN) ? ", and it leaves them to us" : "");
     if (mtu < 1500) kprintf("%s: datagrams of more than %u bytes do not get through there, it says, and we may send some\n", n->nic.name, mtu);
+    n->nic.pci = d, n->nic.driver = "virtio_net", d->driver = "virtio-pci";
     net_attach(&n->nic);
     thread_spawn(virtio_thread, n, n->nic.name, -1);
     return nullptr;

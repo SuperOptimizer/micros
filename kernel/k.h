@@ -432,6 +432,7 @@ typedef struct PciDev {
     volatile uint32_t *msix; /* its MSI-X table, once pci_msix_enable has mapped it */
     int msix_n;
     bool used; /* the kernel drives it */
+    const char *driver; /* what Linux calls who drives it, or null */
     bool left; /* ... and is not to: the command line says it is a program's */
     struct PciDev *next;
 } PciDev;
@@ -468,8 +469,15 @@ typedef struct {
     uint64_t start, count;
 } BlkRun;
 enum { BLK_RUNS = 256 };
+typedef struct { /* what a disk is */
+    PciDev *pci;
+    int index; /* the controller's */
+    uint32_t ns;
+    char model[41], serial[21], rev[9];
+} BlkFrom;
 typedef struct Blk {
     char name[16];
+    const BlkFrom *from; /* or null */
     uint64_t nblocks;
     uint32_t block_size;
     int (*rw)(struct Blk *b, uint64_t lba, uint32_t n, void *buf, bool write); /* buf: direct-map memory; 0 or -1 */
@@ -523,16 +531,82 @@ typedef struct Nic {
     void (*stop)(struct Nic *n);                               /* nothing more in or out */
     void (*drain)(struct Nic *n);                              /* until what was sent has left our memory, but not for long; null: nothing to wait for */
     void *dev;
+    PciDev *pci;
+    const char *driver; /* what Linux calls it */
+    /* ifaces.c: */
+    char ifname[16]; /* what programs call it */
+    int index;
+    bool on; /* it is to be used */
+    uint32_t mtu;
+    uint64_t count[4]; /* bytes and frames that came and went, with their heads: NET_IN... Each is changed by one processor at a time */
 } Nic;
 typedef void (*UdpFn)(void *arg, uint32_t src, uint16_t sport, const uint8_t *data, size_t len, uint32_t dst); /* in an interrupt. data null: what was sent there was refused */
-typedef struct { /* for who asks (netlink.c) */
-    char name[8];
+/* ifaces.c: the cards by number (1: the machine itself), addresses and routes. Addresses are numbers, the first byte highest */
+enum { NET_MOST = 8, ADDR_NOROUTE = 0x200, NET_IN = 0, NET_INS, NET_OUT, NET_OUTS };
+void net_loop_count(uint64_t to[4]); /* what the machine sent itself; added to it */
+static inline void net_went(Nic *n, size_t bytes, const Rest *r) /* a frame has gone, or many that the card makes of one (its driver's lock held) */
+{
+    size_t most = r && r->mss ? r->mss : bytes, more = r && r->mss ? (bytes - r->head + most - 1) / most : 1;
+    n->count[NET_OUTS] += more, n->count[NET_OUT] += bytes + (more - 1) * (r ? r->head : 0u);
+}
+typedef struct {
+    char name[16];
     uint8_t mac[6];
-    bool loop, up;
+    bool loop, on, link;
     int index;
-    uint32_t ip, mask, gw, mbps;
-} NetInfo;
-int net_info(NetInfo v[2]); /* ourselves, and the card if there is one: how many */
+    uint32_t mbps, mtu;
+    uint64_t count[4];
+    Nic *nic;
+} NetIf;
+typedef struct {
+    uint32_t ip, mask, bcast /* or 0 */, metric, flags /* Linux's IFA_F_ */, valid, preferred /* seconds; ~0: for ever */;
+    uint64_t since;
+    int card;
+    uint8_t scope, proto;
+    char label[16];
+} NetAddr;
+typedef struct {
+    uint32_t dst, mask, gw, src, metric, table;
+    int card;
+    uint8_t proto, scope, type, flags;
+} NetRoute;
+typedef struct {
+    Nic *nic; /* null: it stays here */
+    uint32_t hop, src; /* whom to give it to; from which address of ours, 0 if there is none */
+    int card;
+    bool all; /* to everybody there */
+} NetWay;
+bool net_way(uint32_t dst, NetWay *w); /* false: none leads there. From anywhere, as are the next five */
+int net_to(uint32_t dst);
+uint32_t net_primary(void);
+uint32_t net_mtu(uint32_t dst);
+bool net_if(int index, NetIf *i);
+void net_stir(void);
+int net_named(const char *name);
+uint32_t net_if_flags(const NetIf *i);
+bool net_addr(int i, NetAddr *a);
+bool net_route(int i, NetRoute *r);
+long net_addr_set(const NetAddr *a, uint32_t how); /* how: netlink's words, CREATE 0x400, EXCL 0x200, REPLACE 0x100. A thread; so are the rest */
+long net_addr_drop(int index, uint32_t ip, uint32_t mask);
+long net_route_set(NetRoute r, uint32_t how);
+long net_route_drop(const NetRoute *r);
+long net_if_set(int index, const char *name, int on, uint32_t mtu);
+bool net_if_new(Nic *n);
+void net_ifs_init(void);
+void sys_net_named(int index, const char *was); /* sysdev.c: a card has another name */
+long net_ioctl(uint64_t cmd, uint64_t arg);
+/* netlink.c: who listens is told */
+void netlink_link(int index);
+void netlink_addr(bool gone, const NetAddr *a);
+void netlink_route(bool gone, const NetRoute *r);
+size_t arp_list(int i, uint32_t *ip, uint8_t mac[6], int *card); /* the i-th address that a card is known for; false: there is no more */
+/* packet.c: programs that see frames, or whole datagrams, themselves */
+extern atomic_int packet_taps, packet_raws;
+void packet_frame(Nic *n, const uint8_t *f, size_t len, bool good, bool out); /* one has come, or is about to go */
+void packet_loop(const uint8_t *ip, size_t len);
+void packet_ip(uint32_t src, uint32_t dst, const uint8_t *ip, size_t len); /* a datagram for us */
+int net_frame(Nic *n, const uint8_t *f, size_t len); /* a program's frame goes out: 0, or -1 */
+int net_proto(uint32_t src, uint32_t dst, uint8_t proto, uint8_t ttl, const void *data, size_t len); /* a program's datagram of another protocol: 0, or -1 */
 extern int net_ncards;
 void net_init(void);
 size_t net_names(char *t, size_t cap);                  /* a process: who knows names, as /etc/resolv.conf says it; its length */
@@ -542,8 +616,8 @@ void net_rx(Nic *n, const uint8_t *frame, size_t len, bool good); /* ... and a f
 void net_rx_end(void);                                  /* ... and that was the last for now: on the same processor, no interrupts in between */
 size_t net_gather(uint8_t *to, size_t cap, const Piece *p, int np); /* the pieces, one after the other; how much it is, or 0 if it is more than cap */
 void net_link(Nic *n);                                  /* ... and its link went up or down */
-int udp_listen(uint32_t ip, uint16_t port, UdpFn fn, void *arg); /* datagrams to that port (0: one we choose) at that address (0: any of ours) go to fn; the port, or -1 */
-void udp_unlisten(uint32_t ip, uint16_t port);
+int udp_listen(uint32_t ip, uint16_t port, UdpFn fn, void *arg, bool share); /* datagrams to that port (0: one we choose) at that address (0: any of ours) go to fn; the port, or -1. share: others may have it too, who say the same */
+void udp_unlisten(void *arg, uint16_t port); /* fn is not running any more on return */
 extern uint32_t net_loop_bad;                           /* n: of TCP's segments to ourselves one in n is lost, and one in n overtakes those waiting */
 uint32_t net_src(uint32_t dst);                         /* the address we would speak to dst from; 0: we have none */
 bool net_reach(uint32_t dst);                           /* a thread: true once it is known where datagrams to dst go */
@@ -570,7 +644,17 @@ void tcp_init(void);
 void tcp_in(uint32_t src, uint32_t dst, const uint8_t *seg, size_t len, bool good); /* a segment for us, in an interrupt; good: its checksum was looked at */
 void tcp_in_end(void);                                            /* ... and no more for now, as net_rx_end */
 Tcp *tcp_new(void);
-long tcp_bind(Tcp *c, uint32_t ip, uint16_t port);
+/* what there is to say of a socket */
+typedef struct {
+    int type, state; /* state: Linux's number, a TCP connection's; 1: connected, 7: not, 10: it listens */
+    uint32_t lip, rip, in, out, uid; /* in, out: what waits to be read, and has not gone; of one that listens, connections: that wait, that may */
+    uint16_t lport, rport;
+    uint64_t ino; /* its file's number; 0: no program has it any more */
+    char path[110]; /* "@..." for one that is in no tree */
+} SockInfo;
+size_t tcp_list(SockInfo *to, size_t room), udp_list(SockInfo *to, size_t room), local_list(SockInfo *to, size_t room); /* all of them: how many there are, of which `room` are told */
+void tcp_owned(Tcp *c, uint64_t ino, uint32_t uid); /* whose it is; before anybody can hear of it, or it can go */
+long tcp_bind(Tcp *c, uint32_t ip, uint16_t port, bool early);
 long tcp_listen(Tcp *c, int backlog);
 long tcp_connect(Tcp *c, uint32_t ip, uint16_t port, bool nonblock);
 Tcp *tcp_accept(Tcp *c, bool nonblock, long *err);
@@ -602,7 +686,7 @@ enum { EPERM = 1, ENOENT = 2, ESRCH = 3, EINTR = 4, EIO = 5, ENXIO = 6, E2BIG = 
        EACCES = 13, EFAULT = 14, ENOTBLK = 15, EBUSY = 16, EEXIST = 17, EXDEV = 18, EROFS = 30, ENODEV = 19, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ENFILE = 23,
        EMFILE = 24, ENOTTY = 25, EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EPIPE = 32, EDOM = 33, ERANGE = 34, EDEADLK = 35, ENAMETOOLONG = 36, ENOLCK = 37, ENOSYS = 38, ENODATA = 61,
        ENOTEMPTY = 39, ELOOP = 40, EOVERFLOW = 75, ENOTSOCK = 88, EDESTADDRREQ = 89, EMSGSIZE = 90, EPROTOTYPE = 91, EPROTONOSUPPORT = 93, EOPNOTSUPP = 95,
-       EAFNOSUPPORT = 97, ENOPROTOOPT = 92, ESOCKTNOSUPPORT = 94, ECANCELED = 125, EADDRINUSE = 98, EADDRNOTAVAIL = 99, ENETUNREACH = 101, ECONNABORTED = 103, ECONNRESET = 104, ENOBUFS = 105,
+       EAFNOSUPPORT = 97, ENOPROTOOPT = 92, ESOCKTNOSUPPORT = 94, ECANCELED = 125, EADDRINUSE = 98, EADDRNOTAVAIL = 99, ENETDOWN = 100, ENETUNREACH = 101, ECONNABORTED = 103, ECONNRESET = 104, ENOBUFS = 105,
        EISCONN = 106, ENOTCONN = 107, ETIMEDOUT = 110, ECONNREFUSED = 111, EHOSTUNREACH = 113, EALREADY = 114, EINPROGRESS = 115,
        ERESTART = 512 };
 
@@ -629,6 +713,7 @@ typedef struct {
                                for epoll, is another whenever there has been, since the last, [0] more to read, [1] no room to write */
     const char *name; /* what /proc calls one that is not in the tree */
     void (*close)(File *f); /* the last reference to f went */
+    long (*many)(File *f, void *where /* fs.h's Where */, uint64_t total, bool write); /* readv and writev, where the pieces belong together: a message. -ENOSYS, or null: they are done one after the other */
 } FileOps;
 struct File {
     const FileOps *ops;
@@ -816,7 +901,7 @@ bool proc_orphans(int pgid); /* nobody in the group has a parent who could conti
 int proc_ppid(Proc *p);
 /* cred.c */
 #define ALL_CAPS ((1ul << 41) - 1)
-enum { CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CAP_KILL, CAP_SETGID, CAP_SETUID, CAP_SETPCAP, CAP_NET_BIND_SERVICE = 10, CAP_NET_ADMIN = 12, CAP_SYS_CHROOT = 18, CAP_SYS_PTRACE,
+enum { CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CAP_KILL, CAP_SETGID, CAP_SETUID, CAP_SETPCAP, CAP_NET_BIND_SERVICE = 10, CAP_NET_ADMIN = 12, CAP_NET_RAW, CAP_SYS_CHROOT = 18, CAP_SYS_PTRACE,
        CAP_SYS_ADMIN = 21, CAP_SYS_BOOT, CAP_SYS_NICE = 23, CAP_SYS_RESOURCE, CAP_SYS_TIME, CAP_MKNOD = 27, CAP_SYSLOG = 34 };
 bool can(int cap); /* the running thread; the kernel may everything */
 uint32_t my_uid(void); /* as whom it uses files */

@@ -8,7 +8,8 @@
 
    On the command line:
      ip=A.B.C.D/N gw=A.B.C.D   the address, the length of the network's part of it, and the way out; without ip=, DHCP
-     ip=off                    no address, and nobody asked for one
+     ip=off                    no address, and nobody asked for one: programs may give it one, as on Linux (ifaces.c). So it is with root=, too,
+                               where a whole system starts from a disk, if there is no ip= (ip=dhcp: DHCP all the same)
      dns=A.B.C.D[,A.B.C.D...]  who knows names (up to three); without it, whom DHCP names. Programs do the asking: net_names()
      netcon=A.B.C.D[:PORT]     everything the console says goes there by UDP (port 6666 unless given, from our 6665), and
                                what that machine sends back to port 6665 is typed at the terminal
@@ -18,9 +19,8 @@
 #include "k.h"
 
 int net_ncards;
-static Nic *nic; /* the one that is used: the first */
-static Spin net_lock; /* the address, the ARP cache, who listens */
-static uint32_t my_ip, my_mask, my_gw; /* my_ip 0: no address yet */
+static Nic *nic; /* the first: the one that gets an address from the command line or by DHCP */
+static Spin net_lock; /* whom to ask for names, the ARP cache */
 static uint32_t my_dns[3];             /* 0: none */
 static bool dns_said, asking;          /* they are the command line's; DHCP is being asked */
 static WaitQ arp_wait, cfg_wait;
@@ -78,79 +78,86 @@ static const char *parse_ip(const char *s, uint32_t *ip) /* "A.B.C.D": where it 
 
 typedef struct {
     uint32_t ip;
+    Nic *nic;
     uint8_t mac[6];
     uint64_t when, asked;
 } Arp;
-static Arp arps[32];
-static void arp_learn(uint32_t ip, const uint8_t *mac, bool add) /* net_lock held; add: even if we never asked about it */
+static Arp arps[64];
+static void arp_learn(Nic *n, uint32_t ip, const uint8_t *mac, bool add) /* net_lock held; add: even if we never asked about it */
 {
     Arp *e = nullptr, *old = &arps[0];
     for (unsigned i = 0; i < countof(arps) && !e; i++) {
-        if (arps[i].ip == ip) e = &arps[i];
+        if (arps[i].ip == ip && arps[i].nic == n) e = &arps[i];
         if (arps[i].when < old->when) old = &arps[i];
     }
     if (!e && !add) return;
     if (!e) e = old, e->asked = 0;
-    e->ip = ip, e->when = now_ns() + 1; /* (0 is an empty place) */
+    e->ip = ip, e->nic = n, e->when = now_ns() + 1; /* (0 is an empty place) */
     memcpy(e->mac, mac, 6);
     wq_wake(&arp_wait, ALL);
 }
-static void arp_send(int op, const uint8_t *to, uint32_t tip, const uint8_t *tmac)
+static void arp_send(Nic *n, int op, const uint8_t *to, uint32_t sip, uint32_t tip, const uint8_t *tmac)
 {
     uint8_t f[42];
-    memcpy(f, to, 6), memcpy(f + 6, nic->mac, 6);
+    memcpy(f, to, 6), memcpy(f + 6, n->mac, 6);
     put16(f + 12, 0x0806);
     put16(f + 14, 1), put16(f + 16, 0x0800), f[18] = 6, f[19] = 4, put16(f + 20, (uint32_t)op);
-    memcpy(f + 22, nic->mac, 6), put32(f + 28, my_ip);
+    memcpy(f + 22, n->mac, 6), put32(f + 28, sip);
     memcpy(f + 32, tmac, 6), put32(f + 38, tip);
-    nic->send(nic, &(Piece){f, sizeof f}, 1, nullptr, false);
+    net_frame(n, f, sizeof f);
 }
-static void arp_in(const uint8_t *f, size_t len)
+static void arp_in(Nic *n, const uint8_t *f, size_t len)
 {
     const uint8_t *a = f + 14;
     if (len < 42 || get16(a) != 1 || get16(a + 2) != 0x0800 || a[4] != 6 || a[5] != 4) return;
     uint32_t sip = get32(a + 14), tip = get32(a + 24);
+    bool mine = tip >> 24 != 127 && net_to(tip) == 2;
     uint64_t fl = spin_lock(&net_lock);
-    bool mine = my_ip && tip == my_ip;
-    if (sip && !(a[8] & 1)) arp_learn(sip, a + 8, mine);
+    if (sip && !(a[8] & 1)) arp_learn(n, sip, a + 8, mine);
     spin_unlock(&net_lock, fl);
-    if (mine && get16(a + 6) == 1) arp_send(2, a + 8, sip, a + 8);
+    if (mine && get16(a + 6) == 1) arp_send(n, 2, a + 8, tip, sip, a + 8);
+}
+size_t arp_list(int i, uint32_t *ip, uint8_t mac[6], int *card)
+{
+    size_t n = 0;
+    uint64_t f = spin_lock(&net_lock);
+    for (unsigned k = 0; k < countof(arps) && !n; k++)
+        if (arps[k].when && !i--) *ip = arps[k].ip, *card = arps[k].nic->index, memcpy(mac, arps[k].mac, 6), n = 6;
+    spin_unlock(&net_lock, f);
+    return n;
 }
 /* The Ethernet address to send to for an IP address: the machine itself if it is on our network, else the gateway.
    With `wait`, a thread asks and sleeps until told, three times a second apart; without, it asks and gives up. */
-static Arp *arp_find(uint32_t ip) /* net_lock held */
+static Arp *arp_find(const Nic *n, uint32_t ip) /* net_lock held */
 {
     for (unsigned i = 0; i < countof(arps); i++)
-        if (arps[i].when && arps[i].ip == ip) return &arps[i];
+        if (arps[i].when && arps[i].ip == ip && arps[i].nic == n) return &arps[i];
     return nullptr;
 }
-static bool arp_get(uint32_t dst, uint8_t *mac, bool wait)
+static bool arp_get(const NetWay *w, uint8_t *mac, bool wait)
 {
     static const uint8_t nobody[6];
-    if (dst == ~0u || (my_ip && dst == (my_ip | ~my_mask))) {
-        memcpy(mac, everyone, 6);
-        return true;
-    }
-    uint32_t hop = ((dst ^ my_ip) & my_mask) ? my_gw : dst;
-    if (!hop || !my_ip) return false;
+    uint32_t hop = w->hop;
+    if (w->all) return memcpy(mac, everyone, 6), true;
+    if (hop >> 28 == 14) return mac[0] = 1, mac[1] = 0, mac[2] = 0x5e, mac[3] = hop >> 16 & 127, mac[4] = (uint8_t)(hop >> 8), mac[5] = (uint8_t)hop, true;
     uint64_t f = spin_lock(&net_lock);
     for (int asked = 0;;) {
-        Arp *e = arp_find(hop);
+        Arp *e = arp_find(w->nic, hop);
         uint64_t now = now_ns();
         if (e) { /* an old answer is used, and asked about again */
             bool again = now - e->when > 30000000000 && now - e->asked > 1000000000;
             memcpy(mac, e->mac, 6);
             if (again) e->asked = now;
             spin_unlock(&net_lock, f);
-            if (again) arp_send(1, everyone, hop, nobody);
+            if (again) arp_send(w->nic, 1, everyone, w->src, hop, nobody);
             return true;
         }
         if (asked == (wait ? 3 : 1)) break;
         asked++;
         spin_unlock(&net_lock, f);
-        arp_send(1, everyone, hop, nobody);
+        arp_send(w->nic, 1, everyone, w->src, hop, nobody);
         f = spin_lock(&net_lock);
-        if (wait && !arp_find(hop)) wq_wait(&arp_wait, &net_lock, now_ns() + 1000000000, 0);
+        if (wait && !arp_find(w->nic, hop)) wq_wait(&arp_wait, &net_lock, now_ns() + 1000000000, 0);
     }
     spin_unlock(&net_lock, f);
     return false;
@@ -170,11 +177,16 @@ typedef struct {
     Spin lock;
     WaitQ wait;
     Looped *head, **tail;
+    uint64_t bytes, count; /* that came by here */
 } Loop;
 static Loop loops[8];
 static unsigned nloops;
 uint32_t net_loop_bad;
-static void ip_in(const uint8_t *ip, size_t len, const uint8_t *from, bool good);
+typedef struct {
+    Nic *nic;
+    const uint8_t *mac;
+} Via; /* a machine beside us: where something came from, or is to go whatever the routes are */
+static void ip_in(const uint8_t *ip, size_t len, const Via *from, bool good);
 static void looper(void *arg)
 {
     for (Loop *q = arg;;) {
@@ -185,11 +197,20 @@ static void looper(void *arg)
         if (!(q->head = *end)) q->tail = &q->head;
         *end = nullptr;
         spin_release(&q->lock);
-        for (Looped *l = first; l; l = l->next) ip_in(l->ip, l->len, nullptr, false); /* interrupts stay off: this is the card's, as far as the protocols can tell */
+        for (Looped *l = first; l; l = l->next) {
+            if (atomic_load_explicit(&packet_taps, memory_order_relaxed)) packet_loop(l->ip, l->len);
+            q->bytes += l->len, q->count++;
+            ip_in(l->ip, l->len, nullptr, false); /* interrupts stay off: this is the card's, as far as the protocols can tell */
+        }
         net_rx_end();
         irq_restore(f);
         for (Looped *next; first; first = next) next = first->next, kfree(first);
     }
+}
+void net_loop_count(uint64_t to[4])
+{
+    for (unsigned i = 0; i < countof(loops); i++) to[NET_IN] += loops[i].bytes, to[NET_INS] += loops[i].count;
+    to[NET_OUT] = to[NET_IN], to[NET_OUTS] = to[NET_INS];
 }
 size_t net_gather(uint8_t *to, size_t cap, const Piece *p, int np)
 {
@@ -200,8 +221,6 @@ size_t net_gather(uint8_t *to, size_t cap, const Piece *p, int np)
     }
     return n;
 }
-uint32_t net_src(uint32_t dst) { return LOOP(dst) ? dst : my_ip; } /* the address we speak to it from; 0: none */
-uint32_t net_most(uint32_t dst) { return LOOP(dst) || (my_ip && dst == my_ip) || !nic ? 0 : nic->most; }
 /* The sum of a header and of the data that follows it in np pieces, of which any may start in the middle of a word. */
 static uint32_t sum_all(const uint8_t *hdr, size_t hlen, const Piece *p, int np, uint32_t s)
 {
@@ -212,22 +231,30 @@ static uint32_t sum_all(const uint8_t *hdr, size_t hlen, const Piece *p, int np,
     }
     return s;
 }
-/* One datagram: the protocol's own header (60 bytes at most), then its data in np pieces (2). To `mac` if given, else to wherever ARP says.
+int net_frame(Nic *n, const uint8_t *f, size_t len)
+{
+    if (!n->on || !n->up) return -1;
+    if (atomic_load_explicit(&packet_taps, memory_order_relaxed)) packet_frame(n, f, len, false, true);
+    return n->send(n, &(Piece){f, len}, 1, nullptr, false);
+}
+/* One datagram: the protocol's own header (60 bytes at most), then its data in np pieces (2). To `via` if given, else to wherever the routes and ARP say.
    TCP's checksum is done here, or by the card, which can also make several segments of one with more data than mss. 0, or -1. */
 enum { WAIT = 1, MORE = 2 };
-static int ip_out(uint32_t src, uint32_t dst, const uint8_t *mac, uint8_t proto, const uint8_t *hdr, size_t hlen, const Piece *data, int np, uint32_t mss, int how)
+static int ip_out(uint32_t src, uint32_t dst, const Via *via, uint8_t proto, uint8_t ttl, const uint8_t *hdr, size_t hlen, const Piece *data, int np, uint32_t mss, int how)
 {
     uint8_t f[14 + 20 + 60], *ip = f + 14;
     Piece p[3] = {{f, 34 + hlen}};
     size_t len = 0;
-    bool self = LOOP(dst) || (my_ip && dst == my_ip);
-    if (hlen > 60 || np > 2) return -1;
+    NetWay w = {.nic = via ? via->nic : nullptr};
+    if (hlen > 60 || np > 2 || (!via && !net_way(dst, &w))) return -1;
+    Nic *n = w.nic;
+    bool self = !n;
     for (int i = 0; i < np; i++) p[i + 1] = data[i], len += data[i].n;
-    bool cut = proto == 6 && len > mss, card = proto == 6 && !self && nic && nic->sums && 34 + hlen + len >= 60;
-    if (cut ? !card || len > nic->most : hlen + len > 1480) return -1;
+    bool cut = proto == 6 && len > mss, card = proto == 6 && !self && n->sums && 34 + hlen + len >= 60;
+    if (cut ? !card || len > n->most : hlen + len > (self ? 65515 : n->mtu - 20)) return -1;
     ip[0] = 0x45, ip[1] = 0, put16(ip + 2, (uint32_t)(20 + hlen + len));
     put16(ip + 4, atomic_fetch_add(&ip_id, 1)), put16(ip + 6, 0x4000); /* not to be fragmented */
-    ip[8] = 64, ip[9] = proto, put16(ip + 10, 0);
+    ip[8] = ttl, ip[9] = proto, put16(ip + 10, 0);
     put32(ip + 12, src), put32(ip + 16, dst);
     put16(ip + 10, fold(sum(ip, 20, 0)));
     memcpy(ip + 20, hdr, hlen);
@@ -254,88 +281,113 @@ static int ip_out(uint32_t src, uint32_t dst, const uint8_t *mac, uint8_t proto,
         spin_unlock(&q->lock, fl);
         return 0;
     }
-    if (!nic || !nic->up) return -1;
-    if (mac)
-        memcpy(f, mac, 6);
-    else if (!arp_get(dst, f, how & WAIT))
+    if (!n->on || !n->up) return -1;
+    if (via)
+        memcpy(f, via->mac, 6);
+    else if (!arp_get(&w, f, how & WAIT))
         return -1;
-    memcpy(f + 6, nic->mac, 6);
+    memcpy(f + 6, n->mac, 6);
     put16(f + 12, 0x0800);
     Rest rest = {34, 16, (uint16_t)(34 + hlen), cut ? (uint16_t)mss : 0};
-    return nic->send(nic, p, np + 1, card ? &rest : nullptr, how & MORE);
+    if (atomic_load_explicit(&packet_taps, memory_order_relaxed)) { /* somebody watches: as it would look if the card did nothing */
+        size_t all = 34 + hlen + len;
+        uint8_t *whole = kmalloc(all);
+        if (whole && net_gather(whole, all, p, np + 1)) packet_frame(n, whole, all, card, true);
+        kfree(whole);
+    }
+    return n->send(n, p, np + 1, card ? &rest : nullptr, how & MORE);
 }
 int ip_send(uint32_t src, uint32_t dst, const uint8_t *hdr, size_t hlen, const Piece *p, int np, uint32_t mss, bool more)
 {
-    return ip_out(src, dst, nullptr, 6, hdr, hlen, p, np, mss, more ? MORE : 0);
+    return ip_out(src, dst, nullptr, 6, 64, hdr, hlen, p, np, mss, more ? MORE : 0);
+}
+int net_proto(uint32_t src, uint32_t dst, uint8_t proto, uint8_t ttl, const void *data, size_t len)
+{
+    if (!src) src = net_src(dst);
+    return src ? ip_out(src, dst, nullptr, proto, ttl, data, MIN(len, 8), &(Piece){(const uint8_t *)data + MIN(len, 8), len - MIN(len, 8)}, 1, 0, WAIT) : -1;
 }
 void ip_push(void)
 {
-    if (nic) nic->push(nic);
+    NetIf i;
+    if (net_ncards == 1 && nic) nic->push(nic);
+    else
+        for (int k = 2; net_if(k, &i); k++) i.nic->push(i.nic);
 }
 bool net_reach(uint32_t dst) /* a thread, before it sends there without waiting: asks whose the address is, and waits to be told */
 {
     uint8_t mac[6];
-    return LOOP(dst) || (my_ip && dst == my_ip) || (nic && nic->up && arp_get(dst, mac, true));
+    NetWay w;
+    return net_way(dst, &w) && (!w.nic || (w.nic->on && w.nic->up && arp_get(&w, mac, true)));
 }
 
-static struct {
+typedef struct Port {
+    struct Port *next;
     uint32_t ip;
     uint16_t port;
+    bool share;
     UdpFn fn;
     void *arg;
-} ports[64];
-int udp_listen(uint32_t ip, uint16_t port, UdpFn fn, void *arg) /* ip 0: at all our addresses; port 0: any that is free; the port, or -1 */
+} Port;
+static Port *ports[256]; /* by the port's low byte; the last to come first */
+static Spin doors;       /* that; held while somebody is told, so that who leaves is not told any more */
+int udp_listen(uint32_t ip, uint16_t port, UdpFn fn, void *arg, bool share) /* ip 0: at all our addresses; port 0: any that is free; the port, or -1 */
 {
     static uint16_t next = 49152;
-    uint64_t f = spin_lock(&net_lock);
-    int r = -1, at = -1;
+    Port *p = kmalloc(sizeof *p);
+    if (!p) return -1;
+    uint64_t f = spin_lock(&doors);
+    int r = -1;
     for (int tries = port ? 1 : 16384; tries-- && r < 0;) {
         uint16_t want = port ? port : next;
         if (!port) next = next == 65535 ? 49152 : (uint16_t)(next + 1);
         bool taken = false;
-        for (unsigned i = 0; i < countof(ports); i++) {
-            if (ports[i].fn && ports[i].port == want && (!ip || !ports[i].ip || ip == ports[i].ip)) taken = true;
-            if (!ports[i].fn) at = (int)i;
-        }
-        if (at < 0) break;
-        if (!taken) ports[at].ip = ip, ports[at].port = want, ports[at].arg = arg, ports[at].fn = fn, r = want;
+        for (Port *o = ports[want & 255]; o; o = o->next)
+            if (o->port == want && (!ip || !o->ip || ip == o->ip) && !(port && share && o->share)) taken = true;
+        if (!taken) *p = (Port){ports[want & 255], ip, want, share, fn, arg}, ports[want & 255] = p, r = want;
     }
-    spin_unlock(&net_lock, f);
+    spin_unlock(&doors, f);
+    if (r < 0) kfree(p);
     return r;
 }
-void udp_unlisten(uint32_t ip, uint16_t port)
+void udp_unlisten(void *arg, uint16_t port)
 {
-    uint64_t f = spin_lock(&net_lock);
-    for (unsigned i = 0; i < countof(ports); i++)
-        if (ports[i].fn && ports[i].port == port && ports[i].ip == ip) ports[i].fn = nullptr;
-    spin_unlock(&net_lock, f);
+    Port *gone = nullptr;
+    uint64_t f = spin_lock(&doors);
+    for (Port **p = &ports[port & 255]; *p; p = &(*p)->next)
+        if ((*p)->port == port && (*p)->arg == arg) {
+            gone = *p, *p = gone->next;
+            break;
+        }
+    spin_unlock(&doors, f);
+    kfree(gone);
 }
-static int udp_out(uint32_t src, uint32_t dst, const uint8_t *mac, uint16_t sport, uint16_t dport, const void *data, size_t len, bool wait)
+/* Who has that port is told: the one that asked for this very address before the one that takes any, and of a datagram to everybody all of them. */
+static bool udp_tell(uint32_t at, uint16_t port, bool all, uint32_t src, uint16_t sport, const uint8_t *data, size_t len)
+{
+    bool told = false;
+    uint64_t f = spin_lock(&doors);
+    for (int exact = 1; exact >= 0; exact--)
+        for (Port *p = ports[port & 255]; p && (all || !told); p = p->next)
+            if (p->port == port && (exact ? p->ip == at : !p->ip)) p->fn(p->arg, src, sport, data, len, at), told = true;
+    spin_unlock(&doors, f);
+    return told;
+}
+static int udp_out(uint32_t src, uint32_t dst, const Via *via, uint16_t sport, uint16_t dport, const void *data, size_t len, bool wait)
 {
     uint8_t u[8], pseudo[12];
-    if (len > 1472) return -1;
+    if (len > 65507) return -1;
     put16(u, sport), put16(u + 2, dport), put16(u + 4, (uint32_t)(8 + len)), put16(u + 6, 0);
     put32(pseudo, src), put32(pseudo + 4, dst), put16(pseudo + 8, 17), put16(pseudo + 10, (uint32_t)(8 + len));
     uint16_t c = fold(sum(data, len, sum(u, 8, sum(pseudo, 12, 0))));
     put16(u + 6, c ? c : 0xffff); /* (0 would say "no checksum") */
-    return ip_out(src, dst, mac, 17, u, 8, &(Piece){data, len}, 1, 0, wait ? WAIT : 0);
+    return ip_out(src, dst, via, 17, 64, u, 8, &(Piece){data, len}, 1, 0, wait ? WAIT : 0);
 }
 int udp_send(uint32_t src, uint32_t dst, uint16_t sport, uint16_t dport, const void *data, size_t len, bool wait) /* src 0: the address we would speak to it from */
 {
     if (!src) src = net_src(dst);
     return src ? udp_out(src, dst, nullptr, sport, dport, data, len, wait) : -1;
 }
-static void udp_refused(uint32_t src, uint16_t sport, uint32_t dst, uint16_t dport) /* what went there from here found nobody */
-{
-    UdpFn fn = nullptr;
-    void *arg = nullptr;
-    uint64_t f = spin_lock(&net_lock);
-    for (unsigned i = 0; i < countof(ports) && !fn; i++)
-        if (ports[i].fn && ports[i].port == sport && (!ports[i].ip || ports[i].ip == src)) fn = ports[i].fn, arg = ports[i].arg;
-    spin_unlock(&net_lock, f);
-    if (fn) fn(arg, dst, dport, nullptr, 0, src);
-}
-static void udp_in(uint32_t src, uint32_t dst, const uint8_t *ip, const uint8_t *from, const uint8_t *u, size_t len, bool ours, bool one /* it is to us, and not to everybody */, bool good)
+static void udp_in(uint32_t src, uint32_t dst, const uint8_t *ip, const Via *from, const uint8_t *u, size_t len, bool ours, bool one /* it is to us, and not to everybody */, bool good)
 {
     uint8_t pseudo[12];
     if (len < 8 || get16(u + 4) < 8 || get16(u + 4) > len) return;
@@ -343,20 +395,14 @@ static void udp_in(uint32_t src, uint32_t dst, const uint8_t *ip, const uint8_t 
     put32(pseudo, src), put32(pseudo + 4, dst), put16(pseudo + 8, 17), put16(pseudo + 10, (uint32_t)len);
     if (!good && get16(u + 6) && fold(sum(u, len, sum(pseudo, 12, 0)))) return;
     uint16_t port = get16(u + 2);
-    if (!ours && !(port == 68 && !my_ip)) return; /* (the answer to a request for an address comes to the one we do not have yet) */
-    UdpFn fn = nullptr;
-    void *arg = nullptr;
-    uint64_t f = spin_lock(&net_lock);
-    for (unsigned i = 0; i < countof(ports) && !fn; i++)
-        if (ports[i].fn && ports[i].port == port && (!ports[i].ip || ports[i].ip == dst)) fn = ports[i].fn, arg = ports[i].arg;
-    spin_unlock(&net_lock, f);
-    if (fn) fn(arg, src, get16(u), u + 8, len - 8, dst);
-    else if (one && (LOOP(src) || src == my_ip)) udp_refused(src, get16(u), dst, port); /* nobody is there: one of ours hears so at once, */
+    if (!ours && !(port == 68 && asking && !net_primary())) return; /* (the answer to a request for an address comes to the one we do not have yet) */
+    if (udp_tell(dst, port, !one, src, get16(u), u + 8, len - 8)) return;
+    if (one && net_to(src) == 2) udp_tell(src, get16(u), false, dst, port, nullptr, 0); /* nobody is there: one of ours hears so at once, */
     else if (one && LOOP(dst) == LOOP(src)) { /* and others by ICMP: the datagram's head back to them */
         uint8_t h[8] = {3, 3}, back[28];
         memcpy(back, ip, 20), memcpy(back + 20, u, 8);
         put16(h + 2, fold(sum(back, sizeof back, sum(h, 8, 0))));
-        ip_out(dst, src, from, 1, h, 8, &(Piece){back, sizeof back}, 1, 0, 0);
+        ip_out(dst, src, from, 1, 64, h, 8, &(Piece){back, sizeof back}, 1, 0, 0);
     }
 }
 
@@ -366,18 +412,18 @@ static struct {
     uint16_t id, seq;
     bool got;
 } pinged;
-static void icmp_in(uint32_t src, uint32_t dst, const uint8_t *from, const uint8_t *m, size_t len)
+static void icmp_in(uint32_t src, uint32_t dst, const Via *from, const uint8_t *m, size_t len)
 {
     if (len < 8 || fold(sum(m, len, 0))) return;
     if (m[0] == 3 && m[1] == 3 && len >= 8 + 28 && m[8] == 0x45 && m[8 + 9] == 17) /* nobody at that port: it brings the head of what was sent */
-        udp_refused(get32(m + 8 + 12), get16(m + 28), get32(m + 8 + 16), get16(m + 30));
+        udp_tell(get32(m + 8 + 12), get16(m + 28), false, get32(m + 8 + 16), get16(m + 30), nullptr, 0);
     if (m[1]) return;
     if (m[0] == 8) { /* an echo request: the same back, to the very card it came from */
         uint8_t h[8];
         memcpy(h, m, 8);
         h[0] = 0, put16(h + 2, 0);
         put16(h + 2, fold(sum(m + 8, len - 8, sum(h, 8, 0))));
-        ip_out(dst, src, from, 1, h, 8, &(Piece){m + 8, len - 8}, 1, 0, 0);
+        ip_out(dst, src, from, 1, 64, h, 8, &(Piece){m + 8, len - 8}, 1, 0, 0);
     } else if (m[0] == 0) { /* an answer to one of ours */
         spin_acquire(&pinged.lock);
         if (get16(m + 4) == pinged.id && get16(m + 6) == pinged.seq) pinged.got = true, wq_wake(&pinged.wait, ALL);
@@ -385,24 +431,28 @@ static void icmp_in(uint32_t src, uint32_t dst, const uint8_t *from, const uint8
     }
 }
 
-static void ip_in(const uint8_t *ip, size_t len, const uint8_t *from /* the card it came from; null: ourselves */, bool good)
+static void ip_in(const uint8_t *ip, size_t len, const Via *from /* null: ourselves */, bool good)
 {
     if (len < 20 || ip[0] >> 4 != 4) return;
     size_t hl = (ip[0] & 15) * 4u, total = get16(ip + 2);
     if (hl < 20 || total < hl || total > len || fold(sum(ip, hl, 0))) return;
     if (get16(ip + 6) & 0x3fff) return; /* a piece of a datagram: nothing here puts them together */
     uint32_t src = get32(ip + 12), dst = get32(ip + 16);
-    bool mine = (my_ip && dst == my_ip) || (!from && LOOP(dst)), all = dst == ~0u || (my_ip && dst == (my_ip | ~my_mask));
+    int to = from && LOOP(dst) ? 0 : net_to(dst);
+    bool mine = to == 2, all = to == 1;
+    if (mine && atomic_load_explicit(&packet_raws, memory_order_relaxed)) packet_ip(src, dst, ip, total);
     if (ip[9] == 17) udp_in(src, dst, ip, from, ip + hl, total - hl, mine || all, mine, good);
     if (ip[9] == 1 && mine) icmp_in(src, dst, from, ip + hl, total - hl);
     if (ip[9] == 6 && mine) tcp_in(src, dst, ip + hl, total - hl, good);
 }
 void net_rx(Nic *n, const uint8_t *f, size_t len, bool good) /* from the card, in its interrupt */
 {
-    if (n != nic || len < 14) return;
+    if (len < 14 || !n->on) return;
+    n->count[NET_IN] += len, n->count[NET_INS]++;
+    if (atomic_load_explicit(&packet_taps, memory_order_relaxed)) packet_frame(n, f, len, good, false);
     uint16_t type = get16(f + 12);
-    if (type == 0x0806) arp_in(f, len);
-    if (type == 0x0800) ip_in(f + 14, len - 14, f + 6, good);
+    if (type == 0x0806) arp_in(n, f, len);
+    if (type == 0x0800) ip_in(f + 14, len - 14, &(Via){n, f + 6}, good);
 }
 void net_rx_end(void) { tcp_in_end(); }
 
@@ -410,18 +460,24 @@ void net_rx_end(void) { tcp_in_end(); }
 
 static void configure(uint32_t ip, uint32_t mask, uint32_t gw, const char *how)
 {
+    static uint32_t was[3]; /* (only one thread does this) */
+    if (ip == was[0] && mask == was[1] && gw == was[2]) return;
+    NetAddr a = {.ip = ip, .mask = mask, .bcast = mask >= ~1u ? 0 : ip | ~mask, .flags = 0x80, .valid = ~0u, .preferred = ~0u, .card = nic->index};
+    memcpy(a.label, nic->ifname, sizeof a.label);
+    net_if_set(nic->index, nullptr, 1, 0);
+    if (was[0]) net_addr_drop(nic->index, was[0], was[1]);
+    net_addr_set(&a, 0x400);
+    if (gw) net_route_set((NetRoute){.gw = gw, .card = nic->index, .proto = 3 /* boot */, .type = 1, .flags = 4 /* wherever it is */}, 0x500);
+    was[0] = ip, was[1] = mask, was[2] = gw;
     uint64_t f = spin_lock(&net_lock);
-    bool same = ip == my_ip && mask == my_mask && gw == my_gw;
-    my_ip = ip, my_mask = mask, my_gw = gw;
     wq_wake(&cfg_wait, ALL);
     spin_unlock(&net_lock, f);
-    if (same) return;
     int bits = 0;
     char out[40] = "";
     while (bits < 32 && (mask << bits)) bits++;
     if (gw) ksnprintf(out, sizeof out, ", gateway %u.%u.%u.%u", IP(gw));
     kprintf("%s: %u.%u.%u.%u/%d%s (%s)\n", nic->name, IP(ip), bits, out, how);
-    arp_send(1, everyone, ip, (const uint8_t[6]){0}); /* said aloud once, so that whoever remembers the address as another card's forgets */
+    arp_send(nic, 1, everyone, ip, ip, (const uint8_t[6]){0}); /* said aloud once, so that whoever remembers the address as another card's forgets */
 }
 static void dns_set(const uint32_t *to)
 {
@@ -437,7 +493,7 @@ size_t net_names(char *t, size_t cap)
 {
     size_t n = 0;
     uint64_t end = now_ns() + 5000000000, f = spin_lock(&net_lock);
-    while (asking && !my_ip && now_ns() < end)
+    while (asking && !net_primary() && now_ns() < end)
         if (wq_wait(&cfg_wait, &net_lock, end, ATT_SIG | ATT_KILL) == INTERRUPTED) break;
     for (int i = 0; i < 3 && my_dns[i]; i++) n += (size_t)ksnprintf(t + n, cap - n, "nameserver %u.%u.%u.%u\n", IP(my_dns[i]));
     spin_unlock(&net_lock, f);
@@ -446,7 +502,7 @@ size_t net_names(char *t, size_t cap)
 static void have_address(void) /* a thread sleeps until there is one */
 {
     uint64_t f = spin_lock(&net_lock);
-    while (!my_ip) wq_sleep(&cfg_wait, &net_lock);
+    while (!net_primary()) wq_wait(&cfg_wait, &net_lock, now_ns() + 1000000000, 0); /* (a program may have given us one, too) */
     spin_unlock(&net_lock, f);
 }
 
@@ -505,7 +561,7 @@ static bool dhcp_ask(int type, uint32_t from, uint32_t to, uint32_t ask, uint32_
         uint64_t f = spin_lock(&dh.lock);
         dh.want = want, dh.got = 0;
         spin_unlock(&dh.lock, f);
-        udp_out(from, to, nullptr, 68, 67, m, sizeof m, true);
+        udp_out(from, to, from ? nullptr : &(Via){nic, everyone}, 68, 67, m, sizeof m, true);
         f = spin_lock(&dh.lock);
         for (uint64_t end = now_ns() + (1000000000ull << i); !dh.got && now_ns() < end;) wq_wait(&dh.wait, &dh.lock, end, 0);
         bool got = dh.got;
@@ -518,7 +574,8 @@ static bool dhcp_ask(int type, uint32_t from, uint32_t to, uint32_t ask, uint32_
 static void dhcp(void *)
 {
     bool said = false;
-    udp_listen(0, 68, dhcp_in, nullptr);
+    net_if_set(nic->index, nullptr, 1, 0);
+    udp_listen(0, 68, dhcp_in, nullptr, false);
     for (;;) {
         while (!nic->up) thread_sleep(100000000);
         dh.xid = (uint32_t)rand64();
@@ -546,10 +603,11 @@ static void dhcp(void *)
 /* ---- the console over UDP ---- */
 
 static struct {
-    uint32_t ip;
+    uint32_t ip, src;
     uint16_t port;
     _Atomic uint64_t pos;  /* how much of the log has gone */
-    uint8_t mac[6];        /* where the last datagram went: for a panic, which cannot ask */
+    uint8_t mac[6];        /* where the last datagram went, and by which card: for a panic, which cannot ask */
+    Nic *nic;
     atomic_bool have_mac;
     atomic_bool busy;      /* one sender at a time */
 } nc;
@@ -571,10 +629,11 @@ static bool netcon_some(bool wait) /* the next piece of the log, sent: false if 
                 break;
             }
     uint8_t mac[6];
-    bool known = wait ? arp_get(nc.ip, mac, true) : atomic_load(&nc.have_mac);
+    NetWay w = {0};
+    bool known = wait ? net_way(nc.ip, &w) && w.nic && arp_get(&w, mac, true) : atomic_load(&nc.have_mac);
     if (!known) return false;
-    if (wait) memcpy(nc.mac, mac, 6), atomic_store(&nc.have_mac, true);
-    if (udp_out(my_ip, nc.ip, nc.mac, 6665, nc.port, buf, n, false)) return false;
+    if (wait) memcpy(nc.mac, mac, 6), nc.nic = w.nic, nc.src = w.src, atomic_store(&nc.have_mac, true);
+    if (udp_out(nc.src, nc.ip, &(Via){nc.nic, nc.mac}, 6665, nc.port, buf, n, false)) return false;
     atomic_store(&nc.pos, pos);
     return true;
 }
@@ -604,7 +663,7 @@ void netcon_flush(void)
     if (!nc.ip || !nic || !atomic_load(&nc.have_mac)) return;
     if (atomic_exchange(&nc.busy, true) && !atomic_load(&panicking)) return; /* (in a panic its holder is not coming back) */
     for (int i = 0; i < 2048 && netcon_some(false); i++) {}
-    if (nic->drain) nic->drain(nic);
+    if (nc.nic->drain) nc.nic->drain(nc.nic);
 }
 
 static void ping(void *arg)
@@ -620,7 +679,7 @@ static void ping(void *arg)
         put16(h + 2, 0), put16(h + 4, 0x6d73), put16(h + 6, seq);
         put16(h + 2, fold(sum(data, sizeof data, sum(h, 8, 0))));
         uint64_t t = now_ns(), end = t + 1000000000;
-        int sent = ip_out(my_ip, to, nullptr, 1, h, 8, &(Piece){data, sizeof data}, 1, 0, WAIT);
+        int sent = ip_out(net_src(to), to, nullptr, 1, 64, h, 8, &(Piece){data, sizeof data}, 1, 0, WAIT);
         f = spin_lock(&pinged.lock);
         while (!sent && !pinged.got && now_ns() < end) wq_wait(&pinged.wait, &pinged.lock, end, 0);
         bool got = pinged.got;
@@ -635,12 +694,15 @@ static void ping(void *arg)
 
 void net_link(Nic *n) /* the card: its link has changed */
 {
-    if (n == nic && n->up && my_ip) arp_send(1, everyone, my_ip, (const uint8_t[6]){0});
+    NetAddr a;
+    for (int i = 0; n->up && n->on && net_addr(i, &a); i++)
+        if (a.card == n->index) arp_send(n, 1, everyone, a.ip, a.ip, (const uint8_t[6]){0});
+    net_stir();
 }
 void net_attach(Nic *n)
 {
     net_ncards++;
-    if (nic) return; /* more than one card: the others are found, and idle */
+    if (!net_if_new(n) || nic) return; /* more than one card: the others are for programs to set up */
     nic = n;
     uint32_t ip = 0, gw = 0, bits = 24, to;
     const char *s = cmdline_get("dns"), *e;
@@ -653,7 +715,9 @@ void net_attach(Nic *n)
         dns_said ? dns_set(dns) : kprintf("%s: dns=%s is not an address\n", n->name, s);
     }
     s = cmdline_get("ip");
-    if (s && !strcmp(s, "off")) {
+    if (!s && cmdline_get("root") && !cmdline_get("netcon")) {
+        kprintf("%s: the system on this machine is to give it an address (or ip=dhcp, or ip=A.B.C.D/N gw=A.B.C.D)\n", n->name);
+    } else if (s && !strcmp(s, "off")) {
         kprintf("%s: no address wanted (ip=off)\n", n->name);
     } else if (s && *s && strcmp(s, "dhcp")) {
         if (!(e = parse_ip(s, &ip)) || !ip)
@@ -670,18 +734,10 @@ void net_attach(Nic *n)
         nc.port = 6666;
         if (*e == ':')
             for (nc.port = 0, e++; *e >= '0' && *e <= '9'; e++) nc.port = (uint16_t)(nc.port * 10 + (*e - '0'));
-        udp_listen(0, 6665, netcon_in, nullptr);
+        udp_listen(0, 6665, netcon_in, nullptr, false);
         thread_spawn(netcon, nullptr, "netcon", -1);
     }
     if ((s = cmdline_get("ping")) && parse_ip(s, &to)) thread_spawn(ping, (void *)(uint64_t)to, "ping", -1);
-}
-int net_info(NetInfo v[2])
-{
-    v[0] = (NetInfo){.name = "lo", .loop = true, .up = true, .index = 1, .ip = 0x7f000001, .mask = 0xff000000};
-    if (!nic) return 1;
-    v[1] = (NetInfo){.name = "eth0", .up = nic->up, .index = 2, .ip = my_ip, .mask = my_mask, .gw = my_gw, .mbps = nic->mbps};
-    memcpy(v[1].mac, nic->mac, 6);
-    return 2;
 }
 void net_init(void)
 {
@@ -689,6 +745,7 @@ void net_init(void)
         loops[nloops].tail = &loops[nloops].head;
         thread_spawn(looper, &loops[nloops], "loop", -1);
     }
+    net_ifs_init();
     tcp_init();
     rtl8126_init();
     virtio_init();
@@ -696,9 +753,10 @@ void net_init(void)
 void net_shutdown(void)
 {
     if (!nic) return;
-    if (nc.ip && my_ip) { /* the last lines, while the card's thread can still ask whose the address is */
+    if (nc.ip && net_primary()) { /* the last lines, while the card's thread can still ask whose the address is */
         for (uint64_t end = now_ns() + 300000000; atomic_load(&nc.pos) < klog_end() && now_ns() < end;) thread_sleep(5000000);
         netcon_flush();
     }
-    nic->stop(nic);
+    NetIf i;
+    for (int k = 2; net_if(k, &i); k++) i.nic->stop(i.nic);
 }

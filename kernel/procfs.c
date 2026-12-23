@@ -319,6 +319,8 @@ char *proc_text(const Node *n, size_t *len) /* the caller's to free; null: no me
     case PID_MOUNTINFO: mounts(&x, i.pid, true); break;
     case PID_OOM: say(&x, "%d\n", i.adj); break;
     case PID_LOGINUID: say(&x, "%u", i.loginuid); break;
+    case NET_TCP: case NET_UDP: case NET_UNIX: case NET_DEV: case NET_ROUTE: case NET_ARP: case NET_SOCKSTAT: net_text(&x, n->made); break;
+    case SYS_TEXT: case SYS_UEVENT: case SYS_NET: case SYS_SEQNUM: sys_text(&x, n); break;
     default: cgroup_text(&x, n);
     }
     if (x.bad) return kfree(x.t), nullptr;
@@ -329,6 +331,7 @@ long proc_write(const Node *n, const char *t) /* what may be told to a file here
 {
     int v = 0, sign = 1;
     if (n->made >= CG_DIR && n->made <= CG_KILL) return cgroup_write(n, t);
+    if (n->made >= SYS_TEXT && n->made <= SYS_PCI) return sys_write(n, t);
     if (n->made == PID_COMM && n->pid) return proc_rename(n->pid, (int)n->rdev, t);
     if (n->made == PROC_KNOB) {
         mutex_lock(&knob);
@@ -409,6 +412,9 @@ static void of_process(Node *dir, int pid, int tid) /* a process's directory, or
     if (dir->ents || !dir->nlink) return; /* (somebody is in it still, and it has gone) */
     for (unsigned i = 0; i < countof(files); i++)
         if (!tid || files[i].thread) put(dir, files[i].name, files[i].mode, files[i].made, pid, files[i].made == PID_FDS || files[i].made == PID_FDINFOS ? 0 : (uint64_t)tid);
+    const char *to = tid ? "../../../net" : "../net"; /* (there is one network) */
+    Node *net = put(dir, "net", S_IFLNK | 0777, 0, pid, (uint64_t)tid);
+    if (net && !net->link && (net->link = kmalloc(strlen(to) + 1))) memcpy(net->link, to, strlen(to) + 1), net->size = strlen(to);
     if ((dir = find_in(dir, "ns"))) put(dir, "mnt", S_IFLNK | 0777, PID_NS, pid, 0);
 }
 /* The numbers that are to be in dir now, and nothing else: those that are not there come, the others go. */
@@ -506,5 +512,8 @@ void proc_files_init(Node *(*make)(Node *dir, const char *name, uint32_t mode), 
     make(proc, "swaps", S_IFREG | 0444)->made = PROC_SWAPS, make(proc, "kmsg", S_IFREG | 0400)->made = PROC_KMSG;
     make(rnd, "boot_id", S_IFREG | 0444)->made = PROC_BOOT_ID, make(rnd, "uuid", S_IFREG | 0444)->made = PROC_UUID;
     make(proc, "self", S_IFLNK | 0777)->made = PROC_SELF, make(proc, "thread-self", S_IFLNK | 0777)->made = PROC_THREAD_SELF;
-    make(make(proc, "net", S_IFDIR | 0555), "pnp", S_IFREG | 0444)->made = PROC_PNP;
+    static const char *const nets[] = {"tcp", "udp", "unix", "dev", "route", "arp", "sockstat"};
+    Node *net = make(proc, "net", S_IFDIR | 0555);
+    make(net, "pnp", S_IFREG | 0444)->made = PROC_PNP;
+    for (unsigned i = 0; i < countof(nets); i++) make(net, nets[i], S_IFREG | 0444)->made = (uint8_t)(NET_TCP + i);
 }
