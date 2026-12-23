@@ -60,7 +60,7 @@ typedef struct {
     uint32_t arg;
     uint64_t ino; /* the directory for NAME and UNNAME */
     union {
-        struct { uint64_t size, mtime; } inode; /* bytes; nanoseconds since 1970 */
+        struct { uint64_t size, mtime; uint32_t uid, gid; } inode; /* bytes, or a device's number; nanoseconds since 1970; whose it is. Without the last two (the record is then shorter): root's */
         struct { uint64_t at, disk, count; } map;
         struct { uint64_t at; } cut;
         struct { char s[8]; } target;

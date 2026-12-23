@@ -383,7 +383,7 @@ static void flush_user(uint64_t root, uint64_t va, uint64_t len)
 uint64_t uvm_flags(uint64_t root, uint64_t va)
 {
     int level;
-    uint64_t f = spin_lock(&lock), *e = leaf(P2V(root), va, &level), flags = e ? *e & (PTE_U | PTE_W | PTE_NX | PTE_COMMON) : 0;
+    uint64_t f = spin_lock(&lock), *e = leaf(P2V(root), va, &level), flags = e ? *e & (PTE_U | PTE_W | PTE_NX | PTE_COMMON | PTE_LOOK) : 0;
     spin_unlock(&lock, f);
     return flags;
 }
@@ -700,7 +700,7 @@ static int uvm_each(uint64_t root, uint64_t va, uint64_t len, int op, uint64_t f
             f = spin_lock(&lock);
             *e = pa | (*e & PTE_PS) | flags | PTE_P;
         } else if (op == PROTECT)
-            *e = (*e & (PTE_ADDR | PTE_PS | PTE_SHARED | PTE_COMMON)) | flags | PTE_P;
+            *e = (*e & (PTE_ADDR | PTE_PS | PTE_SHARED | PTE_COMMON | PTE_LOOK)) | flags | PTE_P;
         else if (*e & PTE_SHARED)
             *e = 0;
         else {
@@ -715,6 +715,18 @@ static int uvm_each(uint64_t root, uint64_t va, uint64_t len, int op, uint64_t f
     return ret;
 }
 void uvm_free(uint64_t root, uint64_t va, uint64_t len) { uvm_each(root, va, len, FREE, 0); }
+bool uvm_looks(uint64_t root, uint64_t va, uint64_t len)
+{
+    bool any = false;
+    int level;
+    uint64_t f = spin_lock(&lock);
+    for (uint64_t end = va + len; va < end && !any; va = NEXT(va, level)) {
+        uint64_t *e = leaf(P2V(root), va, &level);
+        any = e && (*e & PTE_LOOK);
+    }
+    spin_unlock(&lock, f);
+    return any;
+}
 int uvm_protect(uint64_t root, uint64_t va, uint64_t len, uint64_t flags) { return uvm_each(root, va, len, PROTECT, flags); }
 void uvm_forget(uint64_t root, uint64_t va, uint64_t len) { uvm_each(root, va, len, FORGET, 0); }
 int uvm_write(uint64_t root, uint64_t va, const void *src, uint64_t n)

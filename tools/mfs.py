@@ -5,7 +5,7 @@ with partitions the one that holds a volume is found, or named: DISK@3. Not whil
   mfs.py mkfs DISK [--label NAME] [--force]    an empty volume on all of it; --force: whatever is there now
   mfs.py image FILE MIB [--label NAME]         a new disk image: a partition table and a volume in partition 1
   mfs.py ls DISK [PATH]                        everything under PATH
-  mfs.py put DISK SOURCE... PATH               files and directories from here into directory PATH there
+  mfs.py put DISK SOURCE... PATH [--owners]    files and directories from here into directory PATH there; --owners: they stay whose they are, and are not root's
   mfs.py get DISK PATH OUT                     a file, or a directory with all that is in it, out of it ("-": to stdout)
   mfs.py check DISK                            reads all of the volume's log and says whether it adds up
 """
@@ -30,6 +30,7 @@ class File:
     def __init__(self, ino, mode, size=0, mtime=0):
         self.ino, self.mode, self.size, self.mtime = ino, mode, size, mtime
         self.ext, self.target, self.names, self.nlink = [], None, {}, 0  # ext: (at, disk, count), by at
+        self.uid = self.gid = self.rdev = 0
 
     def isdir(self):
         return stat.S_ISDIR(self.mode)
@@ -129,11 +130,13 @@ class Volume:
             at += size
             if kind == INODE:
                 size, mtime = struct.unpack_from("<QQ", d)
+                owner = struct.unpack_from("<II", d, 16) if len(d) >= 24 else (0, 0)
                 if f is None:
                     f = self.files[ino] = File(ino, arg)
                 if stat.S_IFMT(f.mode) != stat.S_IFMT(arg):
                     raise Bad("file %d turned into something else" % ino)
                 f.mode, f.size, f.mtime = arg, size if stat.S_ISREG(arg) else f.size, mtime
+                (f.uid, f.gid), f.rdev = owner, size if stat.S_ISCHR(arg) or stat.S_ISBLK(arg) else 0
             elif kind == MAP:
                 a, disk, n = struct.unpack_from("<QQQ", d)
                 if disk < 2 or not n or disk + n > self.nblocks:
@@ -253,15 +256,17 @@ class Volume:
         f.nlink = 1
         return f
 
-    def put(self, d, source, name):
+    def put(self, d, source, name, owners=False):
         st, name = os.lstat(source), os.fsencode(name)
         old = d.names.get(name)
         if stat.S_ISDIR(st.st_mode):
             f = old or self.add(d, name, stat.S_IFDIR | stat.S_IMODE(st.st_mode), st.st_mtime_ns)
             if not f.isdir():
                 raise Bad("%s: a file is in the way" % source)
+            if owners and not old:
+                f.uid, f.gid = st.st_uid, st.st_gid
             for n in sorted(os.listdir(source)):
-                self.put(f, os.path.join(source, n), n)
+                self.put(f, os.path.join(source, n), n, owners)
             return
         if old:
             raise Bad("%s: there already" % source)
@@ -283,11 +288,15 @@ class Volume:
             f.size = st.st_size
         else:
             print("mfs: %s: neither a file, a directory nor a link: left out" % source, file=sys.stderr)
+            return
+        if owners:
+            f.uid, f.gid = st.st_uid, st.st_gid
 
     def describe(self):
         out = []
         for f in self.files.values():
-            out.append(rec(INODE, f.mode, f.ino, struct.pack("<QQ", f.size if stat.S_ISREG(f.mode) else 0, f.mtime)))
+            owner = struct.pack("<II", f.uid, f.gid) if f.uid or f.gid else b""
+            out.append(rec(INODE, f.mode, f.ino, struct.pack("<QQ", f.size if stat.S_ISREG(f.mode) else f.rdev, f.mtime) + owner))
             if f.target is not None:
                 out.append(rec(TARGET, len(f.target), f.ino, f.target))
             out += [rec(MAP, 0, f.ino, struct.pack("<QQQ", *e)) for e in f.ext]
@@ -402,6 +411,8 @@ def get(v, f, out):
         os.symlink(f.target, out)
     elif stat.S_ISFIFO(f.mode):
         os.mkfifo(out, stat.S_IMODE(f.mode))
+    elif not stat.S_ISREG(f.mode):
+        print("mfs: %s: a device or a socket: left out" % out, file=sys.stderr)
     else:
         with sys.stdout.buffer if out == "-" else open(out, "wb") as o:
             for b in v.contents(f):
@@ -412,7 +423,7 @@ def get(v, f, out):
 
 
 def main(a):
-    label, force = option(a, "--label", True) or "disk", option(a, "--force")
+    label, force, owners = option(a, "--label", True) or "disk", option(a, "--force"), option(a, "--owners")
     if "/" in label or len(label.encode()) > 31:
         raise Bad("a label is a directory's name of at most 31 bytes")
     if len(a) == 2 and a[0] == "mkfs":
@@ -437,7 +448,7 @@ def main(a):
     elif len(a) in (2, 3) and a[0] == "ls":
         v = volume(a[1])
         for p, f in v.tree(v.find(a[2]) if len(a) > 2 else None):
-            print("%s %3d %12d %s %s%s" % (stat.filemode(f.mode), f.nlink, f.size, time.strftime("%Y-%m-%d %H:%M", time.gmtime(f.mtime / 1e9)), p,
+            print("%s %3d %5d %5d %12d %s %s%s" % (stat.filemode(f.mode), f.nlink, f.uid, f.gid, f.size, time.strftime("%Y-%m-%d %H:%M", time.gmtime(f.mtime / 1e9)), p,
                                          " -> " + os.fsdecode(f.target) if f.target else ""))
     elif len(a) >= 4 and a[0] == "put":
         v = volume(a[1], True)
@@ -447,7 +458,7 @@ def main(a):
             raise Bad("%s: not a directory" % a[-1])
         v.writing()
         for s in a[2:-1]:
-            v.put(d, s, os.path.basename(os.path.abspath(s)))
+            v.put(d, s, os.path.basename(os.path.abspath(s)), owners)
         v.commit()
     elif len(a) == 4 and a[0] == "get":
         v = volume(a[1])

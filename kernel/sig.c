@@ -108,7 +108,7 @@ void sig_news(Proc *parent, Proc *child, int code, int status)
     uint64_t f = spin_lock(&parent->sig);
     SigAct a = parent->act[SIGCHLD - 1];
     spin_unlock(&parent->sig, f);
-    if (a.handler != SIG_IGN && !(a.flags & SA_NOCLDSTOP)) sig_send(parent, 0, SIGCHLD, &(SigInfo){.code = code, .pid = child->pid, .val = (uint64_t)status});
+    if (a.handler != SIG_IGN && !(a.flags & SA_NOCLDSTOP)) sig_send(parent, 0, SIGCHLD, &(SigInfo){.code = code, .pid = child->pid, .uid = (int32_t)child->cred.uid, .val = (uint64_t)status});
 }
 bool sig_child(Proc *parent, Proc *child)
 {
@@ -117,7 +117,7 @@ bool sig_child(Proc *parent, Proc *child)
     spin_unlock(&parent->sig, f);
     bool killed = child->status & 0x7f;
     if (a.handler != SIG_IGN)
-        sig_send(parent, 0, SIGCHLD, &(SigInfo){.code = killed ? 2 : 1, .pid = child->pid, .val = (uint64_t)(killed ? child->status & 0x7f : child->status >> 8)});
+        sig_send(parent, 0, SIGCHLD, &(SigInfo){.code = killed ? 2 : 1, .pid = child->pid, .uid = (int32_t)child->cred.uid, .val = (uint64_t)(killed ? child->status & 0x7f : child->status >> 8)});
     return a.handler == SIG_IGN || (a.flags & SA_NOCLDWAIT);
 }
 bool sig_fault(int sig, int code, uint64_t addr)
@@ -648,7 +648,7 @@ static long sys_sigtimedwait(Thread *t, uint64_t uset, uint64_t uinfo, uint64_t 
         if (wait) set_mask(p, t, mask & ~set); /* unblocked while we sleep, so that their arrival ends the sleep */
         spin_unlock(&p->sig, f);
         if (sig) {
-            int32_t out[32] = {sig, 0, info.code, 0, info.pid, 0, (int32_t)info.val};
+            int32_t out[32] = {sig, 0, info.code, 0, info.pid, info.uid, (int32_t)info.val};
             return uinfo && copy_out(uinfo, out, sizeof out) ? -EFAULT : sig;
         }
         if (!wait) return why == INTERRUPTED ? -EINTR : -EAGAIN; /* a signal outside the set, which a handler is owed; or the time */

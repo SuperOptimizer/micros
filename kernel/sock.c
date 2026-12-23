@@ -269,7 +269,7 @@ bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
         break;
     case 49: /* bind */
         if ((*r = addr_in(&ad, a[1], a[2]))) break;
-        *r = tcp ? tcp_bind(s->tcp, addr_ip(&ad), swap16(ad.port)) : udp_bind(s, swap16(ad.port));
+        *r = ad.port && swap16(ad.port) < 1024 && !can(CAP_NET_BIND_SERVICE) ? -EACCES : tcp ? tcp_bind(s->tcp, addr_ip(&ad), swap16(ad.port)) : udp_bind(s, swap16(ad.port));
         break;
     case 50: *r = tcp ? tcp_listen(s->tcp, (int)a[1]) : -EOPNOTSUPP; break;
     case 51: case 52: /* getsockname, getpeername */

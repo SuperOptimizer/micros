@@ -81,7 +81,7 @@ static Space *space_clone(Space *from) /* the caller's own, copied: fork */
     if (!s) return nullptr;
     for (int i = 0; i < 2; i++)
         if (from->image[i]) s->image[i] = image_ref(from->image[i]);
-    s->brk0 = from->brk0, s->brk = from->brk, memcpy(s->args, from->args, sizeof s->args);
+    s->brk0 = from->brk0, s->brk = from->brk, s->looks = from->looks, memcpy(s->args, from->args, sizeof s->args);
     for (Vma *v = from->vmas; v && (c = kmalloc(sizeof *c)); v = v->next, pp = &c->next) *c = (Vma){v->start, v->end, nullptr}, *pp = c;
     bool ok = c || !from->vmas;
     for (const Vma *v = from->unforked; ok && v; v = v->next) ok = vma_remove(&s->vmas, v->start, v->end);
@@ -107,6 +107,7 @@ static void bury(Proc *p) /* procs held; p has ended, or is about to with no mor
 static void reap(Proc *p) /* off every list */
 {
     thread_join(p->last);
+    cred_put(&p->cred);
     kfree(p);
 }
 static void reaper(void *)
@@ -408,6 +409,30 @@ bool proc_with(int pid, void (*fn)(Proc *p, void *arg), void *arg)
     spin_unlock(&procs, f);
     return ok;
 }
+bool proc_cred(int pid, Cred *c)
+{
+    uint64_t f = spin_lock(&procs);
+    Proc *p = of(pid);
+    if (p) *c = cred_of(p);
+    spin_unlock(&procs, f);
+    return p;
+}
+bool proc_sees(int pid)
+{
+    uint64_t f = spin_lock(&procs);
+    Proc *p = of(pid);
+    bool yes = p && cred_sees(p);
+    spin_unlock(&procs, f);
+    return yes;
+}
+void proc_owner(int pid, bool always, uint32_t *uid, uint32_t *gid)
+{
+    uint64_t f = spin_lock(&procs);
+    Proc *p = of(pid);
+    bool root = !p || (p->cred.hidden && !always);
+    *uid = root ? 0 : p->cred.euid, *gid = root ? 0 : p->cred.egid;
+    spin_unlock(&procs, f);
+}
 bool proc_there(int pid)
 {
     uint64_t f = spin_lock(&procs);
@@ -478,20 +503,19 @@ long proc_rename(int pid, int tid, const char *name)
     spin_unlock(&procs, f);
     return r;
 }
-long proc_prctl(Proc *p, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+long proc_prctl(Proc *p, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e)
 {
-    enum { SET_PDEATHSIG = 1, GET_PDEATHSIG, GET_DUMPABLE, SET_DUMPABLE, SET_NAME = 15, GET_NAME, SET_TIMERSLACK = 29, GET_TIMERSLACK, SET_SUBREAPER = 36, GET_SUBREAPER, SET_NO_NEW_PRIVS, GET_NO_NEW_PRIVS,
+    enum { SET_PDEATHSIG = 1, GET_PDEATHSIG, GET_DUMPABLE, SET_DUMPABLE, SET_NAME = 15, GET_NAME, SET_TIMERSLACK = 29, GET_TIMERSLACK, SET_SUBREAPER = 36, GET_SUBREAPER,
            SET_THP = 41, GET_THP };
     Thread *t = me();
     char name[16] = "";
     uint64_t f;
     long r;
-    (void)c, (void)d;
     switch (a) {
     case SET_PDEATHSIG: return b > 64 ? -EINVAL : (p->pdeath = (int)b, 0);
     case GET_PDEATHSIG: return copy_out(b, &p->pdeath, 4);
-    case GET_DUMPABLE: return 1;
-    case SET_DUMPABLE: return b > 1 ? -EINVAL : 0;
+    case GET_DUMPABLE: return !p->cred.hidden;
+    case SET_DUMPABLE: return b > 1 ? -EINVAL : (p->cred.hidden = !b, 0);
     case SET_NAME:
         if ((r = copy_str(name, b, sizeof name)) == -EFAULT) return r;
         name[15] = 0;
@@ -504,7 +528,7 @@ long proc_prctl(Proc *p, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
     case SET_SUBREAPER: return p->heir = b != 0, 0;
     case GET_SUBREAPER: return copy_out(b, &(int){p->heir}, 4);
     }
-    return -EINVAL;
+    return cred_prctl(p, a, b, c, d, e);
 }
 long space_read(Space *s, uint64_t va, void *buf, uint64_t n)
 {
@@ -585,24 +609,29 @@ static void tell(Proc *p, int news) /* procs held: p has stopped, or goes on */
     sig_news(p->parent, p, news == STOPPED ? 5 : 6, news == STOPPED ? p->stopsig : 18);
     wq_wake(&p->parent->child_wait, ALL);
 }
-long proc_nice(Proc *self, int which, int who, const int *set) /* which: 0 a thread, 1 a process group, 2 a user, of whom there is one */
+long proc_nice(Proc *self, int which, int who, const int *set) /* which: 0 a thread, 1 a process group, 2 a user */
 {
     if (which < 0 || which > 2) return -EINVAL;
-    if (which == 2 && who) return -ESRCH;
     int tid = which || who ? who : this_thread()->tid, best = 0;
+    uint32_t uid = which == 2 && who ? (uint32_t)who : self->cred.uid, me = self->cred.euid;
+    bool any = can(CAP_SYS_NICE);
+    long bad = 0;
     uint64_t f = spin_lock(&procs);
     for (Proc *p = all; p; p = p->next) {
-        if (which == 1 && p->pgid != (who ? who : self->pgid)) continue;
+        if ((which == 1 && p->pgid != (who ? who : self->pgid)) || (which == 2 && p->cred.uid != uid)) continue;
         spin_acquire(&p->sig);
         for (Thread *t = p->threads; t; t = t->pnext) {
             if (!which && t->tid != tid) continue;
-            if (set) t->nice = MIN(MAX(*set, -20), 19);
+            int to = set ? MIN(MAX(*set, -20), 19) : 0;
+            if (set && !any && p->cred.uid != me && p->cred.euid != me) bad = -EPERM;
+            else if (set && !any && to < t->nice) bad = -EACCES;
+            else if (set) t->nice = to;
             best = MAX(best, 20 - t->nice);
         }
         spin_release(&p->sig);
     }
     spin_unlock(&procs, f);
-    return !best ? -ESRCH : set ? 0 : best;
+    return !best ? -ESRCH : set ? bad : best;
 }
 int proc_ppid(Proc *p)
 {
@@ -622,12 +651,17 @@ Node *proc_cwd(Proc *p)
    Signal 0 only asks whether there is anyone. */
 long proc_kill(Proc *from, long pid, int tid, int sig)
 {
-    SigInfo info = {.code = tid ? -6 /* SI_TKILL */ : 0, .pid = from ? from->pid : 0};
+    SigInfo info = {.code = tid ? -6 /* SI_TKILL */ : 0, .pid = from ? from->pid : 0, .uid = from ? (int32_t)from->cred.uid : 0};
     long r = -ESRCH;
+    bool refused = false;
     if (sig < 0 || sig > 64) return -EINVAL;
     uint64_t f = spin_lock(&procs);
     for (Proc *p = all; p; p = p->next) {
         if (pid > 0 ? p->pid != pid : pid == -1 && from /* else it is the terminal, and the group is 1 */ ? p == from || p->pid == 1 : p->pgid != (pid ? -pid : from ? from->pgid : 0)) continue;
+        if (from && !cred_signals(from, p, sig)) {
+            refused = true;
+            continue;
+        }
         if (p->exited) { /* a zombie is there to be asked about, and takes nothing */
             if (r == -ESRCH && !tid) r = 0;
             continue;
@@ -648,7 +682,7 @@ long proc_kill(Proc *from, long pid, int tid, int sig)
         if (r) r = one;
     }
     spin_unlock(&procs, f);
-    return r;
+    return r == -ESRCH && refused ? -EPERM : r;
 }
 
 bool proc_trap(Frame *f)
@@ -699,14 +733,14 @@ typedef struct {
 
 /* What a program finds on its stack: argc, argv, envp, the auxiliary vector, and above them the strings they point to.
    Returns the stack pointer, or 0. */
-static uint64_t stack_build(Space *s, const char *path, const Args *a, const Loaded *l)
+static uint64_t stack_build(Space *s, const char *path, const Args *a, const Loaded *l, const Cred *c)
 {
     uint32_t id[4], id7[4];
     cpuid(1, 0, id);
     cpuid(7, 0, id7);
     uint64_t plen = strlen(path) + 1, strings = UP(a->len + plen + 7 + 16, 16), rnd[2] = {rand64(), rand64()};
-    uint64_t aux[][2] = {{3, l->phdr}, {4, PHDR_SIZE}, {5, l->phnum}, {6, PAGE}, {7, l->base}, {8, 0}, {9, l->entry}, {11, 0}, {12, 0}, {13, 0},
-                         {14, 0},   {16, id[3]},       {17, 100},  {23, 0},   {25, 0},   {26, id7[1] & 1 ? 2 : 0 /* fs and gs bases can be set in user mode */},
+    uint64_t aux[][2] = {{3, l->phdr}, {4, PHDR_SIZE}, {5, l->phnum}, {6, PAGE}, {7, l->base}, {8, 0}, {9, l->entry}, {11, c->uid}, {12, c->euid}, {13, c->gid},
+                         {14, c->egid}, {16, id[3]},   {17, 100},  {23, c->raised},   {25, 0},   {26, id7[1] & 1 ? 2 : 0 /* fs and gs bases can be set in user mode */},
                          {15, 0},   {31, 0},           {0, 0}};
     uint64_t nvec = 1 + (uint64_t)a->argc + 1 + (uint64_t)a->envc + 1 + 2 * countof(aux), total = strings + UP(nvec, 2) * 8;
     uint64_t base = STACK_TOP - total, at = base + total - strings;
@@ -757,7 +791,7 @@ static long shebang(char *line, char *path, Args *a)
     return 0;
 }
 /* The program a path names, loaded into a new address space with its stack built: what a process starts in. */
-static long image(Proc *p, char *path /* PATH_MAX bytes */, Args *a, Space **space, Frame *start, char name[16], char **exe)
+static long image(Proc *p, char *path /* PATH_MAX bytes */, Args *a, Space **space, Frame *start, char name[16], char **exe, Cred *c /* its rights, and then those it has with this program */)
 {
     for (int depth = 0;; depth++) {
         char head[256];
@@ -775,6 +809,7 @@ static long image(Proc *p, char *path /* PATH_MAX bytes */, Args *a, Space **spa
         }
         Space *s = space_create();
         bool ok = s && image_load(s, n, &l);
+        cred_exec(c, n);
         node_put(n);
         err = 0;
         if (ok && l.interp) {
@@ -783,7 +818,7 @@ static long image(Proc *p, char *path /* PATH_MAX bytes */, Args *a, Space **spa
             if (n) node_put(n), kfree(real);
         }
         kfree(l.interp);
-        ok = ok && (sp = stack_build(s, path, a, &l));
+        ok = ok && (sp = stack_build(s, path, a, &l, c));
         if (!ok) {
             if (s) space_put(s);
             if (err) return kfree(*exe), *exe = nullptr, err;
@@ -791,8 +826,8 @@ static long image(Proc *p, char *path /* PATH_MAX bytes */, Args *a, Space **spa
             return s && !sp && pmm_free_bytes() > 2 * RESERVE ? -ENOEXEC : -ENOMEM;
         }
         const char *base = path;
-        for (const char *c = path; *c; c++)
-            if (*c == '/') base = c + 1;
+        for (const char *b = path; *b; b++)
+            if (*b == '/') base = b + 1;
         strlcpy(name, base, 16);
         *space = s, *start = (Frame){.rip = l.start, .cs = 0x23, .rflags = 0x202, .rsp = sp, .ss = 0x1b};
         return 0;
@@ -837,10 +872,10 @@ Proc *proc_spawn(const char *path, const char *const argv[], int cpu)
         for (const char *c = path; *c; c++) bare &= *c != '/';
         ksnprintf(full, PATH_MAX, "%s%s", bare ? "/bin/" : "", path);
         p->pid = p->pgid = p->sid = atomic_fetch_add(&next_pid, 1), p->umask = 022;
-        p->cwd = fs_root(), p->root = fs_root(), p->born = now_ns();
+        p->cwd = fs_root(), p->root = fs_root(), p->born = now_ns(), cred_root(&p->cred);
         for (int i = 0; i < 16; i++) p->lim[i][0] = p->lim[i][1] = ~0ull;
         p->lim[3][0] = STACK_MAX, p->lim[4][0] = 0 /* core files */, p->lim[7][0] = 1024, p->lim[7][1] = FD_MAX;
-        ok = (p->files = files_new()) && !image(p, full, &a, &p->space, &start, p->name, &p->exe) && (t = user_thread(p, &start, p->name, cpu));
+        ok = (p->files = files_new()) && !image(p, full, &a, &p->space, &start, p->name, &p->exe, &p->cred) && (t = user_thread(p, &start, p->name, cpu));
         if (!ok) {
             if (p->space) space_put(p->space);
             if (p->files) files_put(p->files);
@@ -882,7 +917,7 @@ long proc_clone(Frame *f, uint64_t flags, uint64_t stack, uint64_t ptid, uint64_
         if (!(c = kzalloc(sizeof *c))) return -ENOMEM;
         c->born = now_ns(), c->adj = p->adj, memcpy(c->lim, p->lim, sizeof c->lim);
         c->pid = id, c->pgid = p->pgid, c->sid = p->sid, c->umask = p->umask, c->parent = p;
-        memcpy(c->name, p->name, sizeof c->name);
+        memcpy(c->name, p->name, sizeof c->name), c->cred = cred_of(p);
         if (flags & VM)
             atomic_fetch_add(&p->space->refs, 1), c->space = p->space;
         else {
@@ -896,7 +931,7 @@ long proc_clone(Frame *f, uint64_t flags, uint64_t stack, uint64_t ptid, uint64_
         if (!n) {
             if (c->files) files_put(c->files);
             if (c->space) space_put(c->space);
-            kfree(c);
+            cred_put(&c->cred), kfree(c);
             return -ENOMEM;
         }
         fl = spin_lock(&p->sig), c->cwd = node_ref(p->cwd), c->root = node_ref(p->root), spin_unlock(&p->sig, fl);
@@ -961,10 +996,11 @@ long proc_exec(Frame *f, uint64_t upath, uint64_t uargv, uint64_t uenvp)
     Args a = {.buf = kmalloc(ARG_MAX), .cap = ARG_MAX};
     Space *s = nullptr, *old = p->space;
     Frame start;
+    Cred cred = p->cred;
     long r = path && a.buf ? copy_str(path, upath, PATH_MAX) : -ENOMEM;
     if (r >= 0) r = args_in(&a, uargv, &a.argc);
     if (!r) r = args_in(&a, uenvp, &a.envc);
-    if (!r) r = image(p, path, &a, &s, &start, name, &exe);
+    if (!r) r = image(p, path, &a, &s, &start, name, &exe, &cred);
     kfree(path), kfree(a.buf);
     if (r) return r;
     /* From here there is no old program to return an error to. Its other threads go first. */
@@ -981,7 +1017,8 @@ long proc_exec(Frame *f, uint64_t upath, uint64_t uargv, uint64_t uenvp)
     alarm_cancel(p, false);
     char *was = p->exe;
     fl = spin_lock(&p->sig); /* (others look: proc_part) */
-    p->space = s, p->exe = exe, p->pdeath = 0;
+    p->space = s, p->exe = exe, cred.groups = p->cred.groups, p->cred = cred;
+    if (cred.raised) p->pdeath = 0;
     user_root_set(s->root);
     memset(t->xsave, 0, xsave_size), *(uint32_t *)((char *)t->xsave + 24) = 0x1f80; /* registers as a new program finds them */
     xrstor(t->xsave), this_cpu()->fpu = t;

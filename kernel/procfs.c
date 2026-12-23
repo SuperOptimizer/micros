@@ -238,12 +238,17 @@ static void pid_status(Text *x, const ProcInfo *i)
     uint64_t there, all = count(i->pid, &there) * PAGE / KiB;
     there = there * PAGE / KiB;
     say(x, "Name:\t%s\nUmask:\t%04o\nState:\t%c (%s)\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\n", i->name, i->umask, i->state,
-        i->state == 'R' ? "running" : i->state == 'S' ? "sleeping" : "zombie", i->pid, i->tid, i->ppid);
-    say(x, "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nFDSize:\t64\nGroups:\t0 \n");
+        i->state == 'R' ? "running" : i->state == 'S' ? "sleeping" : i->state == 'T' ? "stopped" : "zombie", i->pid, i->tid, i->ppid);
+    Cred c = {0};
+    proc_cred(i->pid, &c);
+    say(x, "Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nFDSize:\t64\nGroups:\t", c.uid, c.euid, c.suid, c.fsuid, c.gid, c.egid, c.sgid, c.fsgid);
+    for (uint32_t k = 0; c.groups && k < c.groups->n; k++) say(x, "%u ", c.groups->id[k]);
+    say(x, "\n");
     if (i->state != 'Z') say(x, "VmPeak:\t%8lu kB\nVmSize:\t%8lu kB\nVmLck:\t%8u kB\nVmHWM:\t%8lu kB\nVmRSS:\t%8lu kB\nVmSwap:\t%8u kB\n", all, all, 0, there, there, 0);
     say(x, "Threads:\t%d\nSigQ:\t0/0\nSigPnd:\t%016lx\nShdPnd:\t%016lx\nSigBlk:\t%016lx\nSigIgn:\t%016lx\nSigCgt:\t%016lx\n", i->nthreads, i->mine, i->pending, i->blocked, i->ignored, i->caught);
-    say(x, "CapInh:\t%016lx\nCapPrm:\t%016lx\nCapEff:\t%016lx\nCapBnd:\t%016lx\nCapAmb:\t%016lx\n", 0ul, ALL_CAPS, ALL_CAPS, ALL_CAPS, 0ul);
-    say(x, "NoNewPrivs:\t0\nSeccomp:\t0\nCpus_allowed:\t%lx\nCpus_allowed_list:\t0-%d\n", ncpu < 64 ? (1ul << ncpu) - 1 : ~0ul, ncpu - 1);
+    say(x, "CapInh:\t%016lx\nCapPrm:\t%016lx\nCapEff:\t%016lx\nCapBnd:\t%016lx\nCapAmb:\t%016lx\n", c.inh, c.perm, c.eff, c.bound, c.amb);
+    say(x, "NoNewPrivs:\t%d\nSeccomp:\t0\nCpus_allowed:\t%lx\nCpus_allowed_list:\t0-%d\n", c.no_new, ncpu < 64 ? (1ul << ncpu) - 1 : ~0ul, ncpu - 1);
+    cred_put(&c);
 }
 static void limits(Text *x, int pid)
 {
@@ -317,6 +322,7 @@ long proc_write(const Node *n, const char *t) /* what may be told to a file here
     if (*t == '-') sign = -1, t++;
     if (*t < '0' || *t > '9') return -EINVAL;
     while (*t >= '0' && *t <= '9' && v < 10000) v = v * 10 + *t++ - '0';
+    if (sign < 0 && !can(CAP_SYS_RESOURCE)) return -EACCES;
     return v > 1000 ? -EINVAL : proc_adj(n->pid, sign * v);
 }
 
@@ -326,7 +332,7 @@ static Node *put(Node *dir, const char *name, uint32_t mode, int made, int pid, 
 {
     Node *n = node_new(mode, nullptr);
     Ent *e = n ? ent_new(name, strlen(name)) : nullptr;
-    if (e) n->made = (uint8_t)made, n->pid = pid, n->rdev = rdev, ent_attach(dir, e, n);
+    if (e) n->made = (uint8_t)made, n->pid = pid, n->rdev = rdev, n->uid = n->gid = 0, ent_attach(dir, e, n);
     if (n) node_put(n); /* the name's reference keeps it */
     return e ? n : nullptr;
 }

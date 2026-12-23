@@ -200,7 +200,10 @@ five of microbuild's tests fail on both systems for want of it.
 
 **Ubuntu's programs** run as they are: the kernel starts a program's dynamic linker, and that maps the libraries. With the `/usr` of
 Ubuntu 24.04's base system on a volume and links to it in `/`, its bash, coreutils, perl, tar, find, dpkg and apt do much of what they do on Linux. `ps`, `top`,
-`free` and process substitution work. What they miss first: users other than root, file attributes with names.
+`free` and process substitution work. So do users and groups:
+`useradd`, `su`, `dpkg -i` and `apt install` from a local archive say what they say on Linux. A process has user and group ids, capabilities and
+securebits; files have owners, on volumes too (`tools/mfs.py put --owners` keeps those of the files it puts there); programs with the setuid bit run as
+their owner. What is missing: attributes of files with names (so also capabilities of programs), access lists, namespaces, `inotify`.
 
 `bench` (`tests/glibc/bench.c`, in the initrd) says what the kernel's everyday work costs, and runs on Linux as well. Under the same QEMU without KVM, against
 Linux 6.8, mapping and touching memory, `mprotect`, threads, files, exec and loopback TCP take a tenth to a half of its time, fork about half, a wake across a pipe
@@ -241,7 +244,7 @@ addresses into source lines, with the same build). A short press of the power bu
 it down does so regardless.
 
 What it does to the machine: nothing that lasts. It writes to no disk that has not been given to it (see below; the
-tests only read one that is not their own image), unless a program there is told to: there is one user, and who writes to `/dev/nvme0n1`
+tests only read one that is not their own image), unless a program there is told to: root, who writes to `/dev/nvme0n1`,
 writes to the disk. It sets no firmware variable and leaves the firmware's settings alone; it does reset each NVMe controller,
 as any system does when it starts. With the stick out, the machine starts what it started before.
 
@@ -374,6 +377,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/local.c       sockets within the machine
     kernel/proc.c        processes and their threads: clone, exec, exit and wait; image.c: executables, and what of them is shared;
                          sys.c: system calls, and memory's; procfs.c: what is in /proc
+    kernel/cred.c        users, groups and capabilities: who may do what
     kernel/sig.c         signals and alarms; futex.c: what the C library's locks sleep on
     kernel/fs.c          the file tree, descriptors, pipes and the file system calls; initrd.c: the archive it starts as
     kernel/mfs.c         volumes: the log, free blocks, mounting; cache.c: files' contents on them; part.c: disks and partitions, also as files in /dev

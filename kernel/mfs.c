@@ -342,8 +342,9 @@ static MfsRec *record(Vol *v, int type, uint32_t arg, uint64_t ino, size_t size)
 }
 void log_inode(Node *n)
 {
-    MfsRec *r = record(n->vol, MFS_INODE, n->mode, n->ino, offsetof(MfsRec, u) + sizeof r->u.inode);
-    if (r) r->u.inode.size = TYPE(n) == S_IFREG ? n->dsize : 0, r->u.inode.mtime = n->mtime;
+    MfsRec *r = record(n->vol, MFS_INODE, n->mode, n->ino, n->uid || n->gid ? offsetof(MfsRec, u) + sizeof r->u.inode : offsetof(MfsRec, u.inode.uid));
+    if (r) r->u.inode.size = TYPE(n) == S_IFREG ? n->dsize : TYPE(n) == S_IFCHR || TYPE(n) == S_IFBLK ? n->rdev : 0, r->u.inode.mtime = n->mtime;
+    if (r && (n->uid || n->gid)) r->u.inode.uid = n->uid, r->u.inode.gid = n->gid;
 }
 static void log_map(Node *n, const Ext *e)
 {
@@ -627,10 +628,12 @@ static const char *apply(Load *l, const uint8_t *p, size_t len) /* null, or what
         char *s;
         switch (r->type) {
         case MFS_INODE:
-            if (room < sizeof r->u.inode || !r->ino) return "a short record";
+            if (room < 16 || !r->ino) return "a short record";
             if (!n && !(n = ino_new(l, r->ino, r->arg))) return "no memory";
             if (TYPE(n) != (r->arg & S_IFMT)) return "a file that turned into something else";
             n->mode = r->arg, n->mtime = r->u.inode.mtime;
+            n->uid = room < sizeof r->u.inode ? 0 : r->u.inode.uid, n->gid = room < sizeof r->u.inode ? 0 : r->u.inode.gid;
+            if (TYPE(n) == S_IFCHR || TYPE(n) == S_IFBLK) n->rdev = r->u.inode.size;
             if (TYPE(n) == S_IFREG) n->size = n->dsize = r->u.inode.size;
             break;
         case MFS_MAP: /* (one that is not known was open and without a name when the log was made) */

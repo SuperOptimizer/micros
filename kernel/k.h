@@ -187,6 +187,7 @@ uint64_t pmm_top(void); /* all of it is below */
 #define PTE_COMMON 0x400ull        /* memory that processes share, to write to as well (MAP_SHARED): fork maps it again, and the last to have it frees it */
 #define PTE_DEVICE 0x800ull        /* a device's registers or memory (always with PTE_SHARED): a child does not get it */
 #define PTE_PROMISE (1ull << 52)   /* not present: memory that is there as soon as it is touched, with the entry's U, W and NX */
+#define PTE_LOOK (1ull << 53)      /* a page of a file that the process may only read: mprotect does not let it write there either */
 #define PTE_NX   (1ull << 63)
 #define PTE_ADDR 0x000ffffffffff000ull
 #define PTE_WC   PTE_PWT           /* PAT entry 1, write-combining (cpu.c) */
@@ -211,6 +212,7 @@ int uvm_touch(uint64_t root, uint64_t va, uint64_t want, bool run); /* what is p
 int uvm_populate(uint64_t root, uint64_t va, uint64_t len); /* all that is promised in there; 0 or -1 */
 void uvm_free(uint64_t root, uint64_t va, uint64_t len);
 int uvm_protect(uint64_t root, uint64_t va, uint64_t len, uint64_t flags); /* shared pages that are to be written become the process's own: 0, or -1 without memory for that */
+bool uvm_looks(uint64_t root, uint64_t va, uint64_t len); /* there is some of PTE_LOOK */
 void uvm_forget(uint64_t root, uint64_t va, uint64_t len); /* the process's own pages are given back, and zeroes promised in their place */
 int uvm_write(uint64_t root, uint64_t va, const void *src, uint64_t n); /* into a space that need not be the current one */
 uint64_t uvm_resolve(uint64_t root, uint64_t va);
@@ -351,6 +353,7 @@ struct Thread {
     uint64_t sigmask, sigpending, sigsaved; /* blocked; sent to this thread; the mask to go back to after sigsuspend and its like */
     bool restore_mask;
     bool kbuf;         /* what it now hands to a file's read or write is the kernel's own memory */
+    bool as_real;      /* access: what the real user may is asked for */
     uint32_t walk_how; /* openat2: what the way to the file may not be (fs.c, walk) */
     SigInfo fault; /* what goes with the signal an instruction of its own raised */
     uint64_t alt_sp, alt_size; /* sigaltstack */
@@ -688,12 +691,27 @@ typedef struct Space_ { /* an address space and what is where in it: shared by a
     Image *image[2];    /* the pages it shares with others that run the same program, and the same dynamic linker, or null */
     RwLock lent;        /* held for reading while a disk writes straight into its pages or reads from them: none is given back meanwhile (after `lock`, and after a file's) */
     bool upfront; /* memory is there when it is mapped (mlockall) */
+    bool looks;   /* some of it is PTE_LOOK, or was */
 } Space;
 typedef struct { /* what a process does about a signal: sigaction(2)'s structure, as the kernel gets it */
     uint64_t handler, flags, restorer, mask;
 } SigAct;
+typedef struct { /* supplementary groups, in order; never changed */
+    atomic_int refs;
+    uint32_t n, id[];
+} Groups;
+typedef struct { /* who a process is and what it may do (cred.c) */
+    uint32_t uid, euid, suid, fsuid, gid, egid, sgid, fsgid;
+    uint64_t eff, perm, inh, bound, amb; /* capabilities */
+    uint8_t secure; /* its securebits */
+    bool no_new;    /* no program it starts gives it more */
+    bool hidden;    /* it had other rights before, or its program is not for all to read: only root looks into it */
+    bool raised;    /* its program has given it rights that whoever started it need not have */
+    Groups *groups; /* or null: none */
+} Cred;
 struct Proc {
     int pid, pgid, sid;
+    Cred cred; /* (sig) */
     char name[16];
     Space *space;
     Files *files;
@@ -758,7 +776,24 @@ long proc_getsid(Proc *p, int pid);
 long proc_group_in(int pgid, int sid); /* 0: there is such a group in that session */
 bool proc_orphans(int pgid); /* nobody in the group has a parent who could continue it: outside of it, in the same session */ /* getpgid, or with set >= 0 setpgid, of p itself (pid 0) or one of its children */
 int proc_ppid(Proc *p);
+/* cred.c */
 #define ALL_CAPS ((1ul << 41) - 1)
+enum { CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CAP_KILL, CAP_SETGID, CAP_SETUID, CAP_SETPCAP, CAP_NET_BIND_SERVICE = 10, CAP_SYS_CHROOT = 18, CAP_SYS_PTRACE,
+       CAP_SYS_ADMIN = 21, CAP_SYS_NICE = 23, CAP_SYS_RESOURCE, CAP_MKNOD = 27 };
+bool can(int cap); /* the running thread; the kernel may everything */
+uint32_t my_uid(void); /* as whom it uses files */
+bool in_group(uint32_t gid);
+void cred_root(Cred *c);
+Cred cred_of(Proc *p); /* a copy, for cred_put */
+void cred_put(Cred *c);
+bool cred_exec(Cred *c, const Node *n);
+bool cred_sees(const Proc *p);
+bool cred_signals(const Proc *from, const Proc *to, int sig);
+long cred_prctl(Proc *p, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e);
+long cred_syscall(Proc *p, uint64_t nr, const uint64_t a[6]);
+bool proc_cred(int pid, Cred *c); /* cred_of another; false: it is no more */
+bool proc_sees(int pid); /* the running thread may look into it */
+void proc_owner(int pid, bool always, uint32_t *uid, uint32_t *gid); /* whose its files in /proc are; always: hidden or not */
 typedef struct { /* what /proc tells of one, or of its thread `tid` */
     int pid, tid, ppid, pgid, sid, nthreads, nice, adj, tty, fg;
     char state, name[16];
@@ -776,7 +811,7 @@ int proc_last(void);                           /* the last number given out */
 bool proc_limits(int pid, uint64_t v[16][2]);
 long proc_adj(int pid, int v);
 long proc_rename(int pid, int tid, const char *name);
-long proc_prctl(Proc *p, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
+long proc_prctl(Proc *p, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e);
 long proc_waitid(Proc *p, int which, long id, uint64_t uinfo, uint64_t options, uint64_t rusage);
 int pidfd_pid(File *f); /* or -1 */
 long space_read(Space *s, uint64_t va, void *buf, uint64_t n); /* what is in another's memory: 0 or -EFAULT */

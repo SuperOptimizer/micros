@@ -32,6 +32,7 @@ typedef struct Pair { /* a connection */
     int ends;    /* that are open */
     Way way[2];  /* what end i has written */
     int pid[2];
+    uint32_t who[2][2]; /* and the user and group */
     Name name[2];
     struct Pair *next; /* waiting to be accepted (names) */
 } Pair;
@@ -45,6 +46,7 @@ typedef struct Local { /* a socket */
     /* one that listens (names): */
     bool listens;
     int pid;
+    uint32_t who[2];
     uint32_t backlog, npending;
     Pair *pending, **last;
     WaitQ come, room;
@@ -292,6 +294,7 @@ long local_pair(Proc *p, uint64_t type, uint64_t ufds)
         return -ENOMEM;
     }
     pair->pid[0] = pair->pid[1] = p->pid;
+    for (int i = 0; i < 2; i++) pair->who[i][0] = p->cred.euid, pair->who[i][1] = p->cred.egid;
     return fd_install2(p, f, type & O_CLOEXEC, ufds);
 }
 
@@ -333,7 +336,7 @@ static long local_listen(Proc *p, Local *s, int backlog)
 {
     uint64_t fl = spin_lock(&names);
     long r = !s->node || atomic_load(&s->pair) ? -EINVAL : 0;
-    if (!r) s->listens = true, s->pid = p->pid, s->backlog = (uint32_t)MAX(MIN(backlog, 4096), 0), wq_wake(&s->room, ALL);
+    if (!r) s->listens = true, s->pid = p->pid, s->who[0] = p->cred.euid, s->who[1] = p->cred.egid, s->backlog = (uint32_t)MAX(MIN(backlog, 4096), 0), wq_wake(&s->room, ALL);
     spin_unlock(&names, fl);
     return r;
 }
@@ -362,6 +365,7 @@ static long local_connect(Proc *p, File *f, uint64_t uaddr, uint64_t len)
         }
     }
     if (!r) {
+        pair->who[0][0] = p->cred.euid, pair->who[0][1] = p->cred.egid, memcpy(pair->who[1], l->who, sizeof l->who);
         pair->pid[0] = p->pid, pair->pid[1] = l->pid, pair->name[0] = s->name, pair->name[1] = l->name;
         atomic_store(&s->pair, pair); /* what it writes from now on waits there */
         *l->last = pair, l->last = &pair->next, l->npending++;
@@ -490,7 +494,7 @@ static long local_option(Local *s, bool set, uint64_t level, uint64_t name, uint
     if (set) return 0; /* as for the other kinds of socket */
     if (copy_in(&len, ulen, 4)) return -EFAULT;
     if (t) v[0] = *t / 1000000000, v[1] = *t % 1000000000 / 1000;
-    if (level == SOL_SOCKET && name == PEERCRED) v[0] = p ? (uint32_t)p->pid[!s->side] : 0, v[1] = 0, n = 12; /* everybody is user 0 */
+    if (level == SOL_SOCKET && name == PEERCRED) v[0] = p ? (uint32_t)p->pid[!s->side] | (uint64_t)p->who[!s->side][0] << 32 : 0, v[1] = p ? p->who[!s->side][1] : 0, n = 12;
     if (level == SOL_SOCKET && name == PEERCRED && !p) v[0] = 0xffffffff00000000, v[1] = 0xffffffff;
     if (level == SOL_SOCKET && name == TYPE_) v[0] = (uint32_t)s->type;
     if (level == SOL_SOCKET && name == ACCEPTCONN) v[0] = s->listens;

@@ -141,6 +141,13 @@ static void raw(void)
     FAILS(ftruncate(fd, 0), EINVAL);
     CHECK(!close(fd));
 }
+static long blocks_of(const char *part) /* of 512 bytes; -1: there is no such file */
+{
+    int fd = open(part, O_RDONLY);
+    long n = fd < 0 ? -1 : (long)(lseek(fd, 0, SEEK_END) / 512);
+    if (fd >= 0) close(fd);
+    return n;
+}
 static void others(void) /* what is refused, and mounting over a directory */
 {
     struct stat st, was;
@@ -158,7 +165,9 @@ static void others(void) /* what is refused, and mounting over a directory */
     FAILS(mount(dev, "/tmp/m/under", "mfs", 0, 0), ENOTDIR);
     FAILS(mount(dev, "/tmp/none", "mfs", 0, 0), ENOENT);
     FAILS(mount(dev, "/", "mfs", 0, 0), EBUSY);
-    FAILS(mknod("/tmp/b", S_IFBLK | 0600, was.st_dev), EPERM);
+    struct stat it;
+    CHECK(!stat(dev, &it) && !mknod("/tmp/b", S_IFBLK | 0600, it.st_rdev) && blocks_of("/tmp/b") == blocks_of(dev) && !unlink("/tmp/b")); /* the same disk by another name; */
+    CHECK(!mknod("/tmp/b", S_IFBLK | 0600, 0x763) && !unlink("/tmp/b")); /* and one that there is not */
     CHECK(!mount(dev, "/tmp/m", "mfs", 0, 0) && !stat("/tmp/m", &st) && st.st_dev != was.st_dev && !statfs("/tmp/m", &fs) && fs.f_blocks == 96 * 256);
     FAILS(stat("/tmp/m/under", &st), ENOENT);
     CHECK(!stat("/tmp/m/..", &st) && !stat("/tmp", &was) && st.st_ino == was.st_ino && st.st_dev == was.st_dev);
@@ -186,13 +195,6 @@ static void others(void) /* what is refused, and mounting over a directory */
 
 enum { REREAD = 0x125f, HEADS = 34 * 512, TAILS = 33 * 512, DISK = 96 << 20 };
 static char first[HEADS], final[TAILS]; /* a table as vol left it, for tests/run.sh to have looked at from Linux */
-static long blocks_of(const char *part) /* of 512 bytes; -1: there is no such file */
-{
-    int fd = open(part, O_RDONLY);
-    long n = fd < 0 ? -1 : (long)(lseek(fd, 0, SEEK_END) / 512);
-    if (fd >= 0) close(fd);
-    return n;
-}
 static int spoil(off_t at, size_t n) /* noise there */
 {
     char b[512];

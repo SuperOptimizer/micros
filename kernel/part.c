@@ -241,6 +241,7 @@ long blk_open(File *f)
         return -EBUSY;
     }
     f->priv = b;
+    f->node->size = b->nblocks * b->block_size; /* (mknod did not know) */
     return 0;
 }
 long blk_sync(const Node *n)

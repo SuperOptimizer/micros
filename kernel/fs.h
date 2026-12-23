@@ -20,6 +20,7 @@ typedef struct {
     uint64_t at, disk, count; /* `count` blocks of the file from block `at` on are at `disk` */
 } Ext;
 struct Node {
+    uint32_t uid, gid;    /* whose it is (of a process's in /proc: node_owner) */
     uint32_t mode, nlink; /* stat(2)'s; a directory's nlink is 0 once it has been removed */
     uint64_t ino, size, mtime, rdev;
     atomic_int refs; /* names in the tree, open files, working directories */
@@ -52,6 +53,11 @@ struct Node {
     uint32_t dirty, ndirty;  /* cache.c: its pages that the disk does not have yet */
     Node *dnext, *dprev;
 };
+
+/* cred.c: may the running thread? */
+long node_may(const Node *n, uint32_t want); /* 4 read, 2 write, 1 run it or go through it: 0 or -EACCES */
+bool node_mine(const Node *n);
+void node_owner(const Node *n, uint32_t *uid, uint32_t *gid);
 
 /* fs.c */
 extern Mutex tree; /* every directory's entries, and nlink and parent of every node */

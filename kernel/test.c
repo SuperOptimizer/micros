@@ -396,6 +396,7 @@ static void test_user(void)
         CHECK(run("memory", "all") == 0); /* mremap */
         CHECK(run("world", "all") == 0); /* /proc, timers, orphans, limits */
         CHECK(run("pty", "all") == 0);   /* pseudo-terminals, job control */
+        CHECK(run("users", "all") == 0); /* who may do what */
         thread_sleep(50000000);          /* the kernel buries the last orphan */
         nprocs += 10 + (int)countof(faults) + N;
         uint64_t now = pmm_free_bytes();

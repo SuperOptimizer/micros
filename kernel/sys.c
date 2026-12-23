@@ -122,6 +122,7 @@ static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64
     if (!(flags & ANON)) {
         if (off & (PAGE - 1)) return -EINVAL;
         if (!(file = fd_get(p, fd))) return -EBADF;
+        if ((file->flags & 3) == 1) return file_put(file), -EACCES; /* what is not to be read */
         if (file->ops->map) {
             long e = (flags & 3) != SHARED || (prot & 4) || !(prot & 3) ? -EINVAL : file->ops->map(file, off, len, prot & 2, &pa);
             if (!e && !(dm = kmalloc(sizeof *dm))) e = -ENOMEM;
@@ -161,7 +162,9 @@ static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64
         if (uvm_device(s->root, addr, pa, len, prot_flags(prot) | (dm->f->ops->combine ? PTE_WC : PTE_UC))) give_back(s, addr, len), forget(s, addr, addr + len), r = -ENOMEM;
     } else
         kfree(dm);
-    if (!r && shares && (r = node_map(file, s->root, addr, len, off, prot_flags(prot)))) give_back(s, addr, len), forget(s, addr, addr + len);
+    bool look = shares && (file->flags & 3) != 2;
+    if (look) s->looks = true;
+    if (!r && shares && (r = node_map(file, s->root, addr, len, off, prot_flags(prot) | (look ? PTE_LOOK : 0)))) give_back(s, addr, len), forget(s, addr, addr + len);
     if (!r && mem) {
         if ((file ? uvm_alloc(s->root, addr, len, prot_flags(prot | 3)) : memory(s, addr, len, prot_flags(prot) | common)) || (file && file->ops->read(file, addr, len, off) < 0)) {
             give_back(s, addr, len);
@@ -193,6 +196,7 @@ static long sys_mprotect(Space *s, uint64_t addr, uint64_t len, uint64_t prot)
     long r = 0;
     mutex_lock(&s->lock);
     if (devs_in(s, addr, addr + len, false)) return mutex_unlock(&s->lock), -EINVAL;
+    if ((prot & 2) && s->looks && uvm_looks(s->root, addr, len)) return mutex_unlock(&s->lock), -EACCES;
     if (prot & 7) /* what mmap reserved without access gets its memory now that it can be touched */
         for (Vma *v = s->vmas; v && v->end > addr && !r; v = v->next) {
             uint64_t a = MAX(v->start, addr), b = MIN(v->end, addr + len);
@@ -418,6 +422,7 @@ static long sys_uname(uint64_t buf)
 }
 static long sys_sethostname(uint64_t from, uint64_t n)
 {
+    if (!can(CAP_SYS_ADMIN)) return -EPERM;
     char s[65] = "";
     if (n > 64) return -EINVAL;
     if (copy_in(s, from, n)) return -EFAULT;
@@ -447,11 +452,13 @@ static long sys_rlimit(Proc *p, uint64_t what, uint64_t new, uint64_t old)
     if (new && copy_in(v, new, 16)) return -EFAULT;
     if (new && v[0] > v[1]) return -EINVAL;
     if (new && what == 7 && v[1] > FD_MAX) return -EPERM;
+    bool more = can(CAP_SYS_RESOURCE);
     f = spin_lock(&p->sig);
     memcpy(was, p->lim[what], 16);
-    if (new) memcpy(p->lim[what], v, 16);
+    more |= !new || v[1] <= was[1];
+    if (new && more) memcpy(p->lim[what], v, 16);
     spin_unlock(&p->sig, f);
-    return old ? copy_out(old, was, 16) : 0;
+    return !more ? -EPERM : old ? copy_out(old, was, 16) : 0;
 }
 static long sys_sysinfo(uint64_t buf)
 {
@@ -566,13 +573,13 @@ static void call(Frame *f)
     case 98: r = sys_rusage(t, p, (int)a, b); break;                           /* getrusage */
     case 99: r = sys_sysinfo(a); break;
     case 100: r = sys_times(p, a); break;                                      /* times */
-    case 102: case 104: case 107: case 108: r = 0; break;                      /* getuid, getgid, geteuid, getegid: one user */
-    case 105: case 106: case 113: case 114: case 116: case 117: case 119: r = 0; break; /* set*id, setgroups */
+    case 102: case 104: case 105: case 106: case 107: case 108: case 113: case 114: case 115: case 116: case 117: case 118: case 119: case 120: case 122: case 123: case 125: case 126:
+        r = cred_syscall(p, nr, arg);                                          /* users, groups and capabilities */
+        break;
     case 109: r = proc_pgid(p, (int)a, (int)b); break;                         /* setpgid */
     case 110: r = proc_ppid(p); break;                                         /* getppid */
     case 111: r = p->pgid; break;                                              /* getpgrp */
     case 112: r = proc_setsid(p); break;                          /* setsid */
-    case 115: r = 0; break;                                                    /* getgroups: none */
     case 121: r = proc_pgid(p, (int)a, -1); break;                             /* getpgid */
     case 124: r = proc_getsid(p, (int)a); break;                                              /* getsid */
     case 135: r = a == 0xffffffff || !(a & 0xff) ? 0 : -EINVAL; break;          /* personality: Linux's, whatever is asked beside that */
@@ -581,7 +588,7 @@ static void call(Frame *f)
     case 144: r = b == 0 || b == 3 || b == 5 ? 0 : -EPERM; break;              /* sched_setscheduler: OTHER, BATCH, IDLE */
     case 145: r = 0; break;                                                    /* sched_getscheduler */
     case 146: case 147: r = a == 1 || a == 2 ? (nr == 146 ? 99 : 1) : a <= 5 ? 0 : -EINVAL; break; /* sched_get_priority_max, _min */
-    case 157: r = proc_prctl(p, a, b, c, d); break;
+    case 157: r = proc_prctl(p, a, b, c, d, arg[4]); break;
     case 153: r = 0; break;                                                    /* vhangup: getty then opens it anew anyway */
     case 170: r = sys_sethostname(a, b); break;
     case 171: r = b > 64 ? -EINVAL : 0; break;                                  /* setdomainname */
@@ -618,7 +625,7 @@ static void call(Frame *f)
     default:
         if (fs_syscall(p, nr, arg, &r) || sock_syscall(p, nr, arg, &r) || epoll_syscall(p, nr, arg, &r)) break;
         /* said once a call: what a program wanted that is not here. Not for the two every program tries and none needs. */
-        if (nr != 334 /* rseq */ && nr != 435 /* clone3: the C library falls back to clone */ &&
+        if (nr != 334 /* rseq */ && nr != 250 /* keyctl */ && nr != 435 /* clone3: the C library falls back to clone */ &&
             !(atomic_fetch_or(&warned[nr >> 6 & 7], 1ul << (nr & 63)) >> (nr & 63) & 1))
             kprintf("proc %d (%s): system call %lu is not here\n", p->pid, p->name, nr);
         r = -ENOSYS;
