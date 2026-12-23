@@ -195,30 +195,25 @@ static Node *kwalk(const char *path, long *err)
     mutex_unlock(&tree);
     return n;
 }
-/* The same for a path in a process's memory, relative to its working directory or to an open one. */
+/* The same for a path of a process's, relative to its working directory or to an open one; and for one in its memory. */
+static Node *resolve_here(Proc *p, uint64_t dirfd, const char *path, bool follow, char *leaf, long *err)
+{
+    File *f = *path == '/' || (int)dirfd == AT_FDCWD ? nullptr : fd_get(p, dirfd);
+    Node *at = *path == '/' || (int)dirfd == AT_FDCWD ? proc_cwd(p) : f && f->node ? node_ref(f->node) : nullptr;
+    if (f) file_put(f);
+    if (!at) return *err = -EBADF, nullptr;
+    mutex_lock(&tree);
+    Node *n = walk(at, path, follow, leaf, err);
+    mutex_unlock(&tree);
+    node_put(at);
+    return n;
+}
 static Node *resolve(Proc *p, uint64_t dirfd, uint64_t upath, bool follow, char *leaf, long *err)
 {
     char *path = kmalloc(PATH_MAX);
-    Node *n = nullptr, *at = nullptr;
-    if (!path) {
-        *err = -ENOMEM;
-        return nullptr;
-    }
-    if ((*err = copy_str(path, upath, PATH_MAX)) >= 0) {
-        File *f = *path == '/' || (int)dirfd == AT_FDCWD ? nullptr : fd_get(p, dirfd);
-        if (*path == '/' || (int)dirfd == AT_FDCWD)
-            at = proc_cwd(p);
-        else if (f && f->node)
-            at = node_ref(f->node);
-        if (f) file_put(f);
-        *err = at ? 0 : -EBADF;
-    }
-    if (at) {
-        mutex_lock(&tree);
-        n = walk(at, path, follow, leaf, err);
-        mutex_unlock(&tree);
-        node_put(at);
-    }
+    Node *n = nullptr;
+    *err = path ? copy_str(path, upath, PATH_MAX) : -ENOMEM;
+    if (*err >= 0) *err = 0, n = resolve_here(p, dirfd, path, follow, leaf, err);
     kfree(path);
     return n;
 }
@@ -696,6 +691,16 @@ static long fd_close(Files *fs, uint64_t fd)
     if (f) file_put(f);
     return f ? 0 : -EBADF;
 }
+void fd_drop(Proc *p, uint64_t fd) { fd_close(p->files, fd); }
+long fd_install2(Proc *p, File *f[2], bool cloexec, uint64_t ufds)
+{
+    long a = fd_install(p, f[0], cloexec), b = a < 0 ? a : fd_install(p, f[1], cloexec);
+    int fds[2] = {(int)a, (int)b};
+    if (b >= 0 && !copy_out(ufds, fds, sizeof fds)) return 0;
+    a < 0 ? file_put(f[0]) : fd_drop(p, (uint64_t)a);
+    b < 0 ? file_put(f[1]) : fd_drop(p, (uint64_t)b);
+    return b < 0 ? b : -EFAULT;
+}
 Files *files_new(void)
 {
     long err;
@@ -750,7 +755,7 @@ static long open_node(Proc *p, Node *n /* its reference is taken */, uint64_t fl
     for (unsigned i = 0; TYPE(n) == S_IFCHR && i < countof(devs); i++)
         if (devs[i].rdev == n->rdev) ops = devs[i].ops;
     if (TYPE(n) == S_IFCHR && n->rdev >> 8 == VFIO_GROUP_MAJOR) ops = &vfio_group_ops;
-    long r = TYPE(n) == S_IFLNK ? -ELOOP : (flags & O_DIRECTORY) && TYPE(n) != S_IFDIR ? -ENOTDIR : TYPE(n) == S_IFDIR && acc ? -EISDIR : !ops ? -ENODEV : 0;
+    long r = TYPE(n) == S_IFLNK ? -ELOOP : (flags & O_DIRECTORY) && TYPE(n) != S_IFDIR ? -ENOTDIR : TYPE(n) == S_IFDIR && acc ? -EISDIR : TYPE(n) == S_IFSOCK ? -ENXIO : !ops ? -ENODEV : 0;
     if (!r && TYPE(n) == S_IFREG && (flags & O_TRUNC) && acc) r = node_truncate(n, 0);
     File *f = r ? nullptr : file_new(ops, (uint32_t)flags & ~(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC), n);
     if (!f) {
@@ -870,7 +875,7 @@ static void stat_node(Stat *s, Node *n)
 }
 static long stat_out(uint64_t ust, Node *n, File *f)
 {
-    Stat s = {.dev = 2, .ino = (uint64_t)f >> 6, .nlink = 1, .mode = S_IFIFO | 0600, .blksize = PAGE};
+    Stat s = {.dev = 2, .ino = (uint64_t)f >> 6, .nlink = 1, .mode = f && sock_is(f) ? S_IFSOCK | 0777 : S_IFIFO | 0600, .blksize = PAGE};
     if (n) stat_node(&s, n);
     return copy_out(ust, &s, sizeof s);
 }
@@ -979,12 +984,10 @@ static long sys_getdents(Proc *p, uint64_t fd, uint64_t ubuf, uint64_t cap)
 }
 
 /* A new name in the tree for a new directory, pipe or empty file, a symbolic link (target non-null) or an existing node (hard link). */
-static long sys_make(Proc *p, uint64_t dirfd, uint64_t upath, uint32_t mode, char *target, Node *existing)
+static long make_in(Node *dir /* its reference is taken */, const char *leaf, uint32_t mode, char *target, Node *existing, Node **made /* or null: with a reference */)
 {
-    char leaf[NAME_MAX + 1];
     long err;
-    Node *dir = resolve(p, dirfd, upath, true, leaf, &err), *n = nullptr;
-    if (!dir) return err;
+    Node *n = nullptr;
     mutex_lock(&tree);
     if (!leaf[0] || dots(leaf) || find(dir, leaf))
         err = -EEXIST;
@@ -1003,9 +1006,26 @@ static long sys_make(Proc *p, uint64_t dirfd, uint64_t upath, uint32_t mode, cha
         if (!link(dir, leaf, n)) n->link = nullptr, err = -ENOMEM;
     }
     mutex_unlock(&tree);
-    if (n) node_put(n);
+    if (made && !err) *made = n;
+    else if (n) node_put(n);
     node_put(dir);
     return err;
+}
+static long sys_make(Proc *p, uint64_t dirfd, uint64_t upath, uint32_t mode, char *target, Node *existing)
+{
+    char leaf[NAME_MAX + 1];
+    long err;
+    Node *dir = resolve(p, dirfd, upath, true, leaf, &err);
+    return dir ? make_in(dir, leaf, mode, target, existing, nullptr) : err;
+}
+long node_local(Proc *p, const char *path, bool make, Node **n)
+{
+    char leaf[NAME_MAX + 1];
+    long err = 0;
+    Node *at = resolve_here(p, (uint64_t)AT_FDCWD, path, true, make ? leaf : nullptr, &err);
+    if (!at) return err;
+    if (make) return make_in(at, leaf, S_IFSOCK | (0777 & ~p->umask), nullptr, nullptr, n);
+    return *n = at, 0;
 }
 static long sys_mknod(Proc *p, uint64_t dirfd, uint64_t upath, uint32_t mode) /* a pipe, or an empty file; there are no devices but /dev's */
 {
@@ -1192,13 +1212,7 @@ static long sys_pipe(Proc *p, uint64_t ufds, uint64_t flags)
     }
     pi->readers = pi->writers = pi->reads = pi->writes = 1;
     r->priv = w->priv = pi;
-    int fds[2];
-    long a = fd_put(p->files, r, 0, -1, flags & O_CLOEXEC), b = a < 0 ? a : fd_put(p->files, w, 0, -1, flags & O_CLOEXEC);
-    fds[0] = (int)a, fds[1] = (int)b;
-    if (b >= 0 && !copy_out(ufds, fds, sizeof fds)) return 0;
-    a < 0 ? file_put(r) : (void)fd_close(p->files, (uint64_t)a);
-    b < 0 ? file_put(w) : (void)fd_close(p->files, (uint64_t)b);
-    return b < 0 ? b : -EFAULT;
+    return fd_install2(p, (File *[2]){r, w}, flags & O_CLOEXEC, ufds);
 }
 static long sys_truncate(Proc *p, uint64_t fd, uint64_t upath, uint64_t size)
 {
@@ -1573,7 +1587,7 @@ void fs_init(void)
         if (devs[i].rdev != VFIO_RDEV) make(dev, devs[i].name, S_IFCHR | 0666)->rdev = devs[i].rdev;
     if (blks) parts_find();
     parts_each(disk_node, nullptr);
-    make(root, "tmp", S_IFDIR | 01777);
+    make(root, "tmp", S_IFDIR | 01777), make(root, "run", S_IFDIR | 0755);
     Node *proc = make(root, "proc", S_IFDIR | 0555);
     make(proc, "cpuinfo", S_IFREG | 0444)->made = PROC_CPUINFO, make(proc, "meminfo", S_IFREG | 0444)->made = PROC_MEMINFO;
     make(proc, "mounts", S_IFREG | 0444)->made = PROC_MOUNTS, make(proc, "partitions", S_IFREG | 0444)->made = PROC_PARTITIONS;

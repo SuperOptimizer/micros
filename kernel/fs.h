@@ -3,7 +3,7 @@
 #define FS_H
 #include "k.h"
 
-enum { S_IFMT = 0170000, S_IFIFO = 0010000, S_IFCHR = 0020000, S_IFDIR = 0040000, S_IFBLK = 0060000, S_IFREG = 0100000, S_IFLNK = 0120000, NAME_MAX = 255 };
+enum { S_IFMT = 0170000, S_IFIFO = 0010000, S_IFCHR = 0020000, S_IFDIR = 0040000, S_IFBLK = 0060000, S_IFREG = 0100000, S_IFLNK = 0120000, S_IFSOCK = 0140000, NAME_MAX = 255 };
 #define FILE_MAX (1ull << 40)
 #define TYPE(n) ((n)->mode & S_IFMT)
 #define DEV(major, minor) ((uint64_t)(major) << 8 | ((minor) & 0xff) | ((uint64_t)(minor) & ~0xffull) << 12) /* as stat(2) has it */
@@ -33,6 +33,7 @@ struct Node {
     char *link;              /* a symbolic link: where it points, `size` bytes */
     uint8_t made;            /* PROC_*: made up when it is asked for */
     struct Pipe *pipe;       /* a pipe with a name: what flows through it, while somebody has it open */
+    struct Local *local;     /* a socket with a name: whose it is, while that is open (local.c) */
     /* a directory (tree) */
     Node *parent; /* the one it is in */
     Ent *ents, *last, **hash; /* in the order they came; and, once there are many, by name */
@@ -73,6 +74,15 @@ extern const FileOps vfio_ops, vfio_group_ops, vfio_bar_ops;
 enum { VFIO_RDEV = DEV(10, 196), VFIO_GROUP_MAJOR = 240 };
 long vfio_open(File *f);
 void vfio_files(Node *(*make)(Node *dir, const char *name, uint32_t mode), Node *root); /* the files for them, and /sys */
+
+/* local.c */
+bool sock_is(File *f); /* (sock.c) of either kind */
+extern const FileOps local_ops;
+long node_local(Proc *p, const char *path, bool make, Node **n); /* fs.c: a socket's name in the tree, new or there already; with a reference */
+long local_open(Proc *p, uint64_t type);
+long local_pair(Proc *p, uint64_t type, uint64_t ufds);
+long local_call(Proc *p, File *f, uint64_t nr, const uint64_t a[6]);
+void vfio_given(File *f); /* vfio.c: the program that has this file sends it to another */
 
 /* image.c */
 void image_stale(Node *n); /* its contents have just changed, or it is going */

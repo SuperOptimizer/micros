@@ -314,7 +314,7 @@ static void parked(void *)
 {
     while (!atomic_load(&parked_go)) thread_sleep(1000000);
 }
-/* Sockets, by a program that is both ends of everything (tests/glibc/net.c) over the loopback address, which needs no
+/* Sockets, by a program that is both ends of everything (tests/glibc/net.c; local.c for those that need no network) over the loopback address, which needs no
    card. Several times, as the programs below and for the same reason: free memory must stop falling, once the
    connections that linger a while after they close are gone. The second round and later ones are on a bad line: segments are lost and overtake
    each other, and TCP has to make that good, mostly without waiting for its clock. */
@@ -326,6 +326,7 @@ static void test_net(void)
     for (bool settled = false; rounds < 6 && !settled;) {
         net_loop_bad = rounds ? 40 : 0;
         CHECK(run("net", rounds ? "bad" : "all") == 0);
+        CHECK(run("local", "all") == 0);  /* and those within the machine */
         CHECK(run("events", "all") == 0); /* epoll and eventfd, with a server of many connections */
         thread_sleep(2500000000);
         uint64_t now = pmm_free_bytes();

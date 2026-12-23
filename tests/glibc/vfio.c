@@ -5,6 +5,8 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include "../../include/vfio.h"
 #include "lacks.h"
@@ -292,6 +294,47 @@ static void rng(const char *at, int resets_itself)
     printf("vfio: random numbers from %s, which %s\n", at, resets_itself ? "resets itself" : "the bridge above it resets");
 }
 
+/* A server has the device, and gives its files to a program that it did not start: that one can map a card's memory, and nothing else, while the server lives. */
+static void lent(const char *at)
+{
+    int s[2], fd[2], st;
+    char wc[80], b = 0;
+    snprintf(wc, sizeof wc, "/sys/bus/pci/devices/%s/resource2_wc", at);
+    struct iovec v = {&b, 1};
+    union { struct cmsghdr h; char room[CMSG_SPACE(sizeof fd)]; } c = {.h = {CMSG_LEN(sizeof fd), SOL_SOCKET, SCM_RIGHTS}};
+    struct msghdr m = {.msg_iov = &v, .msg_iovlen = 1, .msg_control = &c, .msg_controllen = sizeof c};
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, s));
+    pid_t server = fork();
+    if (!server) {
+        fd[0] = get(at), fd[1] = open(wc, O_RDWR);
+        volatile uint32_t *p = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd[1], 1 << 20);
+        CHECK(p != MAP_FAILED);
+        p[7] = 123, __sync_synchronize();
+        memcpy(CMSG_DATA(&c.h), fd, sizeof fd);
+        close(s[0]);
+        CHECK(sendmsg(s[1], &m, 0) == 1 && read(s[1], &b, 1) == 1 && p[8] == 456);
+        _exit(0);
+    }
+    close(s[1]);
+    CHECK(recvmsg(s[0], &m, 0) == 1);
+    memcpy(fd, CMSG_DATA(&c.h), sizeof fd);
+    volatile uint32_t *p = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd[1], 1 << 20);
+    uint32_t w;
+    CHECK(p != MAP_FAILED && p[7] == 123);
+    p[8] = 456, __sync_synchronize();
+    FAILS(mmap(0, 4096, PROT_READ, MAP_SHARED, fd[0], 2ll << 40), EBUSY); /* (it is mapped the other way) */
+    CHECK(vfio_config(fd[0], 0, 4, &w, 0) && errno == EPERM);
+    FAILS(ioctl(fd[0], VFIO_RESET), EPERM);
+    FAILS(open(wc, O_RDWR), EPERM);
+    CHECK(write(s[0], &b, 1) == 1 && waitpid(server, &st, 0) == server && !st);
+    FAILS(mmap(0, 4096, PROT_READ, MAP_SHARED, fd[1], 0), EPERM);
+    const char *what;
+    CHECK(vfio_device(at, &what) < 0); /* nobody else gets it before all of this has gone */
+    close(fd[0]), close(fd[1]), close(s[0]);
+    CHECK(vfio_device(at, &what) < 0 && !munmap((void *)p, 8192));
+    close(get(at));
+}
+
 int main(void)
 {
     char at[4][24];
@@ -347,6 +390,10 @@ int main(void)
     int st = -1;
     CHECK(waitpid(child, &st, 0) == child && !st);
     close(dev), close(f); /* and the mappings, and with them the device, go with the program */
+
+    CHECK(find(0x1af4, 0x1110, at, 4) == 1);
+    CHECK(!munmap((void *)p, size) && !munmap((void *)q, 4096));
+    lent(at[0]);
 
     CHECK(find(0x1b36, 5, at, 4) == 1); /* 16 GiB, more than the machine has memory; nothing is behind them */
     dev = get(at[0]);

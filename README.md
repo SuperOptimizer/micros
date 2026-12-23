@@ -125,6 +125,8 @@ real machine" is how to try, and what it will and will not do to the machine.
   written): directories, symbolic and hard links, rename, truncate, stat, the `*at` calls; descriptors with dup, fcntl
   and close-on-exec; pipes; `/dev/null`, `zero`, `random`, `tty`; poll, select and epoll (level, edge, one-shot), eventfd. Mapping a file gives a private copy
   of it, or with `MAP_SHARED` its own pages, to write to as well; `memfd_create` makes a file without a name. (A file on a volume cannot be mapped shared and writable.)
+- **Sockets within the machine** (`AF_UNIX`, `kernel/local.c`): streams and packets (`SOCK_SEQPACKET`), by a name in the tree or as a `socketpair`; open files that go along with what
+  is written (`SCM_RIGHTS`; not such sockets themselves), who is at the other end (`SO_PEERCRED`), timeouts. And a process as an open file, to wait for its end with `poll` (`pidfd_open`).
 - **`/proc`, as much as our tools ask for:** `cpuinfo` (with the features under Linux's names, which is how
   `-march=native` finds them), `meminfo`, `self/exe`. Processes and threads know the processor time they took, their
   own and the kernel's for them: `time`, `times`, `getrusage`, `wait4`, the CPU clocks.
@@ -201,8 +203,8 @@ though firmware wants one of those: the loader is linked like any other program,
 
 Not there yet: stopping and continuing a process (^Z does nothing), moving a thread to another processor
 (`sched_setaffinity` is accepted and ignored), an epoll inside an epoll,
-IPv6, sockets within the machine (`AF_UNIX`), the rest of `/proc` (so `ps`
-has nothing to show), `flock`, executables that need a dynamic linker, a keyboard; writable shared mappings of
+IPv6, datagrams and names outside the tree for sockets within the machine, the rest of `/proc` (so `ps`
+has nothing to show), `flock`, `msync`, memory that a forked child is not to have (`MADV_DONTFORK` is accepted and ignored), executables that need a dynamic linker, a keyboard; writable shared mappings of
 files on a volume, locks on files, devices on a volume, a volume mounted on a directory of another or only for reading, changing the partitions
 of a disk that has a volume mounted. What is not under a volume's name is gone at reboot.
 System calls return through `iretq`; the `sysretq` fast path is not written.
@@ -262,13 +264,14 @@ status 1 if a card answered. The host's I/O MMU lets the card reach the virtual 
 
 The rest is a program's. nvrm (github.com/SuperOptimizer/nvrm) starts the card's own processor (GSP) itself where there is no NVIDIA driver, and hands out
 its memory and channels, so CUDA programs that microc builds need nothing more of micros than the card and the firmware's files: `NVRM_FW` is the directory they are in, on
-a volume for example (`sh scripts/firmware.sh fw` in nvrm gets them, `tools/mfs.py put` copies them there). One process at a time has the card. In a virtual
+a volume for example (`sh scripts/firmware.sh fw` in nvrm gets them, `tools/mfs.py put` copies them there). One process has the card then, or several through
+nvrm's server (`nvgsp serve`): it sends the card's files to those that may use it, which is the one way for a program that does not have the device to map its memory (`kernel/vfio.c`). In a virtual
 machine such a program has run here with nvrm's made-up card in it, and with one that runs any kernel (microcuda's `tests/gsp/card.c`: on the
 processor, by the PTX) all of microcuda's CUDA tests and three of nwc's, a training among them; no real card has been started this way yet.
 
 What there is not: an I/O MMU of our own (`iommu.c` turns it off), so on a machine without a host around it, a device that a program has reaches all
 memory; legacy interrupts (INTx); I/O port BARs.
-A mapping is unmapped whole or not at all, a child does not get it, and only the process that opened a device can use it (Linux lets its children, too).
+A mapping is unmapped whole or not at all, a child does not get it, and only the process that opened a device can use it, and map it those that it has sent the file to (Linux lets its children, too).
 
 ## Not yet verified
 No program here has driven a real device, nor one that a host passed through: only QEMU's `edu`, `virtio-rng-pci`, `ivshmem` and `pci-testdev`; that combined writes are faster, no emulator can show. `gpu` has met no GPU, and the command line
@@ -347,6 +350,7 @@ requeue is written and not tested: the C library the tests are linked against do
                          power (off, restart, the button), iommu, vfio (devices for programs), report (what the machine is; the pager)
     kernel/net.c         Ethernet, ARP, IPv4, ICMP, UDP, DHCP and the console over UDP; rtl8126.c, virtio.c: the cards
     kernel/tcp.c         TCP; sock.c: sockets, as Linux's calls see it and UDP
+    kernel/local.c       sockets within the machine
     kernel/proc.c        processes and their threads: clone, exec, exit and wait; image.c: executables, and what of them is shared;
                          sys.c: system calls, and memory's; procfs.c: what is in /proc
     kernel/sig.c         signals and alarms; futex.c: what the C library's locks sleep on

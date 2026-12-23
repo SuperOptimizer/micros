@@ -473,6 +473,7 @@ static void call(Frame *f)
         r = (a && copy_out(a, &this_cpu()->id, 4)) || (b && copy_out(b, zero, 4)) ? -EFAULT : 0;
         break;
     case 318: r = sys_getrandom(a, b); break;
+    case 434: r = pidfd_open(p, a, b); break;
     default:
         if (fs_syscall(p, nr, arg, &r) || sock_syscall(p, nr, arg, &r) || epoll_syscall(p, nr, arg, &r)) break;
         /* said once a call: what a program wanted that is not here. Not for the two every program tries and none needs. */

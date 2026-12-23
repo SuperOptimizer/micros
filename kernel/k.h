@@ -546,8 +546,8 @@ bool initrd_next(uint64_t *pos, InitrdFile *f); /* the file at *pos (0 at first)
    that a signal interrupted before it did anything, to be made again or to fail with EINTR (sig.c). */
 enum { EPERM = 1, ENOENT = 2, ESRCH = 3, EINTR = 4, EIO = 5, ENXIO = 6, E2BIG = 7, ENOEXEC = 8, EBADF = 9, ECHILD = 10, EAGAIN = 11, ENOMEM = 12,
        EACCES = 13, EFAULT = 14, ENOTBLK = 15, EBUSY = 16, EEXIST = 17, EXDEV = 18, ENODEV = 19, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ENFILE = 23,
-       EMFILE = 24, ENOTTY = 25, EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EPIPE = 32, ERANGE = 34, ENAMETOOLONG = 36, ENOSYS = 38,
-       ENOTEMPTY = 39, ELOOP = 40, ENOTSOCK = 88, EDESTADDRREQ = 89, EMSGSIZE = 90, EPROTONOSUPPORT = 93, EOPNOTSUPP = 95,
+       EMFILE = 24, ENOTTY = 25, EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EPIPE = 32, EDOM = 33, ERANGE = 34, ENAMETOOLONG = 36, ENOSYS = 38,
+       ENOTEMPTY = 39, ELOOP = 40, ENOTSOCK = 88, EDESTADDRREQ = 89, EMSGSIZE = 90, EPROTOTYPE = 91, EPROTONOSUPPORT = 93, EOPNOTSUPP = 95,
        EAFNOSUPPORT = 97, EADDRINUSE = 98, EADDRNOTAVAIL = 99, ENETUNREACH = 101, ECONNABORTED = 103, ECONNRESET = 104, ENOBUFS = 105,
        EISCONN = 106, ENOTCONN = 107, ETIMEDOUT = 110, ECONNREFUSED = 111, EHOSTUNREACH = 113, EALREADY = 114, EINPROGRESS = 115,
        ERESTART = 512 };
@@ -576,6 +576,7 @@ struct File {
     uint64_t off;
     Node *node;      /* null: a pipe without a name */
     void *priv;
+    bool given;      /* its owner has sent it to another program (vfio.c) */
     struct Watch *watch; /* the epolls that ask about it (epoll.c) */
 };
 #define PATH_MAX 4096 /* a path's length, with its NUL */
@@ -598,6 +599,8 @@ bool node_shares(File *f, bool write); /* does mmap with MAP_SHARED give the fil
 long node_map(File *f, uint64_t root, uint64_t va, uint64_t len, uint64_t off, uint64_t flags); /* then: so */
 File *file_new(const FileOps *ops, uint32_t flags, Node *n); /* an open file that is not of the tree, with one reference */
 long fd_install(Proc *p, File *f, bool cloexec);             /* ... under the lowest free number, or an error */
+long fd_install2(Proc *p, File *f[2], bool cloexec, uint64_t ufds); /* two, whose numbers the program gets at ufds; the references are taken, whatever comes of it */
+void fd_drop(Proc *p, uint64_t fd);                          /* close(2) */
 bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r); /* false: not a call about files */
 void poll_notify(void); /* something poll(2) could be waiting for has changed */
 enum { POLLIN = 1, POLLPRI = 2, POLLOUT = 4, POLLERR = 8, POLLHUP = 0x10, POLLNVAL = 0x20, POLLRDHUP = 0x2000 };
@@ -695,6 +698,7 @@ void proc_times(Proc *p, uint64_t t[4]); /* ns: by the program, by the kernel fo
 long put_rusage(uint64_t to, const uint64_t t[2]); /* as getrusage says it, with nothing else counted */
 long proc_pgid(Proc *p, int pid, int set); /* getpgid, or with set >= 0 setpgid, of p itself (pid 0) or one of its children */
 int proc_ppid(Proc *p);
+long pidfd_open(Proc *p, uint64_t pid, uint64_t flags);
 long proc_kill(Proc *from /* or null: the kernel */, long pid, int tid, int sig); /* kill(2)'s pid; tid: that thread alone (tgkill) */
 Node *proc_cwd(Proc *p);      /* a reference to its working directory */
 void space_put(Space *s);

@@ -1,9 +1,13 @@
 /* What a smaller C library than glibc may not have: mcc's, which these programs are compiled with where micros is built on
    micros. The numbers are Linux's; the calls go to the system by number. */
+#include <poll.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#ifndef POLLRDHUP
+#define POLLRDHUP 0x2000
+#endif
 #ifndef MREMAP_FIXED
 #define MREMAP_FIXED     2
 #define MREMAP_DONTUNMAP 4

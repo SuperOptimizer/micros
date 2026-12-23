@@ -193,7 +193,37 @@ void thread_die(int status)
     else if (p->detached)
         bury(p);
     spin_unlock(&procs, f); /* whoever waits for p owns it from here */
+    poll_notify();
     thread_exit();
+}
+/* A process as an open file (pidfd_open), to wait for its end with poll. Numbers are used once, so the number is enough. */
+static bool lives(int pid)
+{
+    uint64_t f = spin_lock(&procs);
+    Proc *p = all;
+    while (p && p->pid != pid) p = p->next;
+    bool yes = p && !p->exited;
+    spin_unlock(&procs, f);
+    return yes;
+}
+static uint32_t pidfd_poll(File *f, uint32_t *stamp)
+{
+    stamp[0] = !lives((int)f->off), stamp[1] = 0;
+    return stamp[0] ? POLLIN : 0;
+}
+static long pidfd_rw(File *, uint64_t, uint64_t, uint64_t) { return -EINVAL; }
+static const FileOps pidfd_ops = {.read = pidfd_rw, .write = pidfd_rw, .poll = pidfd_poll};
+long pidfd_open(Proc *p, uint64_t pid, uint64_t flags)
+{
+    enum { NONBLOCK = 0x800 };
+    if ((int)pid <= 0 || (flags & ~(uint64_t)NONBLOCK)) return -EINVAL;
+    if (proc_kill(nullptr, (int)pid, 0, 0)) return -ESRCH;
+    File *f = file_new(&pidfd_ops, 2 | (uint32_t)flags, nullptr);
+    if (!f) return -ENOMEM;
+    f->off = pid;
+    long r = fd_install(p, f, true);
+    if (r < 0) file_put(f);
+    return r;
 }
 int proc_wait(Proc *p)
 {

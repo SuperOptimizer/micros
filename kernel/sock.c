@@ -1,10 +1,10 @@
-/* Sockets: what a process opens to use the network, through Linux's calls. Internet addresses only (IPv4), of two
+/* Sockets: what a process opens to use the network, through Linux's calls (those within the machine are local.c's). Internet addresses only (IPv4), of two
    kinds: datagrams (UDP) and streams (TCP, in tcp.c). A socket is an open file, so read, write, poll, dup and close
    work on it as on any other. Options are accepted and mostly mean nothing here; of a message's flags "do not
    wait", "wait for all of it", "only look", "no signal" and, for a datagram, "say how long it really was" are known. */
-#include "k.h"
+#include "fs.h"
 
-enum { O_NONBLOCK = 0x800, O_CLOEXEC = 0x80000, MSG_DONTWAIT = 0x40, MSG_WAITALL = 0x100, MSG_PEEK = 2, MSG_TRUNC = 0x20, MSG_NOSIGNAL = 0x4000, AF_INET = 2, STREAM = 1, DGRAM = 2 };
+enum { O_NONBLOCK = 0x800, O_CLOEXEC = 0x80000, MSG_DONTWAIT = 0x40, MSG_WAITALL = 0x100, MSG_PEEK = 2, MSG_TRUNC = 0x20, MSG_NOSIGNAL = 0x4000, AF_UNIX = 1, AF_INET = 2, STREAM = 1, DGRAM = 2 };
 #define UDP_MAX   1472
 #define UDP_QUEUE (1 * MiB) /* of datagrams waiting to be read; more are dropped, as UDP may */
 typedef struct Dgram {
@@ -205,19 +205,25 @@ static long sock_msg(File *f, uint64_t umsg, uint64_t flags, bool send)
     return total;
 }
 
+bool sock_is(File *f) { return f->ops == &sock_ops || f->ops == &local_ops; }
 bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
 {
     if (!(nr >= 41 && nr <= 55) && nr != 288) return false;
     if (nr == 41) { /* socket */
         int type = (int)(a[1] & 0xf);
-        *r = a[0] != AF_INET ? -EAFNOSUPPORT : type != STREAM && type != DGRAM ? -EPROTONOSUPPORT : sock_open(p, type, nullptr, a[1]);
+        *r = a[0] == AF_UNIX ? local_open(p, a[1]) : a[0] != AF_INET ? -EAFNOSUPPORT : type != STREAM && type != DGRAM ? -EPROTONOSUPPORT : sock_open(p, type, nullptr, a[1]);
         return true;
     }
-    if (nr == 53) { /* socketpair: there are no sockets within the machine but the network's own */
-        *r = -EAFNOSUPPORT;
+    if (nr == 53) { /* socketpair */
+        *r = a[0] == AF_UNIX ? local_pair(p, a[1], a[3]) : a[0] == AF_INET ? -EOPNOTSUPP : -EAFNOSUPPORT;
         return true;
     }
     File *f = fd_get(p, a[0]);
+    if (f && f->ops == &local_ops) {
+        *r = local_call(p, f, nr, a);
+        file_put(f);
+        return true;
+    }
     if (!f || f->ops != &sock_ops) {
         if (f) file_put(f);
         *r = f ? -ENOTSOCK : -EBADF;

@@ -77,9 +77,11 @@ static void recover(int, siginfo_t *si, void *)
 
 static volatile int whose_tid;
 static void whose(int sig, siginfo_t *si, void *uc) { (void)sig, (void)si, (void)uc, whose_tid = (int)syscall(SYS_gettid); }
+static int reading;
 static void *reads(void *fd)
 {
     char c;
+    __atomic_add_fetch(&reading, 1, __ATOMIC_SEQ_CST);
     while (read(*(int *)fd, &c, 1) != 1) {}
     return NULL;
 }
@@ -244,6 +246,7 @@ int main(int argc, char **argv)
     int bad = 0;
     CHECK(!pipe(p));
     for (int i = 0; i < 3; i++) bad |= pthread_create(&others[i], NULL, reads, &p[0]);
+    while (__atomic_load_n(&reading, __ATOMIC_SEQ_CST) < 3) usleep(100); /* (one that is being made looks at its signals once, and may take it: on Linux as well) */
     catch(SIGUSR2, whose, 0);
     for (int i = 0; i < 200; i++) whose_tid = 0, kill(getpid(), SIGUSR2), bad |= whose_tid != getpid();
     CHECK(!bad && write(p[1], "abc", 3) == 3);

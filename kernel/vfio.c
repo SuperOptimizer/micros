@@ -276,8 +276,14 @@ void vfio_gone(Space *s)
 }
 
 /* The device is its owner's, and an open file of it is no more than that in other hands, a child's for example: a device can do
-   what a program can, and it knows the owner's memory. */
+   what a program can, and it knows the owner's memory. But an owner may want just that, a server that lets others work with the device: if it sends
+   the file to a program through a socket, that one can map from it what the owner could, for as long as there is the owner. */
 static bool mine(Dev *d) { return d->space == this_cpu()->cur->proc->space; }
+static bool lent(File *f)
+{
+    Dev *d = f->priv;
+    return mine(d) || (f->given && d->space);
+}
 static uint64_t region(Dev *d, uint64_t i, uint32_t *flags) /* its size */
 {
     PciBar *b = i < 6 ? &d->pci->bar[i] : nullptr;
@@ -341,7 +347,7 @@ static long dev_map(File *f, uint64_t off, uint64_t len, bool, uint64_t *pa)
     uint64_t i = off >> SHIFT, at = off & ((1ull << SHIFT) - 1);
     uint32_t flags;
     uint64_t size = region(d, i, &flags);
-    if (!mine(d)) return -EPERM;
+    if (!lent(f)) return -EPERM;
     if (!(flags & MMAP) || at >= size || len > size - at) return -EINVAL;
     if (!as(d, i, 1)) return -EBUSY;
     return *pa = d->pci->bar[i].base + at, 0;
@@ -350,7 +356,7 @@ static long bar_map(File *f, uint64_t off, uint64_t len, bool, uint64_t *pa)
 {
     Dev *d = f->priv;
     uint64_t i = f->node->rdev & 7, size = d->pci->bar[i].size;
-    if (!mine(d)) return -EPERM;
+    if (!lent(f)) return -EPERM;
     if (off >= size || len > size - off) return -EINVAL;
     if (!as(d, i, 2)) return -EBUSY;
     return *pa = d->pci->bar[i].base + off, 0;
@@ -402,6 +408,11 @@ static long dev_ioctl(File *f, uint64_t cmd, uint64_t arg)
 }
 static const FileOps dev_ops = {.seek = true, .read = dev_read, .write = dev_write, .ioctl = dev_ioctl, .map = dev_map, .close = dev_close};
 const FileOps vfio_bar_ops = {.map = bar_map, .combine = true, .close = dev_close}; /* (it is one more file of the device) */
+
+void vfio_given(File *f)
+{
+    if ((f->ops == &dev_ops || f->ops == &vfio_bar_ops) && mine(f->priv)) f->given = true;
+}
 
 /* ---- the container and the group ---- */
 
