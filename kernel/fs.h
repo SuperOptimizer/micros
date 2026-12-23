@@ -55,9 +55,18 @@ struct Node {
 };
 
 /* cred.c: may the running thread? */
-long node_may(const Node *n, uint32_t want); /* 4 read, 2 write, 1 run it or go through it: 0 or -EACCES */
+long node_asked(const Node *n, uint32_t want);
+static inline long node_may(const Node *n, uint32_t want) /* 4 read, 2 write, 1 run it or go through it: 0 or -EACCES */
+{
+    return (n->mode & want * 0111) == want * 0111 ? 0 : node_asked(n, want); /* mostly everybody may */
+}
 bool node_mine(const Node *n);
-void node_owner(const Node *n, uint32_t *uid, uint32_t *gid);
+void made_owner(const Node *n, uint32_t *uid, uint32_t *gid);
+static inline void node_owner(const Node *n, uint32_t *uid, uint32_t *gid)
+{
+    *uid = n->uid, *gid = n->gid;
+    if (n->made && n->pid) made_owner(n, uid, gid);
+}
 
 /* fs.c */
 extern Mutex tree; /* every directory's entries, and nlink and parent of every node */

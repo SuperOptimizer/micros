@@ -63,17 +63,12 @@ bool in_group(uint32_t gid)
     spin_unlock(&t->proc->sig, f);
     return r;
 }
-void node_owner(const Node *n, uint32_t *uid, uint32_t *gid)
-{
-    *uid = n->uid, *gid = n->gid;
-    if (n->made && n->pid) proc_owner(n->pid, n->made == PROC_PID || n->made == PID_TASK, uid, gid);
-}
-/* want: 4 to read, 2 to write, 1 to run it or go through it */
-long node_may(const Node *n, uint32_t want)
+void made_owner(const Node *n, uint32_t *uid, uint32_t *gid) { proc_owner(n->pid, n->made == PROC_PID || n->made == PID_TASK, uid, gid); }
+long node_asked(const Node *n, uint32_t want)
 {
     Thread *t = this_thread();
-    uint32_t mode = n->mode, all = want * 0111, uid, gid;
-    if ((mode & all) == all || !t->proc) return 0; /* anybody may */
+    uint32_t mode = n->mode, uid, gid;
+    if (!t->proc) return 0;
     bool dir = TYPE(n) == S_IFDIR;
     uint64_t c = caps(t);
     if ((c & CAP(CAP_DAC_OVERRIDE)) && (dir || !(want & 1) || (mode & 0111))) return 0;
