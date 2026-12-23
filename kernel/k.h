@@ -72,6 +72,7 @@ size_t strlen(const char *s);
 int strcmp(const char *a, const char *b);
 int strncmp(const char *a, const char *b, size_t n);
 size_t strlcpy(char *d, const char *s, size_t n);
+uint32_t crc32c(uint32_t crc, const void *p, size_t n); /* Castagnoli's, as ext4 has it: ~0 to start with, and nothing is turned round at the end */
 uint32_t crc32(uint32_t crc, const void *p, size_t n); /* zip's: 0 to start with, or what the bytes before gave */
 
 /* printk.c: the console (serial and framebuffer) */
@@ -735,6 +736,7 @@ struct File {
 #define FD_MAX 65536 /* no process has more open files */
 #define PATH_MAX 4096 /* a path's length, with its NUL */
 void fs_init(void);
+void vols_rest(void); /* mfs.c: after that: every ext4 is as if it had been unmounted */
 void fs_sync(void); /* before the machine stops: what the disks do not have yet */
 Node *fs_exec(Proc *p, const char *path, char **real, bool *bare /* it gives nobody rights */, long *err); /* the program a path names, for p; or null and why not. *real: its path with no
                                                                      links in it, to be freed; null if there was no memory for it */

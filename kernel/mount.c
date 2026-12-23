@@ -416,7 +416,7 @@ long mount_vol(Vol *v, const char *dev, const Place *at, const char *name, const
     }
     char source[64];
     ksnprintf(source, sizeof source, "/dev/%s", dev);
-    Super *s = r ? nullptr : super_new("mfs", node_ref(v->root), source, v);
+    Super *s = r ? nullptr : super_new(v->type, node_ref(v->root), source, v);
     if (!r && !s) r = -ENOMEM;
     if (!r && at) {
         Mount *m = mount_new(s, s->root, 0, at->m->ns);
@@ -500,7 +500,7 @@ static long remount(Place to, uint32_t flags, const char *opts)
     if (flags & MS_BIND) return to.m->flags = flags & KEPT, atomic_fetch_add(&to.m->ns->events, 1), 0;
     if (s->vol && !s->ro && (flags & MS_RDONLY)) {
         mutex_unlock(&tree);
-        fs_sync();
+        fs_sync(), vols_rest();
         mutex_lock(&tree);
     }
     s->ro = flags & MS_RDONLY;

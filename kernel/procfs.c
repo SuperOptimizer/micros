@@ -477,7 +477,7 @@ void proc_files_init(Node *(*make)(Node *dir, const char *name, uint32_t mode), 
     } files[] = {{"cpuinfo", PROC_CPUINFO}, {"meminfo", PROC_MEMINFO}, {"partitions", PROC_PARTITIONS}, {"stat", PROC_STAT}, {"vmstat", PROC_VMSTAT}, {"uptime", PROC_UPTIME}, {"loadavg", PROC_LOADAVG}};
     static const struct {
         const char *dir, *name, *text;
-    } fixed[] = {{nullptr, "version", "Linux version 6.6.0-micros (micros) #1 SMP\n"}, {nullptr, "filesystems", "nodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\tsysfs\nnodev\tcgroup2\n\tmfs\n"},
+    } fixed[] = {{nullptr, "version", "Linux version 6.6.0-micros (micros) #1 SMP\n"}, {nullptr, "filesystems", "nodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\tsysfs\nnodev\tcgroup2\n\tmfs\n\text4\n"},
                  {"kernel", "ostype", "Linux\n"}, {"kernel", "osrelease", "6.6.0-micros\n"}, {"kernel", "version", "micros\n"}, {"kernel", "ngroups_max", "65536\n"},
                  {"kernel", "cap_last_cap", "40\n"}, {"kernel", "overflowuid", "65534\n"}, {"kernel", "overflowgid", "65534\n"}, {"kernel", "threads-max", "65536\n"}, {"vm", "overcommit_memory", "0\n"},
                  {"fs", "file-max", "9223372036854775807\n"}, {"fs", "nr_open", "65536\n"}, {"fs", "pipe-max-size", "65536\n"}, {"net/unix", "max_dgram_qlen", "512\n"}, {"net/core", "somaxconn", "4096\n"}};

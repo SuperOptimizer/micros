@@ -312,6 +312,7 @@ struct Vol {
     Blk *b;
     char name[48], label[NAME_MAX + 1]; /* its disk's; and its own, or what the directory is called that it was found a place at */
     Super *sb;
+    const char *type; /* "mfs" or "ext4" */
     uint64_t dev, nblocks;
     Node *root;
     bool loading; /* or going: nothing that happens to it is a change */
@@ -328,7 +329,7 @@ struct Vol {
 extern Vol *vols;
 extern RwLock vols_lock; /* the list: before all of a volume's locks, and `tree` */
 void vols_mount(void);
-long vol_mount(Blk *b, Place over);
+long vol_mount(Blk *b, Place over, const char *type);
 long vol_unmount(Vol *v, Mount *m); /* m: the only mount of it, with the caller's reference */
 void vol_close(Vol *v);             /* the last mount of it has gone already */
 long vol_commit(Vol *v); /* all that was logged is on the disk when it returns, with the data it speaks of */
@@ -338,7 +339,7 @@ long vol_trim(Vol *v, uint64_t start, uint64_t *len, uint64_t least); /* and of 
 bool vol_frees(Vol *v);  /* blocks are about to become free: vol_commit would do it */
 uint64_t vol_alloc(Vol *v, uint64_t goal, uint64_t want, uint64_t *got); /* lock held: a run of up to `want` free blocks, at goal if it can be; 0: none */
 void vol_unalloc(Vol *v, uint64_t at, uint64_t count); /* lock held: vol_alloc's, and no file was given them */
-void vol_node(Vol *v, Node *n);      /* a new one of v's */
+bool vol_node(Vol *v, Node *n);      /* a new one of v's */
 void vol_node_gone(Node *n);         /* its last reference went */
 uint64_t map_find(Node *n, uint64_t at, uint64_t *run); /* where block `at` is, or 0 for nowhere, and for how many blocks that goes on */
 bool map_put(Node *n, uint64_t at, uint64_t disk, uint64_t count); /* lock held, as for the rest: logged as well */

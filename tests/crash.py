@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""crash.py BUILD_DIR OVMF_DIR [SEED [STEPS [CUTS]]]: the power goes, some hundreds of times.
+"""crash.py BUILD_DIR OVMF_DIR [SEED [STEPS [CUTS [ext4]]]]: the power goes, some hundreds of times.
 
 QEMU writes down every write, flush and trim its NVMe disk is given (blklogwrites) while tests/glibc/crash.c takes a
 volume through random steps, each made to last by fsync or sync. Then, at places all along that record, the disk is
@@ -7,7 +7,9 @@ put together as it could be had the power gone there: everything up to the last 
 part, by sectors. What is trimmed is
 filled with noise, as a drive may give back anything from there. Each time the volume must add up (tools/mfs.py, which knows the format and not the kernel's code) and hold
 what every finished step left; the step that was under way may be done, or not, or as far as such a step may be. The
-last few of those disks are given to the kernel, which must find on them what mfs.py finds, and pass its own tests there."""
+last few of those disks are given to the kernel, which must find on them what mfs.py finds, and pass its own tests there.
+With `ext4` the volume is one of those, and it is Linux's tools that take the place of mfs.py (ext4.py)."""
+import concurrent.futures
 import io
 import os
 import random
@@ -20,6 +22,7 @@ import tempfile
 
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(here, "..", "tools"))
+import ext4  # noqa: E402
 import mfs  # noqa: E402
 
 SEC, MIB = 512, 8  # small, so that room is used again soon
@@ -226,26 +229,49 @@ def qemu(b, ovmf, disk, cmdline, log, timeout=300):
     return r.returncode, out
 
 
-def main(b, ovmf, seed=None, steps=300, cuts=400):
+KINDS = {"mfs": mfs, "ext4": ext4}
+
+
+def judge(fs, disk, before, after, step):  # None or what is wrong, and which log it has
+    kind = KINDS[fs]
+    try:
+        v = kind.Volume(disk)
+        v.check()
+        return compare(v, before, after, step), v.gen
+    except kind.Bad as e:
+        return "the volume does not add up: %s" % e, 0
+
+
+def main(b, ovmf, seed=None, steps=300, cuts=400, fs="mfs"):
+    global MIB, NOISE
+    kind = KINDS[fs]
+    if kind is ext4:
+        MIB, NOISE = 24, NOISE * 3
     seed = int(seed) if seed else random.randrange(1 << 32)
     rnd, steps, cuts = random.Random(seed), int(steps), int(cuts)
-    img, log, name = "%s/crash.img" % b, "%s/crash.writes" % b, "%s/crash" % b
-    print("crash: seed %d" % seed)
+    name = "%s/crash" % b + ("" if kind is mfs else "-ext4")
+    img, log = name + ".img", name + ".writes"
+    print("crash: %s, seed %d" % (fs, seed))
     script = invent(rnd, steps)
     with tempfile.TemporaryDirectory(dir=b) as t:
         with open(t + "/steps", "w") as f:
             f.write("\n".join(script) + "\n")
         with open(t + "/mark", "wb") as f:
             f.write(b"\1" * 4096)
-        with open(img, "wb+") as f:
-            f.truncate(MIB << 20)
-            mfs.mkfs(f, 0, MIB << 20, "test")
-        mfs.main(["put", img, t + "/steps", t + "/mark", "/"])
+        if kind is ext4:
+            if os.path.exists(img):
+                os.unlink(img)
+            ext4.mkfs(img, MIB << 20, "test", t)
+        else:
+            with open(img, "wb+") as f:
+                f.truncate(MIB << 20)
+                mfs.mkfs(f, 0, MIB << 20, "test")
+            mfs.main(["put", img, t + "/steps", t + "/mark", "/"])
     with open(img, "rb") as f:
         base = bytearray(f.read())
     open(log, "wb").close()
     status, out = qemu(b, ovmf, ["-drive", "if=none,id=vol,driver=blklogwrites,file.driver=raw,file.file.driver=file,file.file.filename=%s," % img +
-                                 "log.driver=raw,log.file.driver=file,log.file.filename=%s,log-sector-size=512,discard=unmap" % log], "init=crash exit trim=0:20", name + ".log")
+                                 "log.driver=raw,log.file.driver=file,log.file.filename=%s,log-sector-size=512,discard=unmap" % log], "init=crash exit mount=all trim=0:20", name + ".log")
     if "crash: %d steps done" % steps not in out:
         sys.exit("FAIL: the steps were not done (qemu status %d; the log: %s.log)" % (status, name))
     writes, trims = record(log)
@@ -262,7 +288,18 @@ def main(b, ovmf, seed=None, steps=300, cuts=400):
         if data and where < 2 * mfs.BLOCK:
             places |= set(range(i, min(i + 5, len(writes) + 1)))
     places = sorted(places)
-    pending, at, done, checked, kept, supers = [], 0, 0, 0, [], set()
+    pending, at, done, checked, kept, supers, asked = [], 0, 0, 0, [], set(), []
+    pool = concurrent.futures.ProcessPoolExecutor(min(os.cpu_count() or 1, 4))
+
+    def answers(most):  # what has been asked for is looked at, but for so many
+        while len(asked) > most:
+            answer, disk, cut, done, step = asked.pop(0)
+            bad, gen = answer.result()
+            if bad:
+                with open(name + ".bad", "wb") as f:
+                    f.write(disk())
+                sys.exit("FAIL: cut after write %d of %d, %d steps done, then '%s': %s (the disk: %s.bad)" % (cut, len(writes), done, step, bad, name))
+            supers.add(gen)
     for cut in places:
         while at < cut:
             flush, where, data = writes[at]
@@ -278,40 +315,35 @@ def main(b, ovmf, seed=None, steps=300, cuts=400):
         for share in (0, 1, rnd.random(), rnd.random()) if pending else (0,):
             over = {}
             for w, d in pending:
-                whole = rnd.random() < 0.5  # each write as a whole, or each of its sectors
+                whole = rnd.random() < 0.5 or (kind is ext4 and w == 0)  # each write as a whole, or each of its sectors. (ext4's first block is written in place, by Linux too: it has to be whole)
                 yes = rnd.random() < share
                 for i in range(0, len(d), SEC):
                     if yes if whole else rnd.random() < share:
                         over[(w + i) // SEC] = d[i : i + SEC]
             disk = Disk(base, over)
             step = script[done] if done < steps else None
-            try:
-                v = mfs.Volume(disk)
-                v.check()
-                bad = compare(v, models[done], models[min(done + 1, steps)], step)
-            except mfs.Bad as e:
-                bad = "the volume does not add up: %s" % e
+            image = disk.read(len(base))
+            asked.append((pool.submit(judge, fs, io.BytesIO(image), models[done], models[min(done + 1, steps)], step), lambda image=image: image, cut, done, step))
+            answers(8)
             checked += 1
-            if bad or (len(kept) < 3 and cut >= places[(len(kept) + 1) * len(places) // 4] and share not in (0, 1)):
-                disk.seek(0)
-                kept.append(disk.read(len(base)))
-            if bad:
-                with open(name + ".bad", "wb") as f:
-                    f.write(kept[-1])
-                sys.exit("FAIL: cut after write %d of %d, %d steps done, then '%s': %s (the disk: %s.bad)" % (cut, len(writes), done, step, bad, name))
-            supers.add(v.gen)
+            if (len(kept) < 3 and cut >= places[(len(kept) + 1) * len(places) // 4] and share not in (0, 1)):
+                kept.append(image)
+    answers(0)
     print("crash: %d steps, %d writes, %d trims; %d disks as a power cut could leave them, with %d different logs: all of them right" % (steps, len(writes) - len(trims), len(trims), checked, len(supers)))
     for i, disk in enumerate(kept):
-        v = mfs.Volume(io.BytesIO(disk))
+        v = kind.Volume(io.BytesIO(disk))
         with open(img, "wb") as f:
             f.write(disk)
-        status, out = qemu(b, ovmf, ["-drive", "if=none,id=vol,format=raw,file=" + img], "test=disk", name + "-%d.log" % i)
-        dirs = sum(f.isdir() for f in v.files.values()) - 1
-        want = "volume /test: %d files, %d directories" % (len(v.files) - 1 - dirs, dirs)
+        status, out = qemu(b, ovmf, ["-drive", "if=none,id=vol,format=raw,file=" + img], "test=disk mount=all", name + "-%d.log" % i)
+        if kind is mfs:
+            dirs = sum(f.isdir() for f in v.files.values()) - 1
+            want = "volume /test: %d files, %d directories" % (len(v.files) - 1 - dirs, dirs)
+        else:
+            want = "ext4 /test: "
         if want not in out or not re.search("tests: all passed", out):
             sys.exit("FAIL: the kernel on such a disk: %s, or a test failed (the log: %s-%d.log)" % (want, name, i))
         with open(img, "rb") as f:
-            again = mfs.Volume(f)
+            again = kind.Volume(f)
             again.check()
             if {p: x.isdir() or v.data(p) for p, x in v.tree()} != {p: x.isdir() or again.data(p) for p, x in again.tree()}:
                 sys.exit("FAIL: the kernel, having tested on such a disk, left other files than there were")

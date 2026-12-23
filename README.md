@@ -14,6 +14,7 @@ that nwc and mega need.
     microemu -smp 4 -initrd build/initrd.tar -append "init=glibc exit" build/kernel.elf   # the same in our own emulator
     microbuild test :selftest       # the kernel's self tests inside QEMU, a restart that must find the files again, and a deliberate fault
     microbuild test :crashtest      # the power goes, well over a thousand times, while a volume is written to
+    microbuild test :ext4test :crashtest4   # the same for ext4, judged by Linux's e2fsck (needs e2fsprogs)
     microbuild :usb                 # build/micros.img: what goes on a USB stick to start a real machine (see "On a real machine")
     microbuild test :usbtest        # QEMU started from such an image, as a machine would be
     microbuild test :keyboardtest   # a USB keyboard, typed on, pulled out and put in again, behind hubs
@@ -110,6 +111,12 @@ real machine" is how to try, and what it will and will not do to the machine.
   machine off. `trim=SECONDS` is another time, `trim=off` never; `fstrim`'s call (`FITRIM`) tells it of everything that is free, as after
   many starts, or on a volume made on Linux. `tools/mfs.py` makes volumes
   on Linux, checks them and copies files in and out.
+- **ext4** (`kernel/ext4.c`), read and written, for disks that Linux made or is to have back: `mount -t ext4`, `root=LABEL=name` or `root=UUID=...`, or with `mount=all`
+  every one that is found, at `/LABEL`; without being asked the kernel touches none. All that is said above of volumes holds for them. Changes go through ext4's own journal, so after a
+  power cut Linux can take the disk over, or micros can after Linux; unmounting and `poweroff` leave it clean. Known: blocks of 4 KiB, extents, checksums or not,
+  64 bit, `flex_bg`, `meta_bg`, `orphan_file`; files with the old indirect blocks. A disk with something else (`bigalloc`, `inline_data`, encryption, quotas, `casefold`,
+  fast commits), and one without extents (ext2, ext3), is left alone, and the kernel says why. An indexed directory loses its index when it changes (`e2fsck -D` makes
+  one); attributes of files with names are kept, but not shown.
 - **Volumes from within:** every disk and partition is a file in `/dev` (`/dev/nvme0n1p4`; `/proc/partitions` lists them), read and
   written as on Linux, any bytes at any place. `mount` and `umount` are Linux's calls: a volume goes to `/LABEL`, or in place of
   any directory, and `/proc/mounts` says which are where. One that somebody has a file of open, or is in, stays (`EBUSY`); when it
@@ -221,8 +228,8 @@ their owner. What is missing: attributes of files with names (so also capabiliti
 
 **Ubuntu itself starts, too:** with a whole Ubuntu 24.04 on a volume, and `root=LABEL=ubuntu init=/sbin/init` on the command line, its own systemd takes over: journald, udevd, resolved, logind, D-Bus,
 rsyslog and cron run, no unit fails, and one can log in on the serial console. udev finds the disks (`/dev/disk/by-id`) and names the card (`enp0s4`), systemd-networkd gets it an address by DHCP and tells
-resolved whom to ask for names, and `ssh` gets in. In QEMU without KVM that takes 4 to 5 s, and `systemctl poweroff` stops all of it in order. The volume has to be
-one of ours (`tools/mfs.py`), not ext4. Not there yet: a login on the screen.
+resolved whom to ask for names, and `ssh` gets in. In QEMU without KVM that takes 4 to 5 s, and `systemctl poweroff` stops all of it in order. The volume can be
+one of ours (`tools/mfs.py`) or an ext4. Not there yet: a login on the screen.
 
 `bench` (`tests/glibc/bench.c`, in the initrd) says what the kernel's everyday work costs, and runs on Linux as well. Under the same QEMU without KVM, against
 Linux 6.8, mapping and touching memory, `mprotect`, threads, files, exec and loopback TCP take a tenth to a half of its time, a wake across a pipe
@@ -359,7 +366,8 @@ record the disk is put together as it could have been left, with any part of wha
 which shares no code with the kernel, must find there exactly what the finished steps left. (A kernel with any one of
 its flushes taken out, or that gives freed blocks out too early, or trims them before the change that frees them is on the disk
 or while they are being given out again, fails it.) That believes a drive that says it has flushed, and that
-a drive's sectors are old or new. Of trims only QEMU's drive and microemu's have seen any (a volume's image is then as small as what is in it), so whether
+a drive's sectors are old or new. `:crashtest4` does the same to an ext4, where `e2fsck` has to recover the journal and find
+nothing else (its first block is taken to be written whole, as Linux takes it). Of trims only QEMU's drive and microemu's have seen any (a volume's image is then as small as what is in it), so whether
 they make a real one any faster, or for a moment slower, is not known. Damage to a volume's log is noticed by checksum, and the volume is then left alone, except that a
 bad block at the log's very end cannot be told from a power cut; one of the two super blocks can be lost. Files' data has
 no checksum. How fast it is has not been measured where it would mean something: only in QEMU without KVM, on a disk made to take
@@ -401,14 +409,14 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/fs.c          the file tree, descriptors, pipes and the file system calls; initrd.c: the archive it starts as;
                          mount.c: what is mounted where, and for whom; inotify.c: who hears of what happens to files; kmsg.c: what the kernel has said
     kernel/cgroup.c      control groups; tests/glibc/service.c: these, as a service manager uses them; mounts.c: mounts
-    kernel/mfs.c         volumes: the log, free blocks, mounting; cache.c: files' contents on them; share.c: these, mapped by programs; part.c: disks and partitions, also as files in /dev
+    kernel/mfs.c         volumes: the log, free blocks, mounting; ext4.c: Linux's, by the same means; vol.h: what the two share; cache.c: files' contents on them; share.c: these, mapped by programs; part.c: disks and partitions, also as files in /dev
     user/gpu.c           which GPU is there; include/vfio.h: how a program opens a device; tests/glibc/vfio.c, tests/vfio.sh: devices to try that on
     user/vol.c           volumes from within, for people; tests/glibc/mount.c: what they are put through
     kernel/locks.c       locks on files
     kernel/xhci.c        the USB controller; usb.c: hubs and keyboards; tests/keyboard.py types on one
     kernel/epoll.c       epoll and eventfd; tty.c: the terminal
     kernel/test.c        the self tests; tests/run.sh runs them; tools/mkdisk.py makes their disk
-    tools/mfs.py         volumes from Linux; tests/crash.py: the power cuts (tests/glibc/crash.c is what is interrupted)
+    tools/mfs.py         volumes from Linux; tests/crash.py: the power cuts (tests/glibc/crash.c is what is interrupted); tests/ext4.sh, ext4.py: ext4, by Linux's tools
     tests/linux.sh       TCP against Linux's: linux.py the Linux end, tests/glibc/peer.c the program here
     tests/tools/         mcc, microbuild and git on micros and on Linux: run.sh, and work.sh, what they are to do
     tests/git.sh         git on micros and its servers on Linux: names.py has DHCP, DNS and git over HTTPS

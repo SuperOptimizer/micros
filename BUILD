@@ -2,7 +2,7 @@
 # little assembly. clang and lld build them, or with MCC=path/to/mcc our own compiler (then all of it is in build/mcc).
 #   microbuild               build/esp/EFI/BOOT/BOOTX64.EFI: the loader with the kernel inside, the one file a machine boots
 #   SELF=1 microbuild        with mcc and nothing else: micros on micros (needs sh, tar, cp, grep, readelf besides)
-#   microbuild test          the tests that need no more than QEMU: :selftest, :usbtest, :keyboardtest, :vfiotest, :crashtest; and tests/BUILD has others
+#   microbuild test          the tests that need no more than QEMU: :selftest, :usbtest, :keyboardtest, :vfiotest, :crashtest; :ext4test and :crashtest4, which want e2fsprogs; and tests/BUILD has others
 #   microbuild :usb          build/micros.img, to be written to a USB stick whole (dd of=/dev/sdX bs=1M)
 #   sh tools/run.sh WORDS    builds it and boots it in QEMU, with WORDS for the kernel's command line
 SELF = env("SELF", "")
@@ -138,6 +138,15 @@ test(name = "vfiotest", cmd = ["sh", "tests/vfio.sh", B], data = [":image"] + HE
 test(
     name = "crashtest",
     cmd = ["python3", "tests/crash.py", B, env("OVMF", "/usr/share/OVMF"), env("SEED", ""), env("STEPS", "400"), env("CUTS", "500")],
+    data = [":image"] + HELP,
+    env = MACHINE,
+    cache = False,
+)
+# ext4 as Linux's own tools make it, and what they say to it afterwards; and the power cuts with one
+test(name = "ext4test", cmd = ["sh", "tests/ext4.sh", B + "/esp", B], data = [":image"] + HELP + glob(["kernel/*"]), env = MACHINE, cache = False)
+test(
+    name = "crashtest4",
+    cmd = ["python3", "tests/crash.py", B, env("OVMF", "/usr/share/OVMF"), env("SEED", ""), env("STEPS", "400"), env("CUTS", "250"), "ext4"],
     data = [":image"] + HELP,
     env = MACHINE,
     cache = False,

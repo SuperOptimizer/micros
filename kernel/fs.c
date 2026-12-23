@@ -35,8 +35,8 @@ Node *node_new(uint32_t mode, Vol *v)
     Thread *t = this_thread();
     n->mode = mode, n->refs = 1, n->mtime = wall_ns(), n->seq = 2;
     if (t && t->proc) n->uid = t->proc->cred.fsuid, n->gid = t->proc->cred.fsgid;
-    if (v) vol_node(v, n);
-    else n->ino = atomic_fetch_add(&next_ino, 1);
+    if (v && !vol_node(v, n)) return kfree(n), nullptr;
+    if (!v) n->ino = atomic_fetch_add(&next_ino, 1);
     return n;
 }
 Node *node_ref(Node *n)
@@ -1464,13 +1464,15 @@ static long make_in(Place at /* the references are taken */, const char *leaf, u
         err = -EEXIST;
     else if (!dir->nlink)
         err = -ENOENT;
+    else if (existing && !existing->nlink)
+        err = -ENOENT; /* (it is open still, by a number in /proc) */
     else if (existing && (existing->vol != dir->vol || existing->dev != dir->dev))
         err = -EXDEV;
     else if (dir->made == CG_DIR && TYPE(&(Node){.mode = mode}) == S_IFDIR) {
         if (!(err = node_may(dir, 3)) && !(err = mount_ro(at.m)) && !(err = cgroup_mkdir(dir, leaf, mode))) inotify_tell(dir, IN_CREATE | IN_ISDIR, 0, leaf, strlen(leaf));
     } else if ((err = can_change(at)) || (err = node_may(dir, 3))) {
     } else if (!(n = existing ? node_ref(existing) : node_in(dir, mode, rdev)))
-        err = -ENOMEM;
+        err = dir->vol ? -ENOSPC : -ENOMEM; /* (no number for it: ext4 has only so many) */
     else {
         if (target) {
             n->link = target, n->size = strlen(target);
@@ -1791,7 +1793,7 @@ static long sys_statfs(Place at /* n: null, or the references are taken */, uint
     if (v) {
         long free = atomic_load(&v->nfree) - atomic_load(&v->promised), files = free - (long)v->margin;
         uint64_t f = (uint64_t)MAX(free, 0), av = (uint64_t)MAX(files, 0);
-        return copy_out(ubuf, (uint64_t[15]){0x316c6f76, PAGE, v->nblocks, f, av, 1 << 30, 1 << 30, v->dev, NAME_MAX, PAGE, how}, 120);
+        return copy_out(ubuf, (uint64_t[15]){strcmp(v->type, "ext4") ? 0x316c6f76 : 0xef53, PAGE, v->nblocks, f, av, 1 << 30, 1 << 30, v->dev, NAME_MAX, PAGE, how}, 120);
     }
     if (magic != 0x01021994) return copy_out(ubuf, (uint64_t[15]){magic, PAGE, [8] = NAME_MAX, PAGE, how}, 120);
     size = size ? size / PAGE : pmm_total_bytes() / PAGE;
@@ -1907,11 +1909,11 @@ static long sys_mount(Proc *p, uint64_t usource, uint64_t utarget, uint64_t utyp
     bool new = !(flags & (REMOUNT | BIND | MOVE | CHANGE));
     if (new && utype && (err = copy_str(type, utype, sizeof type)) < 0) return err == -EFAULT ? err : -ENODEV;
     if (!(to = resolve(p, (uint64_t)AT_FDCWD, utarget, true, nullptr, &err)).n) return err;
-    if (new && (!type[0] || !strcmp(type, "mfs"))) { /* a volume, on a disk */
+    if (new && (!type[0] || !strcmp(type, "mfs") || !strcmp(type, "ext4"))) { /* a volume, on a disk */
         if (flags & ~(uint64_t)(1 | 2 | 4 | 8 | 16 | 1024 | 2048 | 32768 | 1 << 21 | 1 << 24 | 1 << 25) && (flags & 0xffff0000) != 0xc0ed0000) err = -EINVAL;
         else if ((from = resolve(p, (uint64_t)AT_FDCWD, usource, true, nullptr, &err)).n) {
             Blk *d = TYPE(from.n) == S_IFBLK ? part_get(from.n->rdev) : nullptr;
-            err = TYPE(from.n) != S_IFBLK ? -ENOTBLK : !d ? -ENXIO : TYPE(to.n) != S_IFDIR ? -ENOTDIR : vol_mount(d, to);
+            err = TYPE(from.n) != S_IFBLK ? -ENOTBLK : !d ? -ENXIO : TYPE(to.n) != S_IFDIR ? -ENOTDIR : vol_mount(d, to, type);
             if (d) part_put(d);
             if (!err && (flags & 15)) { /* (no volume is without its log being written: it is only that programs do not) */
                 mutex_lock(&tree);

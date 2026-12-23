@@ -120,6 +120,8 @@ static void raw(void)
     struct stat st;
     CHECK(!stat(dev, &st) && S_ISBLK(st.st_mode) && st.st_rdev >> 8 == 259 && !st.st_size);
     CHECK((fd = open(dev, O_RDWR)) >= 0 && !ioctl(fd, 0x80081272, &size) && size == 96 << 20 && !ioctl(fd, 0x1268, &ss) && ss == 512);
+    unsigned long seq = 0;
+    CHECK(!ioctl(fd, 0x80081280, &seq) && seq); /* BLKGETDISKSEQ */
     CHECK(lseek(fd, 0, SEEK_END) == (off_t)size && read(fd, a, 1) == 0 && !lseek(fd, 0, SEEK_SET) && read(fd, a, 8) == 8 && !memcmp(a, "mfsvol1", 8));
     FAILS(mount(dev, "/tmp", "mfs", 0, 0), EBUSY); /* somebody may write to it */
     off_t base = (off_t)size - SPAN;
@@ -157,7 +159,8 @@ static void others(void) /* what is refused, and mounting over a directory */
     CHECK(vol("make", dev, "a/b", "--force", 1) == 1 && vol("make", "/dev/null", "again", "--force", 1) == 1 && vol("mount", "/dev/null", 0, 0, 1) == 1);
     CHECK(vol("make", dev + 5, "it", "--force", 0) == 0);
     CHECK(!mkdir("/tmp/m", 0700) && put("/tmp/m/under", "x", 1) && !stat("/tmp/m", &was));
-    FAILS(mount(dev, "/tmp/m", "ext4", 0, 0), ENODEV);
+    FAILS(mount(dev, "/tmp/m", "ext4", 0, 0), EINVAL); /* it is not one */
+    FAILS(mount(dev, "/tmp/m", "xfs", 0, 0), ENODEV);
     CHECK(!mount(dev, "/tmp/m", "mfs", MS_RDONLY, 0)); /* nobody writes there, until it is said otherwise */
     FAILS(open("/tmp/m/f", O_WRONLY | O_CREAT, 0644), EROFS);
     CHECK(!mount(0, "/tmp/m", 0, MS_REMOUNT, 0) && put("/tmp/m/f", "x", 1) && !unlink("/tmp/m/f") && !umount("/tmp/m"));

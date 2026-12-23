@@ -216,6 +216,15 @@ static long blk_write(File *f, uint64_t buf, uint64_t n, uint64_t off)
     long r = blk_rw(f, buf, n, off, true);
     return r > 0 && (f->flags & 0x1000 /* O_DSYNC */) && flush(f->priv) ? -EIO : r;
 }
+static uint64_t seq_of(Blk *b) /* the disk's number, also for its partitions: as /sys has it (sysdev.c) */
+{
+    uint64_t r = 0;
+    mutex_lock(&taking);
+    for (Blk *d = parts_first(); d; d = d->next)
+        if (!((Part *)d->dev)->index && ((Part *)d->dev)->of == ((Part *)b->dev)->of) r = (((Part *)d->dev)->rdev & 0xff) + 1;
+    mutex_unlock(&taking);
+    return r;
+}
 static long blk_ioctl(File *f, uint64_t what, uint64_t arg)
 {
     Blk *b = f->priv;
@@ -223,6 +232,7 @@ static long blk_ioctl(File *f, uint64_t what, uint64_t arg)
     switch ((uint32_t)what) {
     case 0x80081272: break;                    /* BLKGETSIZE64 */
     case 0x1260: v /= 512; break;              /* BLKGETSIZE */
+    case 0x80081280: v = seq_of(b); break;     /* BLKGETDISKSEQ: udev wants to know that it is still the same disk */
     case 0x1268: case 0x127b: v = b->block_size; return copy_out(arg, &v, 4) ? -EFAULT : 0; /* BLKSSZGET, BLKPBSZGET */
     case 0x125f: return rescan(b);             /* BLKRRPART */
     case 0x1261: return flush(b) ? -EIO : 0;   /* BLKFLSBUF */
