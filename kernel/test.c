@@ -126,7 +126,8 @@ static void worker(void *arg)
 }
 static void pinned(void *arg) { *(uint32_t *)arg = this_cpu()->id + 1; }
 
-/* Two threads that never give up the processor they share: both make progress only if the time slice takes it away. */
+/* Two threads that never give up the processor they share: both make progress only if the time slice takes it away,
+   and the one that is nicer by ten makes a ninth or so of the other's. */
 static atomic_ulong hog_n[2];
 static atomic_bool hog_stop;
 static void hog(void *arg)
@@ -169,11 +170,13 @@ static void test_sched(void)
     kfree(t);
 
     int cpu = ncpu > 1 ? 1 : 0;
-    Thread *h0 = thread_spawn(hog, (void *)0, "hog0", cpu), *h1 = thread_spawn(hog, (void *)1, "hog1", cpu);
+    Thread *h0 = thread_spawn(hog, (void *)0, "hog0", cpu), *h1 = thread_create(hog, (void *)1, "hog1", cpu, nullptr);
+    h1->nice = 10;
+    thread_start(h1);
     thread_sleep(200000000);
     atomic_store(&hog_stop, true);
     thread_join(h0), thread_join(h1);
-    CHECK(atomic_load(&hog_n[0]) > 1000 && atomic_load(&hog_n[1]) > 1000);
+    CHECK(atomic_load(&hog_n[1]) > 1000 && atomic_load(&hog_n[0]) > 4 * atomic_load(&hog_n[1]) && atomic_load(&hog_n[0]) < 20 * atomic_load(&hog_n[1]));
 
     Thread *p0 = thread_spawn(pingpong, (void *)0, "ping", 0), *p1 = thread_spawn(pingpong, (void *)1, "pong", ncpu > 1 ? ncpu - 1 : 0);
     thread_join(p0), thread_join(p1);

@@ -137,7 +137,7 @@ static struct {
 } came; /* (tree) the last name walk() went by */
 static const char *points_to(Node *n, size_t *len) /* what a symbolic link says; null: nothing */
 {
-    Proc *p = this_cpu()->cur->proc;
+    Proc *p = this_thread()->proc;
     const char *s = n->made ? (p ? p->exe : nullptr) : n->link;
     *len = !s ? 0 : n->made ? strlen(s) : n->size;
     return s;
@@ -399,7 +399,7 @@ static long made_read(File *f, uint64_t buf, uint64_t n, uint64_t off)
    they are unmapped: nothing here moves memory about. */
 static long pagemap_read(File *, uint64_t buf, uint64_t n, uint64_t off)
 {
-    uint64_t root = this_cpu()->cur->proc->space->root, v[64];
+    uint64_t root = this_thread()->proc->space->root, v[64];
     if ((off | n) & 7) return -EINVAL;
     uint64_t done = 0, va = off / 8 * PAGE;
     while (done < n && va < USER_END && off / 8 < USER_END / PAGE) {
@@ -556,7 +556,7 @@ static long pipe_write(File *f, uint64_t buf, uint64_t n, uint64_t)
         }
     }
     spin_unlock(&p->lock, fl);
-    Thread *t = this_cpu()->cur;
+    Thread *t = this_thread();
     if (err == -EPIPE) sig_send(t->proc, t->tid, 13 /* SIGPIPE */, nullptr); /* acted on as the call returns, with the file let go */
     return done ? (long)done : err;
 }
@@ -1281,7 +1281,7 @@ static long poll_wait_for(Proc *p, PollFd *fds, uint64_t n, uint64_t deadline /*
 /* poll and ppoll: uts a timespec or null (ms then counts, negative for ever); umask: signals blocked meanwhile */
 static long sys_poll(Proc *p, uint64_t ufds, uint64_t n, long ms, uint64_t uts, uint64_t umask, uint64_t masksize)
 {
-    Thread *t = this_cpu()->cur;
+    Thread *t = this_thread();
     uint64_t ts[2], deadline = ms < 0 ? 0 : poll_deadline((uint64_t)ms * 1000000);
     if (n > 4 * NFD) return -EINVAL;
     if (uts && copy_in(ts, uts, 16)) return -EFAULT;
@@ -1301,7 +1301,7 @@ static long sys_poll(Proc *p, uint64_t ufds, uint64_t n, long ms, uint64_t uts, 
 static long sys_select(Proc *p, uint64_t n, const uint64_t uset[3], uint64_t deadline, uint64_t umask, uint64_t masksize)
 {
     static const uint16_t want[3] = {POLLIN, POLLOUT, POLLPRI}, got[3] = {POLLIN | POLLHUP | POLLERR, POLLOUT | POLLERR, POLLPRI};
-    Thread *t = this_cpu()->cur;
+    Thread *t = this_thread();
     uint64_t set[3][NFD / 64] = {0}, bytes = UP(n, 64) / 8;
     PollFd *fds = n <= NFD ? kmalloc(NFD * sizeof *fds) : nullptr;
     uint64_t nf = 0;

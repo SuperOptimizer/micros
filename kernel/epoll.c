@@ -245,7 +245,7 @@ static File *ep_get(Proc *p, uint64_t fd, long *r)
 }
 bool epoll_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
 {
-    Thread *t = this_cpu()->cur;
+    Thread *t = this_thread();
     File *e, *f;
     Event ev = {0};
     uint64_t ts[2], deadline = 0;

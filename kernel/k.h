@@ -125,10 +125,18 @@ struct Cpu {
     /* sched.c: this processor's run queue; `lock` guards all of it and the state of every thread that lives here */
     Spin lock;
     Thread *rq_head, *rq_tail, *sleepers /* by wake time */, *prev /* who ran before cur, until the switch is finished */;
+    atomic_uint spare;  /* how many on the run queue another processor may take: processes' threads */
+    atomic_bool poked;  /* somebody has told it, idle, that there are some */
     uint64_t timer_ns; /* when the timer is set for; 0: not set */
-    uint64_t switches, irqs;
+    uint64_t switches, irqs, taken /* threads, from others' queues */;
 };
-static_assert(offsetof(Cpu, kstack) == 8 && offsetof(Cpu, user_rsp) == 16);
+static_assert(offsetof(Cpu, kstack) == 8 && offsetof(Cpu, user_rsp) == 16 && offsetof(Cpu, cur) == 32);
+static inline Thread *this_thread(void) /* in one load: between two of them a process's thread may move to another processor */
+{
+    Thread *t;
+    __asm__ volatile("movq %%gs:32, %0" : "=r"(t));
+    return t;
+}
 extern Cpu *cpus[MAX_CPUS];
 extern int ncpu;
 extern uint32_t xsave_size; /* of a thread's saved vector and floating-point state */
@@ -289,7 +297,7 @@ void smp_init(void);
 void smp_call(void (*fn)(void *), void *arg); /* fn on every other running processor, in interrupt context; returns when
                                                  all are done. Not with a spinlock held: its other takers could not answer. */
 
-/* sched.c: threads. A thread lives on one processor (pinned workers are the common case here). */
+/* sched.c: threads. A kernel thread lives on one processor; a process's moves when another has nothing to do. */
 typedef struct {
     Thread *head, *tail; /* guarded by the lock of whatever is being waited for */
 } WaitQ;
@@ -300,7 +308,7 @@ typedef struct { /* what comes with a signal: siginfo's si_code, the sender or t
 struct Thread {
     uint64_t sp; /* its stack pointer while it is not running (entry.S, ctx_switch) */
     void *stack;
-    Cpu *cpu;
+    Cpu *_Atomic cpu; /* where it runs, waits its turn or sleeps; changes under the locks of both (sched.c) */
     /* under cpu->lock */
     int state;
     bool on_cpu;  /* its stack is in use; cleared once the processor has left it */
@@ -326,6 +334,7 @@ struct Thread {
     atomic_uint counting;         /* odd: they are just being changed */
     bool in_kernel;               /* for a system call: whose time it is */
     int tid;
+    int nice; /* -20 to 19: how long its turns are */
     atomic_uint attention; /* ATT_ bits: something to see to before it goes back to its program, or sleeps on */
     Thread *pnext;         /* the process's threads (proc->sig) */
     uint64_t tid_addr;     /* where its end is announced to the others: zeroed, and a futex wake */
@@ -649,7 +658,7 @@ typedef struct Space_ { /* an address space and what is where in it: shared by a
     Vma *vmas;          /* the ranges mmap gave out, highest first, neighbours merged */
     Vma *unforked;      /* the ranges, of all that is mapped, that a child is not to have (MADV_DONTFORK), in the same order */
     DevMap *devs;       /* of them, those that are a device's */
-    Image *image;       /* the pages it shares with others that run the same program, or null */
+    Image *image[2];    /* the pages it shares with others that run the same program, and the same dynamic linker, or null */
     RwLock lent;        /* held for reading while a disk writes straight into its pages or reads from them: none is given back meanwhile (after `lock`, and after a file's) */
     _Atomic uint64_t stack_lo; /* the lowest address of the stack that has memory */
 } Space;
@@ -689,6 +698,7 @@ struct Proc {
 };
 #define USER_MIN   (64 * KiB)            /* nothing is mapped below: a null pointer faults */
 #define PIE_BASE   0x0000555555400000ull /* where a position-independent executable goes */
+#define INTERP_BASE 0x00005ff000000000ull /* where its dynamic linker goes */
 #define MMAP_BASE  0x0000600000000000ull /* mmap hands out addresses from MMAP_TOP down to here */
 #define MMAP_TOP   0x00007f0000000000ull
 #define STACK_TOP  0x00007fffffe00000ull
@@ -709,6 +719,7 @@ void proc_times(Proc *p, uint64_t t[4]); /* ns: by the program, by the kernel fo
 long put_rusage(uint64_t to, const uint64_t t[2]); /* as getrusage says it, with nothing else counted */
 long proc_pgid(Proc *p, int pid, int set); /* getpgid, or with set >= 0 setpgid, of p itself (pid 0) or one of its children */
 int proc_ppid(Proc *p);
+long proc_nice(Proc *p, int which, int who, const int *set); /* getpriority, as the system call gives it (20 - nice), or setpriority */
 long pidfd_open(Proc *p, uint64_t pid, uint64_t flags);
 long proc_kill(Proc *from /* or null: the kernel */, long pid, int tid, int sig); /* kill(2)'s pid; tid: that thread alone (tgkill) */
 Node *proc_cwd(Proc *p);      /* a reference to its working directory */
@@ -717,7 +728,13 @@ bool vma_remove(Vma **list, uint64_t start, uint64_t end); /* (sys.c) false: no 
 
 /* image.c: executables */
 #define PHDR_SIZE 56 /* a program header's, as a program is told */
-bool image_load(Space *s, Node *n, uint64_t *entry, uint64_t *phdr, uint64_t *phnum);
+typedef struct {
+    uint64_t entry, phdr, phnum;
+    uint64_t base, start; /* where its dynamic linker is, or 0; and where the process begins: in that, or at entry */
+    char *interp;         /* the linker's path, the caller's to free; or null */
+} Loaded;
+bool image_load(Space *s, Node *n, Loaded *l);       /* the program; false: it is none, or there is no memory */
+bool image_load_linker(Space *s, Node *n, Loaded *l); /* and what it names as its interpreter, once l->interp is found */
 Image *image_ref(Image *m);
 void image_put(Image *m);
 

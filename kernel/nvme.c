@@ -176,7 +176,7 @@ static void ring(Queue *q)
     }
 }
 /* q's lock held, with f from taking it: may this thread sleep until an interrupt? Not with interrupts off, nor the idle thread. */
-static bool sleepy(Nvme *n, uint64_t f) { return !n->poll && sched_up && (f & RFLAGS_IF) && this_cpu()->cur != this_cpu()->idle; }
+static bool sleepy(Nvme *n, uint64_t f) { return !n->poll && sched_up && (f & RFLAGS_IF) && this_thread() != this_cpu()->idle; }
 static void pause(Nvme *n, Queue *q) /* for who may not */
 {
     reap(q), expire(n, q);

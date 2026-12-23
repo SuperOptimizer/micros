@@ -22,6 +22,7 @@ static_assert(sizeof(Phdr) == PHDR_SIZE);
 struct Image {
     uint64_t root, bytes; /* its pages, in an address space that nothing runs in; and how much that is */
     uint64_t changes;     /* the file's count of them when it was read */
+    uint64_t bias;        /* how far from its own addresses it is */
     Node *node;           /* the file whose image it is; null once it is that no more */
     int users;            /* address spaces */
     Image *next, *prev;   /* while there are none: among those that wait, the longest first */
@@ -100,14 +101,14 @@ static Image *image_get(Node *n, uint64_t changes, const Phdr *ph, uint32_t whic
 {
     uint64_t f = spin_lock(&lock);
     Image *m = atomic_load(&n->image), *old = nullptr;
-    if (m && m->changes == changes) {
+    if (m && m->changes == changes && m->bias == bias) {
         if (!m->users++) unidle(m);
         spin_unlock(&lock, f);
         return m;
     }
     spin_unlock(&lock, f);
     if (!(m = kzalloc(sizeof *m))) return nullptr;
-    m->users = 1, m->changes = changes;
+    m->users = 1, m->changes = changes, m->bias = bias;
     bool ok = (m->root = space_new());
     for (int i = 0; ok && i < 32; i++)
         if (which >> i & 1) {
@@ -133,8 +134,9 @@ static Image *image_get(Node *n, uint64_t changes, const Phdr *ph, uint32_t whic
     return m;
 }
 
-/* The program in file n into s, which is new and empty. Static executables only: one with an interpreter (a dynamic linker) is refused. */
-bool image_load(Space *s, Node *n, uint64_t *entry, uint64_t *phdr, uint64_t *phnum)
+/* The segments of file n into s, where there is nothing else yet: a program's (which 0), or its dynamic linker's (1), which is a program
+   that needs none. That maps the libraries itself, from the outside, as on Linux. */
+static bool load(Space *s, Node *n, int which, Loaded *l)
 {
     Ehdr eh;
     Phdr ph[32];
@@ -143,16 +145,21 @@ bool image_load(Space *s, Node *n, uint64_t *entry, uint64_t *phdr, uint64_t *ph
     if (node_read(n, &eh, sizeof eh, 0) != sizeof eh || memcmp(eh.ident, "\177ELF\2\1", 6) || eh.machine != 62 || (eh.type != 2 && eh.type != 3) ||
         eh.phentsize != sizeof(Phdr) || eh.phnum > countof(ph) || node_read(n, ph, eh.phnum * sizeof *ph, eh.phoff) != (long)(eh.phnum * sizeof *ph))
         return false;
-    uint64_t bias = eh.type == 3 ? PIE_BASE : 0, top = 0;
+    if (which && eh.type != 3) return false;
+    uint64_t bias = which ? INTERP_BASE : eh.type == 3 ? PIE_BASE : 0, top = 0, phdr = 0, limit = which ? MMAP_BASE : INTERP_BASE;
     uint32_t shared = 0;
-    *phdr = 0, *phnum = eh.phnum;
     for (int i = 0; i < eh.phnum; i++) {
-        if (ph[i].type == 3) return false;
+        if (ph[i].type == 3) {
+            uint64_t len = ph[i].filesz;
+            if (which || l->interp || len < 2 || len > PATH_MAX || !(l->interp = kmalloc(len)) || node_read(n, l->interp, len, ph[i].offset) != (long)len ||
+                l->interp[len - 1])
+                return false;
+        }
         if (ph[i].type != 1) continue;
-        if (ph[i].vaddr >= MMAP_BASE - bias || ph[i].memsz >= MMAP_BASE - bias - ph[i].vaddr || ph[i].filesz > ph[i].memsz) return false;
+        if (ph[i].vaddr >= limit - bias || ph[i].memsz >= limit - bias - ph[i].vaddr || ph[i].filesz > ph[i].memsz) return false;
         uint64_t va = ph[i].vaddr + bias, lo = DOWN(va, PAGE), hi = UP(va + ph[i].memsz, PAGE);
         if (lo < USER_MIN) return false;
-        if (ph[i].offset <= eh.phoff && eh.phoff - ph[i].offset < ph[i].filesz) *phdr = va + eh.phoff - ph[i].offset;
+        if (ph[i].offset <= eh.phoff && eh.phoff - ph[i].offset < ph[i].filesz) phdr = va + eh.phoff - ph[i].offset;
         top = MAX(top, hi);
         if (!(ph[i].flags & 2) && ph[i].memsz) shared |= 1u << i;
     }
@@ -161,9 +168,13 @@ bool image_load(Space *s, Node *n, uint64_t *entry, uint64_t *phdr, uint64_t *ph
             if (i != j && ph[i].type == 1 && ph[j].type == 1 && DOWN(ph[i].vaddr, PAGE) < UP(ph[j].vaddr + ph[j].memsz, PAGE) &&
                 DOWN(ph[j].vaddr, PAGE) < UP(ph[i].vaddr + ph[i].memsz, PAGE))
                 shared &= ~(1u << i);
-    if (shared && (!(s->image = image_get(n, changes, ph, shared, bias)) || uvm_share(s->root, s->image->root))) return false;
+    if (shared && (!(s->image[which] = image_get(n, changes, ph, shared, bias)) || uvm_share(s->root, s->image[which]->root))) return false;
     for (int i = 0; i < eh.phnum; i++)
         if (ph[i].type == 1 && !(shared >> i & 1) && !fill(s->root, n, &ph[i], ph[i].vaddr + bias, prot(&ph[i]))) return false;
-    *entry = eh.entry + bias, s->brk0 = s->brk = top;
-    return top && *entry < top;
+    l->start = eh.entry + bias;
+    if (which) l->base = bias;
+    else l->entry = l->start, l->phdr = phdr, l->phnum = eh.phnum, s->brk0 = s->brk = top;
+    return top && l->start < top;
 }
+bool image_load(Space *s, Node *n, Loaded *l) { return load(s, n, 0, l); }
+bool image_load_linker(Space *s, Node *n, Loaded *l) { return load(s, n, 1, l); }

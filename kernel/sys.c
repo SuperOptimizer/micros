@@ -443,7 +443,7 @@ static void side(Thread *t, bool kernel)
 static void call(Frame *f);
 void syscall(Frame *f)
 {
-    Thread *t = this_cpu()->cur;
+    Thread *t = this_thread();
     side(t, true);
     call(f);
     side(t, false);
@@ -451,7 +451,7 @@ void syscall(Frame *f)
 static void call(Frame *f)
 {
     static atomic_ulong warned[8];
-    Thread *t = this_cpu()->cur;
+    Thread *t = this_thread();
     Proc *p = t->proc;
     Space *s = p->space;
     const uint64_t arg[6] = {f->rdi, f->rsi, f->rdx, f->r10, f->r8, f->r9}, a = arg[0], b = arg[1], c = arg[2], d = arg[3], zero[18] = {0};
@@ -486,6 +486,8 @@ static void call(Frame *f)
         break;
     case 35: r = sys_sleep(a, b, false, 0); break;                                /* nanosleep */
     case 39: r = p->pid; break;                                                /* getpid */
+    case 140: r = proc_nice(p, (int)a, (int)b, nullptr); break;                /* getpriority */
+    case 141: r = proc_nice(p, (int)a, (int)b, &(int){(int)c}); break;         /* setpriority */
     case 186: r = t->tid; break;                                               /* gettid */
     case 56: r = proc_clone(f, a, b, c, d, arg[4]); break;                     /* clone */
     case 57: r = proc_clone(f, 0, 0, 0, 0, 0); break;                          /* fork */

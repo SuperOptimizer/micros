@@ -83,7 +83,7 @@ bool sig_child(Proc *parent, Proc *child)
 }
 bool sig_fault(int sig, int code, uint64_t addr)
 {
-    Thread *t = this_cpu()->cur;
+    Thread *t = this_thread();
     Proc *p = t->proc;
     uint64_t f = spin_lock(&p->sig);
     bool caught = p->act[sig - 1].handler > SIG_IGN && !(t->sigmask & BIT(sig)); /* blocked or not caught: the fault is the end */
@@ -211,7 +211,7 @@ static long sig_return(Thread *t, Frame *f)
 
 void sig_deliver(Frame *f, long nr)
 {
-    Thread *t = this_cpu()->cur;
+    Thread *t = this_thread();
     Proc *p = t->proc;
     for (;;) {
         irq_off(); /* from the last look until the thread is back in its program, where an interrupt brings it here again */

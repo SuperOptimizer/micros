@@ -244,8 +244,20 @@ static void free_table(uint64_t *t, int level, int n)
         }
     }
 }
-void space_free(uint64_t root) /* not the address space in use on any processor */
+static void leave(void *arg)
 {
+    if (this_cpu()->user_root == *(uint64_t *)arg) user_root_set(0);
+}
+/* Nobody is in it any more. But a processor that one of its threads was on, and that has run nothing but the kernel since,
+   still has it loaded, wherever the thread went from there: it lets go of it first. */
+void space_free(uint64_t root)
+{
+    atomic_thread_fence(memory_order_seq_cst);
+    for (int i = 0; i < ncpu; i++)
+        if (atomic_load(&cpus[i]->user_root) == root) {
+            smp_call(leave, &root);
+            break;
+        }
     free_table(P2V(root), 3, 256);
     page_free(root, 0);
 }

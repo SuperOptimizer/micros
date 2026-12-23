@@ -14,6 +14,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -131,6 +133,91 @@ static void *do_exec(void *)
 }
 static void *nothing(void *arg) { return arg; }
 
+/* ---- who runs where, and for how long ---- */
+
+static double clock_ms(clockid_t c)
+{
+    struct timespec t;
+    clock_gettime(c, &t);
+    return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6;
+}
+/* Processes that want a processor each, started where the ones that go round the processors by turns all start on the same: they
+   must not have to share it while the others have nothing to do. */
+static void spread(void)
+{
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    int keep = (int)(ncpu < 4 ? ncpu : 4), go[2], st;
+    if (keep < 2) return;
+    CHECK(!pipe(go));
+    for (int i = 0; i < keep * ncpu; i++) {
+        pid_t pid = fork();
+        CHECK(pid >= 0);
+        if (pid) continue;
+        char c;
+        close(go[1]);
+        if (read(go[0], &c, 1) || i % ncpu) _exit(0); /* all at once, when everyone is there */
+        while (clock_ms(CLOCK_PROCESS_CPUTIME_ID) < 200) {}
+        _exit(0);
+    }
+    close(go[0]);
+    double t = clock_ms(CLOCK_MONOTONIC);
+    close(go[1]);
+    while (wait(&st) > 0) CHECK(!st);
+    t = clock_ms(CLOCK_MONOTONIC) - t;
+    CHECK(t < 200 * keep * .75);
+    if (failed) printf("threads: %d times 200 ms on %ld processors took %.0f ms\n", keep, ncpu, t);
+}
+/* What a thread has in its registers is there again after every sleep and every turn, on whichever processor. The number is a new
+   one each time: an old one is from the last time it was there. */
+static atomic_int moves;
+static void *carry(void *arg)
+{
+    long id = (long)arg, bad = 0;
+    int was = sched_getcpu();
+    for (long i = 1; i <= 300; i++) {
+        long v = id << 32 | i, a, b, r = 35; /* nanosleep */
+        struct timespec ts = {0, (id * 7 + i) % 5 * 20000};
+        __asm__ volatile("movq %3, %%xmm3\n movq %3, %%xmm14\n syscall\n mov %4, %%rcx\n1: dec %%rcx\n jnz 1b\n movq %%xmm3, %1\n movq %%xmm14, %2"
+                         : "+a"(r), "=&r"(a), "=&r"(b) : "r"(v), "r"(2000 + (id + i) % 7 * 20000), "D"(&ts), "S"(0L) : "rcx", "r11", "xmm3", "xmm14", "memory");
+        bad += a != v || b != v || r;
+        int now = sched_getcpu();
+        if (now != was) moves++;
+        was = now;
+    }
+    return (void *)bad;
+}
+/* Niceness is each thread's own, handed on to what it starts. */
+static void *nicer(void *)
+{
+    CHECK(!setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10) && getpriority(PRIO_PROCESS, 0) == 10);
+    return NULL;
+}
+static void turns(void)
+{
+    enum { MANY = 12 };
+    pthread_t t[MANY];
+    int st;
+    for (long i = 0; i < MANY; i++) CHECK(!pthread_create(&t[i], NULL, carry, (void *)(i + 1)));
+    for (long i = 0; i < MANY; i++) {
+        void *bad;
+        CHECK(!pthread_join(t[i], &bad) && !bad);
+    }
+    CHECK(!pthread_create(&t[0], NULL, nicer, NULL) && !pthread_join(t[0], NULL));
+    CHECK(!getpriority(PRIO_PROCESS, 0));
+    pid_t pid = fork();
+    if (!pid) {
+        CHECK(!setpriority(PRIO_PROCESS, 0, 100) && getpriority(PRIO_PROCESS, 0) == 19);
+        if (!fork()) _exit(getpriority(PRIO_PROCESS, 0) != 19 || getpriority(PRIO_PROCESS, getppid()) != 19);
+        CHECK(wait(&st) > 0 && !st);
+        _exit(failed);
+    }
+    CHECK(waitpid(pid, &st, 0) == pid && !st);
+    errno = 0;
+    CHECK(getpriority(PRIO_PROCESS, 0x3ffffff0) == -1 && errno == ESRCH);
+    errno = 0;
+    CHECK(getpriority(7, 0) == -1 && errno == EINVAL);
+}
+
 int main(void)
 {
     pthread_t t[N], a, b;
@@ -142,6 +229,8 @@ int main(void)
     for (long i = 0; i < N; i++) CHECK(!pthread_create(&t[i], NULL, count, (void *)(i + 1)));
     for (long i = 0; i < N; i++) CHECK(!pthread_join(t[i], &ret) && (long)ret == (i + 1) * ROUNDS);
     CHECK(counter == (long)N * ROUNDS && mine == 0);
+    spread();
+    turns();
 
     CHECK(!pthread_create(&a, NULL, produce, NULL) && !pthread_create(&b, NULL, consume, NULL));
     CHECK(!pthread_join(a, NULL) && !pthread_join(b, &ret) && (long)ret == (long)ITEMS * (ITEMS + 1) / 2);
@@ -217,6 +306,6 @@ int main(void)
     CHECK(pid > 0 && !kill(pid, SIGTERM) && waitpid(pid, &st, 0) == pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM);
 
     if (failed) return 1;
-    printf("threads: ok (%d threads on %d processors)\n", N, __builtin_popcountl(atomic_load(&cpus_seen)));
+    printf("threads: ok (%d threads on %d processors, %d moves)\n", N, __builtin_popcountl(atomic_load(&cpus_seen)), atomic_load(&moves));
     return 0; /* with the napping thread still there */
 }

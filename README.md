@@ -56,7 +56,8 @@ real machine" is how to try, and what it will and will not do to the machine.
   the clock, its rate from CPUID or measured against the HPET, the ACPI timer or the PIT (`clock=` picks one); a
   one-shot timer. A machine check is reported like any other fault.
 - **Threads:** kernel threads on per-processor run queues, preemptive, with sleep, join and wait queues; no timer tick
-  while a processor has at most one runnable thread.
+  while a processor has at most one runnable thread. A processor with nothing to do takes a process's thread that waits its turn
+  on another. Niceness is the length of a turn.
 - **PCI Express:** every function, from ACPI's MCFG; BARs, capabilities, MSI-X.
 - **Devices for programs:** a program can drive a PCI device itself, which is how the GPUs are to be driven. The interface is Linux's
   (VFIO, the kind without an I/O MMU): `/dev/vfio`, the device as an open file, its BARs read and written or mapped (a card's memory also with
@@ -197,6 +198,14 @@ and `mkcurl.sh` before `mkgit.sh`, and the authorities one trusts have to be in 
 file system has them, `ROOT=` puts them in the initrd. TLS is 1.2, BearSSL's newest: a server that speaks only 1.3 is out of reach. `ssh` wants an ssh client. Without git in that file system the test leaves it out, and
 five of microbuild's tests fail on both systems for want of it.
 
+**Ubuntu's programs** run as they are: the kernel starts a program's dynamic linker, and that maps the libraries. With the `/usr` of
+Ubuntu 24.04's base system on a volume and links to it in `/`, its bash, coreutils, perl, tar, find, dpkg and apt do much of what they do on Linux. What they
+miss first: extended attributes, `/dev/fd`, `/proc` by process, pseudo-terminals, `chroot`, users other than root.
+
+`bench` (`tests/glibc/bench.c`, in the initrd) says what the kernel's everyday work costs, and runs on Linux as well. Under the same QEMU without KVM, against
+Linux 6.8, files, fork, exec, touching new memory and loopback TCP take a tenth to a half of its time. `mmap` takes seven times as long, `mprotect` over four, waking
+a thread or a process across a pipe 1.3 to 2 times, and 64 MiB asked for and not used 300 times: memory is there at once, here. An emulator's times are not a processor's.
+
 **micros builds micros.** `SELF=1 microbuild`, there, makes the whole image that a machine starts from in 3.6 s, in QEMU without
 KVM and on four processors: the kernel, the first files with their test programs, and the loader, all by mcc with the `sh` and
 `tar` of that root file system. `microbuild test //tests:tools` has it do so, wants the bytes that the same tools make on Linux, then starts a
@@ -207,10 +216,10 @@ On Linux `MCC=../microc/build/stage0/mcc microbuild` uses mcc for the kernel and
 do. The code is about a third larger than clang's; how fast it is has not been measured. No linker for Windows executables is needed,
 though firmware wants one of those: the loader is linked like any other program, and its first bytes are the headers, by hand (`boot/head.S`).
 
-Not there yet: stopping and continuing a process (^Z does nothing), moving a thread to another processor
+Not there yet: stopping and continuing a process (^Z does nothing), choosing a thread's processor
 (`sched_setaffinity` is accepted and ignored), an epoll inside an epoll,
 IPv6, datagrams and names outside the tree for sockets within the machine, the rest of `/proc` (so `ps`
-has nothing to show), memory that a forked child has without its contents (`MADV_WIPEONFORK` is accepted and ignored), executables that need a dynamic linker; writable shared mappings of
+has nothing to show), memory that a forked child has without its contents (`MADV_WIPEONFORK` is accepted and ignored), writable shared mappings of
 files on a volume, devices on a volume, a volume mounted on a directory of another or only for reading, changing the partitions
 of a disk that has a volume mounted. What is not under a volume's name is gone at reboot.
 System calls return through `iretq`; the `sysretq` fast path is not written.
@@ -401,9 +410,11 @@ requeue is written and not tested: the C library the tests are linked against do
   written out, not before: a file of gigabytes, written in pieces, lies in few long runs, which is what reading it at the
   drive's speed takes.
 - **Linux's system calls.** Our tools are static Linux executables already; the same files should run on both.
-- **Pinned threads, no tick.** A thread lives on one processor: a process's threads are dealt round the processors as
-  they are made, and stay. A processor running one thread takes no timer interrupts.
-- **Devices by MSI-X, queues per processor.** A thread stays where it is, so what it asks a drive for
+- **Threads stay put, no tick.** A process's threads are dealt round the processors as they are made, and each stays where
+  it is while that processor has time for it. Only a processor with nothing to do takes a waiting one from another: nothing is
+  evened out among processors that are all busy, so there three threads may share one while two share the next. A
+  processor running one thread takes no timer interrupts.
+- **Devices by MSI-X, queues per processor.** A thread mostly stays where it is, so what it asks a drive for
   is asked, answered and noticed on one processor.
 - **Plain C23.** Everything a compiler has to be special for is in `x86.h`, two `.S` files and the loader. clang and
   mcc both build the kernel, and microbuild is all that runs them: there is no Makefile.

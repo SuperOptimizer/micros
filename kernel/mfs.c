@@ -258,7 +258,7 @@ static long trim(Vol *v, uint64_t from, uint64_t to, uint64_t least, bool all)
             else told += p->held;
             p->held = 0;
             mutex_unlock(&v->lock), mutex_unlock(&p->trimming);
-            if (all && (atomic_load(&this_cpu()->cur->attention) & (ATT_SIG | ATT_KILL))) r = r ? r : -ERESTART;
+            if (all && (atomic_load(&this_thread()->attention) & (ATT_SIG | ATT_KILL))) r = r ? r : -ERESTART;
         }
     }
     kfree(runs);

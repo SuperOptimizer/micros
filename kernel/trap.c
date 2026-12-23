@@ -99,7 +99,7 @@ static void exception(Frame *f)
    to what has come up for it meanwhile, a signal or the end of its process. */
 static void back_to_user(Frame *f)
 {
-    if ((f->cs & 3) && atomic_load(&this_cpu()->cur->attention)) sig_deliver(f, -1);
+    if ((f->cs & 3) && atomic_load(&this_thread()->attention)) sig_deliver(f, -1);
 }
 void trap(Frame *f)
 {

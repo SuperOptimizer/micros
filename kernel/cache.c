@@ -363,7 +363,7 @@ static long straight(Node *n, uint64_t buf, uint64_t at, uint64_t want, bool wri
 {
     enum { LEGS = 4 };
     Blk *b = n->vol->b;
-    Space *s = this_cpu()->cur->proc->space;
+    Space *s = this_thread()->proc->space;
     Flight t = {.failed = ~0ull};
     Leg leg[LEGS] = {0};
     uint64_t off = 0, run, f;

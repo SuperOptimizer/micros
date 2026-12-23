@@ -105,7 +105,7 @@ static long tty_write(File *, uint64_t buf, uint64_t n, uint64_t)
 }
 static long tty_ioctl(File *, uint64_t cmd, uint64_t arg)
 {
-    Proc *p = this_cpu()->cur->proc;
+    Proc *p = this_thread()->proc;
     Termios t;
     uint64_t f;
     long r = 0;

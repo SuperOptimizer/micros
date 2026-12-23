@@ -112,11 +112,12 @@ static inline void irq_restore(uint64_t f)
     if (f & RFLAGS_IF) irq_on();
 }
 
-/* the Cpu of the processor we are on: gs points at it, and its first field at itself */
+/* the Cpu of the processor we are on: gs points at it, and its first field at itself. Asked anew every time (volatile): on the far
+   side of a switch it may be another. */
 static inline struct Cpu *this_cpu(void)
 {
     struct Cpu *c;
-    __asm__("movq %%gs:0, %0" : "=r"(c));
+    __asm__ volatile("movq %%gs:0, %0" : "=r"(c));
     return c;
 }
 

@@ -15,8 +15,8 @@ static WaitQ dead_wait;
 static atomic_int next_pid = 1;
 extern char ucopy_faultq[], ucopy_fault[], ucopy_fixup[];
 
-static Thread *me(void) { return this_cpu()->cur; }
-static Proc *cur(void) { return this_cpu()->cur->proc; }
+static Thread *me(void) { return this_thread(); }
+static Proc *cur(void) { return this_thread()->proc; }
 
 uint64_t rand64(void)
 {
@@ -56,7 +56,8 @@ void space_put(Space *s) /* not the one this processor is on, if it is the last 
     vfio_gone(s);
     space_free(s->root);
     for (DevMap *m = s->devs, *n; m; m = n) n = m->next, file_put(m->f), kfree(m);
-    if (s->image) image_put(s->image);
+    for (int i = 0; i < 2; i++)
+        if (s->image[i]) image_put(s->image[i]);
     for (Vma *v = s->vmas, *n; v; v = n) n = v->next, kfree(v);
     for (Vma *v = s->unforked, *n; v; v = n) n = v->next, kfree(v);
     kfree(s);
@@ -66,7 +67,8 @@ static Space *space_clone(Space *from) /* the caller's own, copied: fork */
     Space *s = space_create();
     Vma **pp = s ? &s->vmas : nullptr, *c = nullptr;
     if (!s) return nullptr;
-    if (from->image) s->image = image_ref(from->image);
+    for (int i = 0; i < 2; i++)
+        if (from->image[i]) s->image[i] = image_ref(from->image[i]);
     s->brk0 = from->brk0, s->brk = from->brk, s->stack_lo = from->stack_lo;
     for (Vma *v = from->vmas; v && (c = kmalloc(sizeof *c)); v = v->next, pp = &c->next) *c = (Vma){v->start, v->end, nullptr}, *pp = c;
     bool ok = c || !from->vmas;
@@ -296,6 +298,25 @@ long proc_pgid(Proc *p, int pid, int set)
     spin_unlock(&procs, f);
     return r;
 }
+long proc_nice(Proc *self, int which, int who, const int *set) /* which: 0 a thread, 1 a process group, 2 a user, of whom there is one */
+{
+    if (which < 0 || which > 2) return -EINVAL;
+    if (which == 2 && who) return -ESRCH;
+    int tid = which || who ? who : this_thread()->tid, best = 0;
+    uint64_t f = spin_lock(&procs);
+    for (Proc *p = all; p; p = p->next) {
+        if (which == 1 && p->pgid != (who ? who : self->pgid)) continue;
+        spin_acquire(&p->sig);
+        for (Thread *t = p->threads; t; t = t->pnext) {
+            if (!which && t->tid != tid) continue;
+            if (set) t->nice = MIN(MAX(*set, -20), 19);
+            best = MAX(best, 20 - t->nice);
+        }
+        spin_release(&p->sig);
+    }
+    spin_unlock(&procs, f);
+    return !best ? -ESRCH : set ? 0 : best;
+}
 int proc_ppid(Proc *p)
 {
     uint64_t f = spin_lock(&procs);
@@ -372,13 +393,13 @@ typedef struct {
 
 /* What a program finds on its stack: argc, argv, envp, the auxiliary vector, and above them the strings they point to.
    Returns the stack pointer, or 0. */
-static uint64_t stack_build(Space *s, const char *path, const Args *a, uint64_t entry, uint64_t phdr, uint64_t phnum)
+static uint64_t stack_build(Space *s, const char *path, const Args *a, const Loaded *l)
 {
     uint32_t id[4], id7[4];
     cpuid(1, 0, id);
     cpuid(7, 0, id7);
     uint64_t plen = strlen(path) + 1, strings = UP(a->len + plen + 7 + 16, 16), rnd[2] = {rand64(), rand64()};
-    uint64_t aux[][2] = {{3, phdr}, {4, PHDR_SIZE}, {5, phnum}, {6, PAGE}, {7, 0},    {8, 0},  {9, entry}, {11, 0}, {12, 0}, {13, 0},
+    uint64_t aux[][2] = {{3, l->phdr}, {4, PHDR_SIZE}, {5, l->phnum}, {6, PAGE}, {7, l->base}, {8, 0}, {9, l->entry}, {11, 0}, {12, 0}, {13, 0},
                          {14, 0},   {16, id[3]},       {17, 100},  {23, 0},   {25, 0},   {26, id7[1] & 1 ? 2 : 0 /* fs and gs bases can be set in user mode */},
                          {15, 0},   {31, 0},           {0, 0}};
     uint64_t nvec = 1 + (uint64_t)a->argc + 1 + (uint64_t)a->envc + 1 + 2 * countof(aux), total = strings + UP(nvec, 2) * 8;
@@ -390,14 +411,14 @@ static uint64_t stack_build(Space *s, const char *path, const Args *a, uint64_t 
     *w++ = (uint64_t)a->argc;
     for (int i = 0; i < a->argc + a->envc; i++) {
         if (i == a->argc) *w++ = 0;
-        size_t l = strlen(str) + 1;
-        *w++ = at, at += l, str += l;
+        size_t n = strlen(str) + 1;
+        *w++ = at, at += n, str += n;
     }
     w += a->envc ? 1 : 2; /* the vectors' ends: zeroes already */
     for (unsigned i = 0; i < countof(aux); i++) { /* the three that point at strings: the file's name, the platform's, random bytes */
         const void *src = aux[i][0] == 31 ? (const void *)path : aux[i][0] == 15 ? (const void *)"x86_64" : aux[i][0] == 25 ? (const void *)rnd : nullptr;
-        size_t l = aux[i][0] == 31 ? plen : aux[i][0] == 15 ? 7 : 16;
-        if (src) memcpy(img + (at - base), src, l), aux[i][1] = at, at += l;
+        size_t n = aux[i][0] == 31 ? plen : aux[i][0] == 15 ? 7 : 16;
+        if (src) memcpy(img + (at - base), src, n), aux[i][1] = at, at += n;
     }
     memcpy(w, aux, sizeof aux);
     s->stack_lo = STACK_TOP - size;
@@ -433,7 +454,8 @@ static long image(Proc *p, char *path /* PATH_MAX bytes */, Args *a, Space **spa
     for (int depth = 0;; depth++) {
         char head[256];
         long err, got;
-        uint64_t entry, phdr, phnum, sp = 0;
+        uint64_t sp = 0;
+        Loaded l = {0};
         Node *n = fs_exec(p, path, exe, &err);
         if (!n) return err;
         if ((got = node_read(n, head, sizeof head - 1, 0)) > 2 && head[0] == '#' && head[1] == '!') {
@@ -444,10 +466,19 @@ static long image(Proc *p, char *path /* PATH_MAX bytes */, Args *a, Space **spa
             continue;
         }
         Space *s = space_create();
-        bool ok = s && image_load(s, n, &entry, &phdr, &phnum) && (sp = stack_build(s, path, a, entry, phdr, phnum));
+        bool ok = s && image_load(s, n, &l);
         node_put(n);
+        err = 0;
+        if (ok && l.interp) {
+            char *real;
+            ok = (n = fs_exec(p, l.interp, &real, &err)) && image_load_linker(s, n, &l);
+            if (n) node_put(n), kfree(real);
+        }
+        kfree(l.interp);
+        ok = ok && (sp = stack_build(s, path, a, &l));
         if (!ok) {
             if (s) space_put(s);
+            if (err) return kfree(*exe), *exe = nullptr, err;
             kfree(*exe), *exe = nullptr;
             return s && !sp && pmm_free_bytes() > 2 * RESERVE ? -ENOEXEC : -ENOMEM;
         }
@@ -455,7 +486,7 @@ static long image(Proc *p, char *path /* PATH_MAX bytes */, Args *a, Space **spa
         for (const char *c = path; *c; c++)
             if (*c == '/') base = c + 1;
         strlcpy(name, base, 16);
-        *space = s, *start = (Frame){.rip = entry, .cs = 0x23, .rflags = 0x202, .rsp = sp, .ss = 0x1b};
+        *space = s, *start = (Frame){.rip = l.start, .cs = 0x23, .rflags = 0x202, .rsp = sp, .ss = 0x1b};
         return 0;
     }
 }
@@ -565,7 +596,7 @@ long proc_clone(Frame *f, uint64_t flags, uint64_t stack, uint64_t ptid, uint64_
         spin_unlock(&p->sig, fl);
     }
     n->tid = id, n->tid_addr = flags & CHILD_CLEARTID ? ctid : 0;
-    n->sigmask = t->sigmask;
+    n->sigmask = t->sigmask, n->nice = t->nice;
     if (!(flags & VM)) n->alt_sp = t->alt_sp, n->alt_size = t->alt_size, n->alt_flags = t->alt_flags;
     n->fsbase = flags & SETTLS ? tls : rdmsr(MSR_FS_BASE), n->gsbase = rdmsr(MSR_KERNEL_GS_BASE);
     fl = irq_save();

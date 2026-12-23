@@ -278,7 +278,7 @@ void vfio_gone(Space *s)
 /* The device is its owner's, and an open file of it is no more than that in other hands, a child's for example: a device can do
    what a program can, and it knows the owner's memory. But an owner may want just that, a server that lets others work with the device: if it sends
    the file to a program through a socket, that one can map from it what the owner could, for as long as there is the owner. */
-static bool mine(Dev *d) { return d->space == this_cpu()->cur->proc->space; }
+static bool mine(Dev *d) { return d->space == this_thread()->proc->space; }
 static bool lent(File *f)
 {
     Dev *d = f->priv;
@@ -387,7 +387,7 @@ static long dev_ioctl(File *f, uint64_t cmd, uint64_t arg)
         if (copy_in(a, arg, 20)) return -EFAULT;
         if (a[0] < 20) return -EINVAL;
         if (!mine(d)) return -EPERM;
-        return irqs_set(d, this_cpu()->cur->proc, &(IrqSet){a[0], a[1], a[2], a[3], a[4]}, arg + 20);
+        return irqs_set(d, this_thread()->proc, &(IrqSet){a[0], a[1], a[2], a[3], a[4]}, arg + 20);
     case 11: /* reset: its interrupts and its command register are as before, and all else is as after power-on */
         if (!mine(d)) return -EPERM;
         mutex_lock(&lock);
@@ -442,7 +442,7 @@ const FileOps vfio_ops = {.ioctl = box_ioctl, .close = box_close};
 
 static long device_file(Dev *d, uint64_t uname)
 {
-    Proc *p = this_cpu()->cur->proc;
+    Proc *p = this_thread()->proc;
     PciDev *c = d->pci;
     char name[24], want[24];
     long r = copy_str(want, uname, sizeof want);
@@ -475,7 +475,7 @@ static long group_ioctl(File *f, uint64_t cmd, uint64_t arg)
         return copy_out(arg, a, 8);
     case 4:
         if (copy_in(&fd, arg, 4)) return -EFAULT;
-        File *b = fd_get(this_cpu()->cur->proc, (uint64_t)fd);
+        File *b = fd_get(this_thread()->proc, (uint64_t)fd);
         if (!b) return -EBADF;
         mutex_lock(&lock);
         if (b->ops != &vfio_ops || d->box) r = -EINVAL;

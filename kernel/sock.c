@@ -111,7 +111,7 @@ static long sock_tx(File *f, uint64_t ubuf, uint64_t n, uint64_t flags, uint32_t
     Sock *s = f->priv;
     if (s->type == DGRAM) return udp_tx(s, ubuf, n, ip, port);
     long r = tcp_write(s->tcp, ubuf, n, (f->flags & O_NONBLOCK) || (flags & MSG_DONTWAIT));
-    Thread *t = this_cpu()->cur;
+    Thread *t = this_thread();
     if (r == -EPIPE && !(flags & MSG_NOSIGNAL)) sig_send(t->proc, t->tid, 13 /* SIGPIPE */, nullptr);
     return r;
 }

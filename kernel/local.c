@@ -149,7 +149,7 @@ static long put(File *f, Where *w, uint64_t total, uint64_t flags, File **file, 
         else poll_notify();
     }
     files_drop(file, nfile);
-    Thread *t = this_cpu()->cur;
+    Thread *t = this_thread();
     if (err == -EPIPE && !done && !(flags & MSG_NOSIGNAL)) sig_send(t->proc, t->tid, 13 /* SIGPIPE */, nullptr);
     return done ? (long)done : err;
 }
