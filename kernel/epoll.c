@@ -51,27 +51,41 @@ void epoll_gone(File *f) /* f is about to be closed */
 }
 
 /* What w's file is ready for that has not been told yet; 0: nothing. */
+static const FileOps ep_ops;
+static uint32_t ready(Epoll *e, uint32_t *stamp);
 static uint32_t look(Watch *w)
 {
-    uint32_t stamp[2] = {0}, m = poll_bits(w->f, stamp), was = w->seen;
+    uint32_t stamp[2] = {0}, m = w->f->ops == &ep_ops ? ready(w->f->priv, stamp) : poll_bits(w->f, stamp), was = w->seen;
     bool news = (m & w->want & ~was) || (m & (POLLERR | POLLHUP) & ~was) || (stamp[0] != w->stamp[0] && (m & w->want & ~(uint32_t)(POLLOUT | 0x100))) ||
                 (stamp[1] != w->stamp[1] && (m & w->want & POLLOUT));
     w->seen = m, w->stamp[0] = stamp[0], w->stamp[1] = stamp[1];
     if (w->off || ((w->want & EDGE) && !news)) return 0;
     return m & (w->want | POLLERR | POLLHUP);
 }
-static uint32_t ep_poll(File *f, uint32_t *)
+static uint32_t ready(Epoll *e, uint32_t *stamp) /* lock held */
 {
-    Epoll *e = f->priv;
     uint32_t m = 0;
-    uint64_t fl = spin_lock(&lock);
-    for (Watch *w = e->first; w && !m; w = w->next) {
+    for (Watch *w = e->first; w; w = w->next) {
         Watch as_it_was = *w; /* being asked about is not being told */
-        m = look(w) ? POLLIN : 0;
+        if (look(w)) m = POLLIN | 0x40;
+        stamp[0] += w->stamp[0] + w->stamp[1]; /* another as soon as any of theirs is */
         w->seen = as_it_was.seen, w->stamp[0] = as_it_was.stamp[0], w->stamp[1] = as_it_was.stamp[1];
     }
+    return m;
+}
+static uint32_t ep_poll(File *f, uint32_t *stamp)
+{
+    uint64_t fl = spin_lock(&lock);
+    uint32_t m = ready(f->priv, stamp);
     spin_unlock(&lock, fl);
     return m;
+}
+static bool may_hold(const Epoll *e, const Epoll *in, int deep) /* lock held: not itself, however far down, and not too far */
+{
+    if (e == in || deep > 4) return false;
+    for (const Watch *w = in->first; w; w = w->next)
+        if (w->f->ops == &ep_ops && !may_hold(e, w->f->priv, deep + 1)) return false;
+    return true;
 }
 static long ep_rw(File *, uint64_t, uint64_t, uint64_t) { return -EINVAL; }
 static void ep_close(File *f)
@@ -107,7 +121,6 @@ static long ep_ctl(Epoll *e, int op, int fd, File *f, const Event *ev)
 {
     enum { ADD = 1, DEL, MOD };
     if (!f->ops->poll) return -EPERM; /* always ready, so nothing to wait for: Linux says so too */
-    if (f->ops == &ep_ops) return -EINVAL; /* one inside another: not here */
     Watch *fresh = op == ADD ? kzalloc(sizeof *fresh) : nullptr, *gone = fresh;
     if (op == ADD && !fresh) return -ENOMEM;
     long r = 0;
@@ -116,6 +129,8 @@ static long ep_ctl(Epoll *e, int op, int fd, File *f, const Event *ev)
     while (w && (w->ep != e || w->fd != fd)) w = w->fnext;
     if (op == ADD ? w != nullptr : !w)
         r = op == ADD ? -EEXIST : -ENOENT;
+    else if (op == ADD && f->ops == &ep_ops && !may_hold(e, f->priv, 0))
+        r = e == f->priv ? -EINVAL : -ELOOP;
     else if (op == DEL)
         drop(w), gone = w;
     else if (op == ADD || op == MOD) {

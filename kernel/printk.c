@@ -51,6 +51,7 @@ static void console_putc(char c, bool ours)
         for (int i = 0; i < n; i++) uart_putc(t[i]), fbcon_putc(t[i]), klog_putc(t[i]);
     }
     mid = c != '\n';
+    if (ours) kmsg_putc(c);
     uart_putc(c);
     fbcon_putc(c);
     klog_putc(c);

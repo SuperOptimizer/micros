@@ -74,14 +74,14 @@ static Node *text(Node *(*make)(Node *, const char *, uint32_t), Node *dir, cons
     if (c) memcpy(c, t, strlen(t)), n->ro = (uint8_t *)c, n->size = strlen(t);
     return n;
 }
-void vfio_files(Node *(*make)(Node *dir, const char *name, uint32_t mode), Node *root)
+void vfio_files(Node *(*make)(Node *dir, const char *name, uint32_t mode), Node *sys, Node *devs_dir)
 {
     enum { DIR = S_IFDIR | 0755 };
-    Node *sys = make(root, "sys", DIR), *all = make(make(make(sys, "bus", DIR), "pci", DIR), "devices", DIR), *groups = make(make(sys, "kernel", DIR), "iommu_groups", DIR), *dev = nullptr;
+    Node *all = make(make(make(sys, "bus", DIR), "pci", DIR), "devices", DIR), *groups = make(make(sys, "kernel", DIR), "iommu_groups", DIR), *dev = nullptr;
     int n = 0;
     for (PciDev *d = pci_devs; d; d = d->next) n += free_for(d);
     if (on && (devs = kzalloc((size_t)MAX(n, 1) * sizeof *devs))) {
-        dev = make(make(root, "dev", DIR), "vfio", DIR);
+        dev = make(devs_dir, "vfio", DIR);
         make(dev, "vfio", S_IFCHR | 0666)->rdev = VFIO_RDEV;
     }
     for (PciDev *d = pci_devs; d; d = d->next) {

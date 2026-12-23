@@ -3,6 +3,9 @@
    go when somebody looks and it has ended. */
 #include "fs.h"
 
+enum { KNOB = 128 }; /* so much of what was written to one is kept */
+static Mutex knob;
+
 /* The features of cpuid under the names Linux gives them, which are what programs look for: a register's bits from 0 up,
    "-" where a bit has no name or is something that this kernel does not turn on for programs (AMX, protection keys). */
 static const struct {
@@ -65,12 +68,7 @@ static size_t cpu_text(char *t, size_t cap) /* all but its number, which is all 
 #undef SAY
     return n;
 }
-typedef struct {
-    char *t;
-    size_t n, cap;
-    bool bad; /* there was no memory for all of it */
-} Text;
-[[gnu::format(printf, 2, 3)]] static void say(Text *x, const char *fmt, ...)
+void say(Text *x, const char *fmt, ...)
 {
     for (;;) {
         va_list ap;
@@ -111,16 +109,12 @@ static void part_line(Blk *b, uint64_t rdev, void *arg)
 {
     say(arg, "%4d %8lu %10lu %s\n", BLK_MAJOR, (rdev & 0xff) | (rdev >> 12 & ~0xfful), b->nblocks * b->block_size / KiB, b->name);
 }
-static void mounts(Text *x, bool info)
+static void mounts(Text *x, int pid, bool info)
 {
-    size_t cap = 4096;
-    rw_lock(&vols_lock, false);
-    for (Vol *v = vols; v; v = v->next) cap += 4 * PATH_MAX + 128;
-    char *t = kmalloc(cap);
-    if (t) t[fs_mounts(t, cap, info)] = 0;
-    rw_unlock(&vols_lock);
-    t ? say(x, "%s", t) : (void)(x->bad = true);
-    kfree(t);
+    Place root;
+    View *ns = proc_part(pid, PART_NS);
+    if (ns && proc_place(pid, true, &root)) mounts_text(x, ns, root, info), place_put(root);
+    ns_put(ns);
 }
 static uint64_t ticks(uint64_t ns) { return ns / 10000000; } /* hundredths of a second, which is what times are told in */
 static uint64_t idle_ns(int cpu)
@@ -274,12 +268,21 @@ char *proc_text(const Node *n, size_t *len) /* the caller's to free; null: no me
     uint64_t there, all;
     static uint64_t boot_id[2];
     *len = 1;
-    if (n->pid && !proc_info(n->pid, (int)n->rdev, &i)) return *len = 0, nullptr;
+    if (n->pid && !proc_info(n->pid, n->made == PID_FDINFO ? 0 : (int)n->rdev, &i)) return *len = 0, nullptr;
     say(&x, "%s", "");
     switch (n->made) {
     case PROC_CPUINFO: cpuinfo(&x); break;
     case PROC_MEMINFO: meminfo(&x); break;
     case PROC_PARTITIONS: say(&x, "major minor  #blocks  name\n\n"), parts_each(part_line, &x); break;
+    case PID_FDINFO: {
+        uint64_t pos, ino;
+        uint32_t flags;
+        int mount, of;
+        if (!file_info(n, &pos, &flags, &mount, &ino, &of)) return *len = 0, kfree(x.t), nullptr;
+        say(&x, "pos:\t%lu\nflags:\t0%o\nmnt_id:\t%d\nino:\t%lu\n", pos, flags, mount, ino);
+        if (of) say(&x, "Pid:\t%d\nNSpid:\t%d\n", of, of);
+        break;
+    }
     case PROC_PNP: {
         char *t = kmalloc(4096);
         if (t) t[net_names(t, 4096)] = 0, say(&x, "%s", t);
@@ -296,6 +299,13 @@ char *proc_text(const Node *n, size_t *len) /* the caller's to free; null: no me
         break;
     case PROC_UUID: uuid(&x, rand64(), rand64()); break;
     case PROC_HOSTNAME: say(&x, "%s\n", host_name); break;
+    case PROC_DOMAINNAME: say(&x, "%s\n", domain_name); break;
+    case PROC_SWAPS: say(&x, "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"); break; /* there is none */
+    case PROC_KNOB:
+        mutex_lock(&knob);
+        if (n->link) say(&x, "%s", n->link);
+        mutex_unlock(&knob);
+        break;
     case PID_STAT: pid_stat(&x, &i); break;
     case PID_STATM: all = count(i.pid, &there), say(&x, "%lu %lu 0 0 0 %lu 0\n", all, there, all); break;
     case PID_STATUS: pid_status(&x, &i); break;
@@ -304,11 +314,12 @@ char *proc_text(const Node *n, size_t *len) /* the caller's to free; null: no me
     case PID_ENVIRON: copied(&x, i.pid, true); break;
     case PID_MAPS: maps(&x, i.pid); break;
     case PID_LIMITS: limits(&x, i.pid); break;
-    case PID_CGROUP: say(&x, "0::/\n"); break;
-    case PID_MOUNTS: mounts(&x, false); break;
-    case PID_MOUNTINFO: mounts(&x, true); break;
+    case PID_CGROUP: cgroup_path(&x, i.pid); break;
+    case PID_MOUNTS: mounts(&x, i.pid, false); break;
+    case PID_MOUNTINFO: mounts(&x, i.pid, true); break;
     case PID_OOM: say(&x, "%d\n", i.adj); break;
-    case PID_LOGINUID: say(&x, "4294967295"); break;
+    case PID_LOGINUID: say(&x, "%u", i.loginuid); break;
+    default: cgroup_text(&x, n);
     }
     if (x.bad) return kfree(x.t), nullptr;
     *len = x.n;
@@ -317,8 +328,26 @@ char *proc_text(const Node *n, size_t *len) /* the caller's to free; null: no me
 long proc_write(const Node *n, const char *t) /* what may be told to a file here */
 {
     int v = 0, sign = 1;
+    if (n->made >= CG_DIR && n->made <= CG_KILL) return cgroup_write(n, t);
     if (n->made == PID_COMM && n->pid) return proc_rename(n->pid, (int)n->rdev, t);
-    if (n->made != PID_OOM) return n->made == PID_LOGINUID ? 0 : -EINVAL;
+    if (n->made == PROC_KNOB) {
+        mutex_lock(&knob);
+        if (n->link) memset(n->link, 0, KNOB), memcpy(n->link, t, MIN(strlen(t), KNOB - 1));
+        mutex_unlock(&knob);
+        return 0;
+    }
+    if (n->made == PROC_HOSTNAME || n->made == PROC_DOMAINNAME) {
+        size_t len = 0;
+        while (t[len] && t[len] != '\n') len++;
+        return name_set(n->made == PROC_DOMAINNAME, t, len);
+    }
+    if (n->made == PID_LOGINUID) { /* who it was that logged in: only kept */
+        uint64_t id = 0;
+        if (*t < '0' || *t > '9') return -EINVAL;
+        while (*t >= '0' && *t <= '9' && id <= ~0u) id = id * 10 + (uint64_t)(*t++ - '0');
+        return id > ~0u ? -EINVAL : n->pid != this_thread()->proc->pid ? -EPERM : (this_thread()->proc->loginuid = (uint32_t)id, 0);
+    }
+    if (n->made != PID_OOM) return -EINVAL;
     if (*t == '-') sign = -1, t++;
     if (*t < '0' || *t > '9') return -EINVAL;
     while (*t >= '0' && *t <= '9' && v < 10000) v = v * 10 + *t++ - '0';
@@ -335,6 +364,11 @@ static Node *put(Node *dir, const char *name, uint32_t mode, int made, int pid, 
     if (e) n->made = (uint8_t)made, n->pid = pid, n->rdev = rdev, n->uid = n->gid = 0, ent_attach(dir, e, n);
     if (n) node_put(n); /* the name's reference keeps it */
     return e ? n : nullptr;
+}
+static Node *find_in(Node *dir, const char *name)
+{
+    Ent *e = ent_find(dir, name, strlen(name));
+    return e ? e->node : nullptr;
 }
 static void drop(Node *dir, Ent *e) /* and all that is under it */
 {
@@ -371,10 +405,11 @@ static void of_process(Node *dir, int pid, int tid) /* a process's directory, or
                  {"cmdline", S_IFREG | 0444, PID_CMDLINE, 1}, {"environ", S_IFREG | 0400, PID_ENVIRON, 1}, {"maps", S_IFREG | 0444, PID_MAPS, 1}, {"limits", S_IFREG | 0444, PID_LIMITS, 1},
                  {"cgroup", S_IFREG | 0444, PID_CGROUP, 1}, {"mounts", S_IFREG | 0444, PID_MOUNTS, 1}, {"mountinfo", S_IFREG | 0444, PID_MOUNTINFO, 1}, {"oom_score_adj", S_IFREG | 0644, PID_OOM, 1},
                  {"loginuid", S_IFREG | 0644, PID_LOGINUID, 1}, {"pagemap", S_IFREG | 0400, PID_PAGEMAP, 0}, {"exe", S_IFLNK | 0777, PID_EXE, 1}, {"cwd", S_IFLNK | 0777, PID_CWD, 1},
-                 {"root", S_IFLNK | 0777, PID_ROOT, 1}, {"fd", S_IFDIR | 0500, PID_FDS, 1}, {"task", S_IFDIR | 0555, PID_TASKS, 0}};
+                 {"root", S_IFLNK | 0777, PID_ROOT, 1}, {"fd", S_IFDIR | 0500, PID_FDS, 1}, {"fdinfo", S_IFDIR | 0555, PID_FDINFOS, 1}, {"ns", S_IFDIR | 0511, PID_NSS, 1}, {"task", S_IFDIR | 0555, PID_TASKS, 0}};
     if (dir->ents || !dir->nlink) return; /* (somebody is in it still, and it has gone) */
     for (unsigned i = 0; i < countof(files); i++)
-        if (!tid || files[i].thread) put(dir, files[i].name, files[i].mode, files[i].made, pid, files[i].made == PID_FDS ? 0 : (uint64_t)tid);
+        if (!tid || files[i].thread) put(dir, files[i].name, files[i].mode, files[i].made, pid, files[i].made == PID_FDS || files[i].made == PID_FDINFOS ? 0 : (uint64_t)tid);
+    if ((dir = find_in(dir, "ns"))) put(dir, "mnt", S_IFLNK | 0777, PID_NS, pid, 0);
 }
 /* The numbers that are to be in dir now, and nothing else: those that are not there come, the others go. */
 static void numbers(Node *dir, const int *v, size_t n, uint32_t mode, int made)
@@ -399,7 +434,7 @@ void proc_fresh(Node *dir, const char *name, size_t len)
         of_process(dir, dir->pid, (int)dir->rdev);
         return;
     }
-    if (k < 0 || !dir->nlink || (dir->made != PROC_TOP && dir->made != PID_FDS && dir->made != PID_TASKS)) return;
+    if (k < 0 || !dir->nlink || (dir->made != PROC_TOP && dir->made != PID_FDS && dir->made != PID_FDINFOS && dir->made != PID_TASKS)) return;
     if (dir->made == PROC_TOP && name) { /* one of them: is it there, and the process as well? */
         Ent *e = ent_find(dir, name, len);
         bool lives = proc_there(k);
@@ -415,10 +450,20 @@ void proc_fresh(Node *dir, const char *name, size_t len)
         if (!(v = kmalloc((cap = n + 16) * sizeof *v))) return;
     }
     sorted(v, n);
-    numbers(dir, v ? v : one, n, dir->made == PID_FDS ? S_IFLNK | 0700 : S_IFDIR | 0555, dir->made == PROC_TOP ? PROC_PID : dir->made == PID_FDS ? PID_FD : PID_TASK);
+    numbers(dir, v ? v : one, n, dir->made == PID_FDS ? S_IFLNK | 0700 : dir->made == PID_FDINFOS ? S_IFREG | 0444 : S_IFDIR | 0555,
+            dir->made == PROC_TOP ? PROC_PID : dir->made == PID_FDS ? PID_FD : dir->made == PID_FDINFOS ? PID_FDINFO : PID_TASK);
     kfree(v);
 }
-void proc_files_init(Node *(*make)(Node *dir, const char *name, uint32_t mode), Node *root)
+static Node *make_path(Node *(*make)(Node *dir, const char *name, uint32_t mode), Node *dir, const char *path) /* directories in one another */
+{
+    char name[32];
+    for (size_t n; *path; path += n + (path[n] == '/')) {
+        for (n = 0; path[n] && path[n] != '/' && n < sizeof name - 1; n++) name[n] = path[n];
+        name[n] = 0, dir = make(dir, name, S_IFDIR | 0555);
+    }
+    return dir;
+}
+void proc_files_init(Node *(*make)(Node *dir, const char *name, uint32_t mode), Node *proc)
 {
     static const struct {
         const char *name;
@@ -426,26 +471,39 @@ void proc_files_init(Node *(*make)(Node *dir, const char *name, uint32_t mode), 
     } files[] = {{"cpuinfo", PROC_CPUINFO}, {"meminfo", PROC_MEMINFO}, {"partitions", PROC_PARTITIONS}, {"stat", PROC_STAT}, {"vmstat", PROC_VMSTAT}, {"uptime", PROC_UPTIME}, {"loadavg", PROC_LOADAVG}};
     static const struct {
         const char *dir, *name, *text;
-    } fixed[] = {{nullptr, "version", "Linux version 6.6.0-micros (micros) #1 SMP\n"}, {nullptr, "filesystems", "nodev\tproc\nnodev\ttmpfs\n\tmfs\n"}, {nullptr, "cmdline", "\n"},
-                 {nullptr, "swaps", "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"}, {"kernel", "ostype", "Linux\n"}, {"kernel", "osrelease", "6.6.0-micros\n"},
-                 {"kernel", "pid_max", "4194304\n"}, {"kernel", "ngroups_max", "65536\n"}, {"kernel", "cap_last_cap", "40\n"}, {"kernel", "overflowuid", "65534\n"},
-                 {"kernel", "overflowgid", "65534\n"}, {"kernel", "threads-max", "65536\n"}, {"vm", "overcommit_memory", "0\n"}, {"vm", "max_map_count", "1048576\n"},
-                 {"fs", "file-max", "9223372036854775807\n"}, {"fs", "nr_open", "65536\n"}, {"fs", "pipe-max-size", "65536\n"}};
+    } fixed[] = {{nullptr, "version", "Linux version 6.6.0-micros (micros) #1 SMP\n"}, {nullptr, "filesystems", "nodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\tsysfs\nnodev\tcgroup2\n\tmfs\n"},
+                 {"kernel", "ostype", "Linux\n"}, {"kernel", "osrelease", "6.6.0-micros\n"}, {"kernel", "version", "micros\n"}, {"kernel", "ngroups_max", "65536\n"},
+                 {"kernel", "cap_last_cap", "40\n"}, {"kernel", "overflowuid", "65534\n"}, {"kernel", "overflowgid", "65534\n"}, {"kernel", "threads-max", "65536\n"}, {"vm", "overcommit_memory", "0\n"},
+                 {"fs", "file-max", "9223372036854775807\n"}, {"fs", "nr_open", "65536\n"}, {"fs", "pipe-max-size", "65536\n"}, {"net/unix", "max_dgram_qlen", "512\n"}, {"net/core", "somaxconn", "4096\n"}};
+    /* These may be written, and then say what was written: it changes nothing. What they would ask for is so here already (links and files of others
+       are not followed or opened by accident any more than there), or is about what is not here (a way to trace, keys for the console). */
+    static const struct {
+        const char *dir, *name, *text;
+    } knobs[] = {{"kernel", "printk", "4\t4\t1\t7\n"}, {"kernel", "printk_devkmsg", "on\n"}, {"kernel", "sysrq", "0\n"}, {"kernel", "kptr_restrict", "1\n"}, {"kernel", "dmesg_restrict", "0\n"},
+                 {"kernel", "core_pattern", "core\n"}, {"kernel", "core_pipe_limit", "0\n"}, {"kernel", "core_uses_pid", "0\n"}, {"kernel", "panic", "0\n"}, {"kernel", "pid_max", "4194304\n"},
+                 {"kernel/yama", "ptrace_scope", "1\n"}, {"vm", "max_map_count", "1048576\n"}, {"vm", "mmap_min_addr", "65536\n"}, {"vm", "swappiness", "60\n"},
+                 {"fs", "protected_fifos", "1\n"}, {"fs", "protected_hardlinks", "1\n"}, {"fs", "protected_regular", "2\n"}, {"fs", "protected_symlinks", "1\n"}, {"fs", "suid_dumpable", "0\n"}};
     static const struct {
         const char *name, *to;
     } links[] = {{"mounts", "self/mounts"}};
-    Node *proc = make(root, "proc", S_IFDIR | 0555), *sys = make(proc, "sys", S_IFDIR | 0555), *k = make(sys, "kernel", S_IFDIR | 0555), *rnd = make(k, "random", S_IFDIR | 0555), *n;
+    Node *sys = make(proc, "sys", S_IFDIR | 0555), *k = make(sys, "kernel", S_IFDIR | 0555), *rnd = make(k, "random", S_IFDIR | 0555), *n;
     proc->made = PROC_TOP;
     for (unsigned i = 0; i < countof(files); i++) make(proc, files[i].name, S_IFREG | 0444)->made = files[i].made;
     for (unsigned i = 0; i < countof(fixed); i++) {
-        n = make(fixed[i].dir ? make(sys, fixed[i].dir, S_IFDIR | 0555) : proc, fixed[i].name, S_IFREG | 0444);
+        n = make(fixed[i].dir ? make_path(make, sys, fixed[i].dir) : proc, fixed[i].name, S_IFREG | 0444);
         n->ro = (const uint8_t *)fixed[i].text, n->size = strlen(fixed[i].text);
     }
+    for (unsigned i = 0; i < countof(knobs); i++) {
+        n = make(make_path(make, sys, knobs[i].dir), knobs[i].name, S_IFREG | 0644), n->made = PROC_KNOB;
+        if ((n->link = kzalloc(KNOB))) memcpy(n->link, knobs[i].text, strlen(knobs[i].text));
+    }
+    n = make(proc, "cmdline", S_IFREG | 0444), n->ro = (const uint8_t *)cmdline_text(), n->size = strlen((const char *)n->ro);
     for (unsigned i = 0; i < countof(links); i++) {
         n = make(proc, links[i].name, S_IFLNK | 0777), n->size = strlen(links[i].to);
         if ((n->link = kzalloc(n->size + 1))) memcpy(n->link, links[i].to, n->size);
     }
-    make(k, "hostname", S_IFREG | 0444)->made = PROC_HOSTNAME;
+    make(k, "hostname", S_IFREG | 0644)->made = PROC_HOSTNAME, make(k, "domainname", S_IFREG | 0644)->made = PROC_DOMAINNAME;
+    make(proc, "swaps", S_IFREG | 0444)->made = PROC_SWAPS, make(proc, "kmsg", S_IFREG | 0400)->made = PROC_KMSG;
     make(rnd, "boot_id", S_IFREG | 0444)->made = PROC_BOOT_ID, make(rnd, "uuid", S_IFREG | 0444)->made = PROC_UUID;
     make(proc, "self", S_IFLNK | 0777)->made = PROC_SELF, make(proc, "thread-self", S_IFLNK | 0777)->made = PROC_THREAD_SELF;
     make(make(proc, "net", S_IFDIR | 0555), "pnp", S_IFREG | 0444)->made = PROC_PNP;

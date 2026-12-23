@@ -394,6 +394,8 @@ static void test_user(void)
         CHECK(run("threads", "all") == 0); /* pthreads: locks, condition variables, signals, and processes that end with threads running */
         CHECK(run("signals", "all") == 0); /* handlers, masks, interrupted calls, timers, poll */
         CHECK(run("memory", "all") == 0); /* mremap */
+        CHECK(run("mounts", "all") == 0);
+        CHECK(run("service", "all") == 0);
         CHECK(run("world", "all") == 0); /* /proc, timers, orphans, limits */
         CHECK(run("pty", "all") == 0);   /* pseudo-terminals, job control */
         CHECK(run("users", "all") == 0); /* who may do what */

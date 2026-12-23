@@ -196,6 +196,19 @@ int main(int argc, char **argv)
     ts = (struct timespec){10, 0};
     CHECK(sigtimedwait(&set, &si, &ts) == SIGUSR2 && si.si_signo == SIGUSR2 && si.si_pid == pid && waitpid(pid, &st, 0) == pid);
     CHECK(!sigprocmask(SIG_UNBLOCK, &set, NULL));
+    CHECK(!sigprocmask(SIG_BLOCK, &set, NULL)); /* who sent it is told, for one thread too, and what sigqueue sends along */
+    CHECK(!syscall(234 /* tgkill */, getpid(), getpid(), SIGUSR2) && sigtimedwait(&set, &si, &ts) == SIGUSR2 && (si.si_code == -6 || !si.si_code /* glibc makes it that */) && si.si_pid == getpid() && si.si_uid == getuid());
+    memset(&si, 0, sizeof si), si.si_code = -1, si.si_pid = getpid(), si.si_uid = getuid(), *(void **)((char *)&si + 24) = (void *)0x123456789abcl; /* si_value, which not every C library has a name for */
+    CHECK(!syscall(129 /* rt_sigqueueinfo */, getpid(), SIGUSR2, &si) && (memset(&si, 0, sizeof si), sigtimedwait(&set, &si, &ts)) == SIGUSR2 && si.si_code == -1 && *(void **)((char *)&si + 24) == (void *)0x123456789abcl);
+    CHECK(syscall(129 /* rt_sigqueueinfo */, getppid(), SIGUSR2, &(siginfo_t){0}) == -1 && errno == EPERM);
+    CHECK(!sigprocmask(SIG_UNBLOCK, &set, NULL));
+    sigset_t chld; /* one that would do nothing, and comes while it is waited for */
+    sigemptyset(&chld), sigaddset(&chld, SIGCHLD);
+    CHECK(!sigprocmask(SIG_BLOCK, &chld, NULL));
+    while (sigtimedwait(&chld, NULL, &(struct timespec){0, 0}) == SIGCHLD) {}
+    if (!(pid = fork())) usleep(30000), _exit(7);
+    CHECK(sigtimedwait(&chld, &si, &ts) == SIGCHLD && si.si_pid == pid && waitpid(pid, &st, 0) == pid);
+    CHECK(!sigprocmask(SIG_UNBLOCK, &chld, NULL));
 
     /* a handler on a stack of its own */
     stack_t ss = {.ss_sp = altstack, .ss_size = sizeof altstack}, oss;

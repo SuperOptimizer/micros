@@ -420,20 +420,37 @@ static long sys_getrandom(uint64_t buf, uint64_t n)
     }
     return (long)n;
 }
-char host_name[65] = "micros";
+char host_name[65] = "micros", domain_name[65] = "(none)";
 static long sys_uname(uint64_t buf)
 {
-    char names[6][65] = {"Linux" /* whose system calls these are */, "", "6.6.0-micros", "micros", "x86_64", "(none)"};
-    memcpy(names[1], host_name, sizeof host_name);
+    char names[6][65] = {"Linux" /* whose system calls these are */, "", "6.6.0-micros", "micros", "x86_64", ""};
+    memcpy(names[1], host_name, sizeof host_name), memcpy(names[5], domain_name, sizeof domain_name);
     return copy_out(buf, names, sizeof names);
 }
-static long sys_sethostname(uint64_t from, uint64_t n)
+long name_set(bool domain, const char *t, size_t n)
 {
-    if (!can(CAP_SYS_ADMIN)) return -EPERM;
     char s[65] = "";
+    if (!can(CAP_SYS_ADMIN)) return -EPERM;
     if (n > 64) return -EINVAL;
-    if (copy_in(s, from, n)) return -EFAULT;
-    memcpy(host_name, s, sizeof s);
+    memcpy(s, t, n), memcpy(domain ? domain_name : host_name, s, sizeof s);
+    return 0;
+}
+static long sys_setname(bool domain, uint64_t from, uint64_t n)
+{
+    char s[64];
+    if (n > sizeof s) return -EINVAL;
+    return copy_in(s, from, n) ? -EFAULT : name_set(domain, s, n);
+}
+static long sys_settime(uint64_t at, uint64_t unit) /* the time of day, in seconds and `unit`s to a second */
+{
+    uint64_t t[2];
+    if (copy_in(t, at, 16)) return -EFAULT;
+    if (t[0] >> 33 || t[1] >= unit) return -EINVAL;
+    if (!can(CAP_SYS_TIME)) return -EPERM;
+    uint64_t now = now_ns(), to = t[0] * 1000000000 + t[1] * (1000000000 / unit);
+    if (to < now) return -EINVAL;
+    wall_base = to - now;
+    clock_was_set();
     return 0;
 }
 static long sys_arch_prctl(uint64_t code, uint64_t arg)
@@ -540,7 +557,7 @@ static void call(Frame *f)
     case 10: r = sys_mprotect(s, a, b, c); break;
     case 11: r = sys_munmap(s, a, b); break;
     case 12: r = sys_brk(s, a); break;
-    case 13: case 14: case 34: case 36: case 37: case 38: case 62: case 127: case 128: case 130: case 131: case 200: case 222: case 223: case 224: case 225: case 226: case 234: case 282: case 283: case 286: case 287: case 289:
+    case 13: case 14: case 34: case 36: case 37: case 38: case 62: case 127: case 128: case 129: case 297: case 130: case 131: case 200: case 222: case 223: case 224: case 225: case 226: case 234: case 282: case 283: case 286: case 287: case 289:
         r = sig_syscall(t, f, nr, arg);                                        /* signals and alarms */
         break;
     case 15:                                                                   /* rt_sigreturn: every register is the frame's, rax too */
@@ -549,9 +566,10 @@ static void call(Frame *f)
         return;
     case 24: thread_yield(), r = 0; break;                                     /* sched_yield */
     case 169:                                                                  /* reboot: off, or again */
-        r = -EINVAL;
-        if ((uint32_t)a == 0xfee1dead && (uint32_t)c == 0x4321fedc) poweroff();
-        if ((uint32_t)a == 0xfee1dead && (uint32_t)c == 0x01234567) reboot();
+        r = (uint32_t)a != 0xfee1dead ? -EINVAL : !can(CAP_SYS_BOOT) ? -EPERM : 0;
+        if (!r && ((uint32_t)c == 0x4321fedc || (uint32_t)c == 0xcdef0123)) poweroff(); /* (to halt is as good) */
+        else if (!r && (uint32_t)c == 0x01234567) reboot();
+        else if (!r && (uint32_t)c && (uint32_t)c != 0x89abcdef) r = -EINVAL; /* what Ctrl-Alt-Del does: nothing here, either way */
         break;
     case 25: r = sys_mremap(s, a, b, c, d, arg[4]); break;
     case 26: r = sys_msync(s, a, b, c); break;
@@ -595,19 +613,21 @@ static void call(Frame *f)
     case 144: r = b == 0 || b == 3 || b == 5 ? 0 : -EPERM; break;              /* sched_setscheduler: OTHER, BATCH, IDLE */
     case 145: r = 0; break;                                                    /* sched_getscheduler */
     case 146: case 147: r = a == 1 || a == 2 ? (nr == 146 ? 99 : 1) : a <= 5 ? 0 : -EINVAL; break; /* sched_get_priority_max, _min */
+    case 103: r = sys_syslog((int)a, b, (int)c); break;
     case 157: r = proc_prctl(p, a, b, c, d, arg[4]); break;
     case 153: r = 0; break;                                                    /* vhangup: getty then opens it anew anyway */
-    case 170: r = sys_sethostname(a, b); break;
-    case 171: r = b > 64 ? -EINVAL : 0; break;                                  /* setdomainname */
+    case 170: case 171: r = sys_setname(nr == 171, a, b); break; /* sethostname, setdomainname */
     case 247: r = proc_waitid(p, (int)a, (int)b, c, d, arg[4]); break;         /* waitid */
     case 251: case 252: r = 0; break;                                          /* ioprio_set, ioprio_get: none */
-    case 272:                                                                  /* unshare: what is always one's own; there are no namespaces */
-        r = a & ~0x50e00ull ? -EINVAL : a & 0x400 ? files_own(p) : 0;
+    case 272:                                                                  /* unshare: what is always one's own; what it sees mounted; and there are no other namespaces */
+        r = a & ~0x70e00ull ? -EINVAL : a & 0x400 ? files_own(p) : 0;
+        if (!r && (a & 0x20000)) r = p->nthreads > 1 ? -EINVAL : ns_own(p);
         break;
+    case 308: r = sys_setns(p, a, b); break;
     case 324: r = !a ? 0 : -EINVAL; break;                                      /* membarrier: none of its kinds */
     case 424:                                                                  /* pidfd_send_signal */
         r = -EBADF;
-        for (File *x = fd_get(p, a); x; file_put(x), x = nullptr) r = pidfd_pid(x) > 0 && !d ? proc_kill(p, pidfd_pid(x), 0, (int)b) : -EINVAL;
+        for (File *x = fd_get(p, a); x; file_put(x), x = nullptr) r = pidfd_pid(x) <= 0 || d ? -EINVAL : c ? sig_queue(p, pidfd_pid(x), 0, (int)b, c) : proc_kill(p, pidfd_pid(x), 0, (int)b);
         break;
     case 158: r = sys_arch_prctl(a, b); break;
     case 160: r = sys_rlimit(p, a, b, 0); break;                                /* setrlimit */
@@ -619,6 +639,8 @@ static void call(Frame *f)
     case 203: r = 0; break;                                                    /* sched_setaffinity: a thread stays where it started */
     case 204: r = sys_affinity(b, c); break;                                   /* sched_getaffinity: how many processors there are */
     case 218: t->tid_addr = a, r = t->tid; break;                              /* set_tid_address */
+    case 164: r = a ? sys_settime(a, 1000000) : 0; break; /* settimeofday (the time zone is the programs' own affair) */
+    case 227: r = a ? -EINVAL : sys_settime(b, 1000000000); break; /* clock_settime */
     case 228: r = a > 11 ? -EINVAL : put_time(b, wall(a) ? wall_ns() : a == 2 || a == 3 ? cpu_ns(t, p, a == 3) : now_ns(), 1); break; /* clock_gettime */
     case 229: r = a > 11 ? -EINVAL : b ? put_time(b, 1, 1) : 0; break;         /* clock_getres */
     case 230: r = a > 11 ? -EINVAL : sys_sleep(c, d, b & 1, wall(a) ? wall_base : 0); break;            /* clock_nanosleep */
@@ -629,6 +651,14 @@ static void call(Frame *f)
         break;
     case 318: r = sys_getrandom(a, b); break;
     case 434: r = pidfd_open(p, a, b); break;
+    case 312: { /* kcmp: whether two processes' files are the same open one */
+        Proc *me = p;
+        File *f1 = a == (uint64_t)p->pid && b == (uint64_t)p->pid ? fd_get(me, d) : nullptr, *f2 = f1 ? fd_get(me, arg[4]) : nullptr;
+        r = a != (uint64_t)p->pid || b != (uint64_t)p->pid ? -EPERM : c ? -EOPNOTSUPP : !f1 || !f2 ? -EBADF : f1 == f2 ? 0 : f1 < f2 ? 1 : 2; /* (one's own only) */
+        if (f1) file_put(f1);
+        if (f2) file_put(f2);
+        break;
+    }
     default:
         if (fs_syscall(p, nr, arg, &r) || sock_syscall(p, nr, arg, &r) || epoll_syscall(p, nr, arg, &r)) break;
         /* said once a call: what a program wanted that is not here. Not for the two every program tries and none needs. */

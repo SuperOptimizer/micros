@@ -34,7 +34,15 @@ struct Node {
     atomic_bool mapped;      /* some have had them so: its contents may be others at any time */
     char *link;              /* a symbolic link: where it points, `size` bytes */
     uint8_t made;            /* PROC_* and PID_*: made up when it is asked for */
+    uint16_t dev;            /* the number of the file system it is in, in memory (mount.c) */
+    uint16_t mounted;        /* (tree) how many mounts are on it, in whatever views */
     int pid;                 /* ... from that process */
+    union {
+        View *ns;            /* NS_FILE: the view that this is */
+        Cgroup *cg;          /* CG_*: the group that this is of; either with a reference */
+    };
+    struct Heard *heard;     /* inotify.c: who wants to hear of it */
+    bool overheard;          /* ... or may of the directory that it is in */
     bool unnamed;            /* a pipe or a memory file that never had a name; what that file was to be called is in `link` */
     struct Pipe *pipe;       /* a pipe: what flows through it, while somebody has it open */
     _Atomic(struct Lock *) locks; /* locks.c */
@@ -76,10 +84,132 @@ Ent *ent_new(const char *name, size_t len);
 Ent *ent_find(Node *dir, const char *name, size_t len);
 void ent_attach(Node *dir, Ent *e, Node *n);
 void ent_remove(Node *dir, Ent *e);
-bool fs_mount(Vol *v, const char *name, const char *other); /* a volume into "/", under the first of the names that is free. It gets a reference to its root */
-long fs_mount_at(Vol *v, Node *over); /* or in the place of a directory, which is there again once the volume has gone */
-void fs_unmount(Vol *v);              /* (tree) nobody is in it */
-size_t fs_mounts(char *t, size_t cap, bool info); /* what is mounted where, for /proc: as in mounts, or as in mountinfo */
+char *place_path(Place at, Place root, char *end, long *err); /* (tree) where it is, written so that it ends at `end`, in the PATH_MAX - 1 bytes before it ("" for the root): its start, or null and why */
+
+/* mount.c */
+typedef struct Super { /* a file system */
+    int mounts; /* of it (tree) */
+    uint16_t dev;
+    bool ro, gone;
+    const char *type;
+    char source[64], *opts;
+    Node *root;
+    Vol *vol;      /* or null: in memory */
+    uint64_t size; /* what it was told to hold at most: only said again */
+} Super;
+struct Mount {
+    atomic_int refs; /* the view it is in, what is mounted in it, open files, working directories */
+    int id, group, master;
+    uint32_t flags, mark, round;
+    bool unbindable, own_dir;
+    Super *sb;
+    Node *root, *at; /* the part of it that is shown, and what it is mounted on */
+    Mount *parent, *next, *prev, *copy;
+    View *ns; /* null: in none any more */
+};
+static inline Mount *mount_ref(Mount *m)
+{
+    if (m) atomic_fetch_add(&m->refs, 1);
+    return m;
+}
+static inline Place place_ref(Place p) { return (Place){mount_ref(p.m), node_ref(p.n)}; }
+static inline bool same_place(Place a, Place b) { return a.m == b.m && a.n == b.n; }
+static inline long mount_ro(const Mount *m) { return m && ((m->flags & 1) || m->sb->ro) ? -EROFS : 0; }
+enum { MOUNT_NOSUID = 2, MOUNT_NODEV = 4, MOUNT_NOEXEC = 8 };
+Place mount_down(Place p); /* (tree) what is to be seen there: what is mounted on it, if anything is. References stay what they are */
+long mounts_off(Node *n);  /* (tree) it is about to go: -EBUSY if there is a mount on it where the caller can see it; those in other views go */
+Node *super_only(const char *type, uint32_t mode); /* at boot: a file system that there is one of. Its root */
+void mounts_init(Node *root, Node *(*make)(Node *dir, const char *name, uint32_t mode));
+void mounts_reap(void); /* what nobody has any more is given back now */
+long mount_vol(Vol *v, const char *dev, const Place *at, const char *name, const char *other); /* at a place; or at /name, or if there is such a thing /other; or, without any, over "/" */
+bool mount_away(Mount *m); /* (tree) false: it is in use */
+long mount_do(Proc *p, const char *source, Place from, Place to, const char *type, uint32_t flags, const char *opts);
+long mount_undo(Proc *p, Place at, uint64_t flags); /* the reference is taken */
+long mount_pivot(Proc *p, Place new, Place old);
+uint32_t mount_magic(const Mount *m, uint64_t *size); /* for statfs, of what is in memory */
+uint64_t ns_ino(const View *ns);
+uint32_t ns_events(const View *ns);
+long ns_enter(Proc *p, View *ns);
+
+/* local.c, for netlink.c as well: messages, that wait in a tray */
+typedef struct Lot { /* one, or of a stream some of it */
+    struct Lot *next;
+    atomic_int refs;
+    File **file; /* that go with it */
+    uint32_t nfile, len, at, fromlen; /* at: how much of it has been read; fromlen: bytes of its sender's address, after the others */
+    uint32_t who[3];                  /* who sent it: process, user, group */
+    uint8_t data[];
+} Lot;
+typedef struct {
+    Spin lock;
+    Lot *first, **last;
+    uint32_t n, most, came, full;
+    bool shut;
+    WaitQ more, room;
+} Tray;
+typedef struct { /* where a call's bytes are in the program's memory: in one piece, or in several that a list names */
+    uint64_t at, left, iov, n;
+} Where;
+typedef struct { /* struct msghdr */
+    uint64_t name;
+    uint32_t namelen, pad;
+    uint64_t iov, iovlen, control, controllen;
+    uint32_t flags;
+} Msg;
+Lot *lot_new(uint32_t len, const void *from, uint32_t fromlen);
+void lot_put(Lot *q);
+long lot_out(Lot *q, Where *w, uint64_t total, uint64_t flags, uint32_t *said);
+long where_move(Where *w, uint8_t *k, uint64_t n, bool out); /* between there and the kernel's memory */
+void tray_init(Tray *b, uint32_t most);
+long tray_put(Tray *b, Lot *q, bool wait, uint64_t until);
+long tray_get(Tray *b, bool wait, uint64_t until, bool peek, Lot **q); /* 0 and *q null: it has been closed */
+void tray_close(Tray *b);
+uint32_t tray_poll(Tray *b, uint32_t *stamp, bool *full);
+long msg_in(uint64_t umsg, Msg *m, Where *w, uint64_t *total);
+long msg_done(uint64_t umsg, uint64_t control, uint32_t said);
+uint64_t who_out(uint64_t at, uint64_t len, const uint32_t who[3], uint32_t *said);
+/* kmsg.c */
+extern const FileOps kmsg_ops, kmsg_text_ops; /* /dev/kmsg, /proc/kmsg */
+void kmsg_open(void);
+long kmsg_seek(File *f, uint64_t off, uint64_t whence);
+/* netlink.c */
+long netlink_open(Proc *p, uint64_t type, uint64_t protocol);
+long netlink_call(Proc *p, File *f, uint64_t nr, const uint64_t a[6]);
+bool netlink_is(File *f);
+void netlink_uevent(const char *t, size_t n); /* the kernel says that to all who listen for devices */
+
+/* inotify.c: what happens to files. Not with a spinlock held, unless nobody can listen */
+enum { IN_MODIFY = 2, IN_ATTRIB = 4, IN_CLOSE_WRITE = 8, IN_CLOSE_NOWRITE = 0x10, IN_OPEN = 0x20, IN_MOVED_FROM = 0x40, IN_MOVED_TO = 0x80, IN_CREATE = 0x100, IN_DELETE = 0x200, IN_DELETE_SELF = 0x400,
+       IN_MOVE_SELF = 0x800, IN_ALL = 0xfff, IN_Q_OVERFLOW = 0x4000, IN_IGNORED = 0x8000, IN_MASK_CREATE = 1 << 28, IN_MASK_ADD = 1 << 29, IN_ISDIR = 1 << 30 };
+#define IN_ONESHOT (1u << 31)
+void inotify_tell(Node *n, uint32_t mask, uint32_t cookie, const char *name, size_t len); /* to who listens to n */
+void inotify_file(Node *n, uint32_t mask); /* to them, and to who listens to the directory it is in (not with `tree` held) */
+static inline void inotify_did(Node *n, uint32_t mask)
+{
+    if (n->heard || n->overheard) inotify_file(n, mask);
+}
+void inotify_gone(Node *n);
+long inotify_make(Proc *p, uint32_t flags);
+long inotify_watch(File *f, Node *n, uint32_t mask);
+long inotify_unwatch(File *f, int wd);
+
+/* cgroup.c */
+void cgroup_init(void);
+long cgroup_mkdir(Node *dir, const char *name, uint32_t mode);
+long cgroup_rmdir(Node *n);
+
+/* procfs.c: text that grows */
+typedef struct {
+    char *t;
+    size_t n, cap;
+    bool bad; /* there was no memory for all of it */
+} Text;
+[[gnu::format(printf, 2, 3)]] void say(Text *x, const char *fmt, ...);
+bool file_info(const Node *n, uint64_t *pos, uint32_t *flags, int *mount, uint64_t *ino, int *pid); /* fs.c: one of a process's open files (PID_FDINFO); pid: that it is of, or 0 */
+void cgroup_text(Text *x, const Node *n);
+void cgroup_path(Text *x, int pid);
+long cgroup_write(const Node *n, const char *t);
+void mounts_text(Text *x, View *ns, Place root, bool info); /* what is mounted where: as in mounts, or as in mountinfo */
 
 void fs_disk(const Blk *b, uint64_t rdev, bool gone); /* a disk or a partition has come, or is gone: so in /dev */
 
@@ -93,7 +223,7 @@ extern const FileOps vfio_ops, vfio_group_ops, vfio_bar_ops;
 enum { PTS_MAJOR = 136 };
 enum { VFIO_RDEV = DEV(10, 196), VFIO_GROUP_MAJOR = 240 };
 long vfio_open(File *f);
-void vfio_files(Node *(*make)(Node *dir, const char *name, uint32_t mode), Node *root); /* the files for them, and /sys */
+void vfio_files(Node *(*make)(Node *dir, const char *name, uint32_t mode), Node *sys, Node *dev); /* the files for them */
 
 /* locks.c */
 long sys_flock(Proc *p, uint64_t fd, uint64_t how);
@@ -130,11 +260,13 @@ void disk_stir(bool now); /* there is something to write: in a few seconds, or n
 
 /* procfs.c */
 enum { /* Node.made */
-    PROC_CPUINFO = 1, PROC_MEMINFO, PROC_PNP, PROC_PARTITIONS, PROC_STAT, PROC_VMSTAT, PROC_UPTIME, PROC_LOADAVG, PROC_BOOT_ID, PROC_UUID, PROC_HOSTNAME, /* text about the machine */
+    PROC_CPUINFO = 1, PROC_MEMINFO, PROC_PNP, PROC_PARTITIONS, PROC_STAT, PROC_VMSTAT, PROC_UPTIME, PROC_LOADAVG, PROC_BOOT_ID, PROC_UUID, PROC_HOSTNAME, PROC_DOMAINNAME, PROC_SWAPS, PROC_KNOB, PROC_KMSG, PID_FDINFO /* of file `rdev` */, /* text about the machine */
     PID_STAT, PID_STATM, PID_STATUS, PID_COMM, PID_CMDLINE, PID_ENVIRON, PID_MAPS, PID_LIMITS, PID_CGROUP, PID_MOUNTS, PID_MOUNTINFO, PID_OOM, PID_LOGINUID, /* and about process `pid`, or its thread `rdev` */
-    PID_PAGEMAP, SYS_BAR /* a device's memory: vfio.c */,
+    PID_PAGEMAP, SYS_BAR /* a device's memory: vfio.c */, NS_FILE,
     PROC_SELF, PROC_THREAD_SELF, PID_EXE, PID_CWD, PID_ROOT, PID_FD /* number `rdev` */, /* links */
-    PROC_TOP, PROC_PID, PID_FDS, PID_TASKS, PID_TASK, /* directories */
+    PID_NS, PID_NSS,
+    CG_DIR, CG_PROCS, CG_THREADS, CG_CONTROLLERS, CG_CONTROL, CG_STAT, CG_MAX, CG_EVENTS, CG_TYPE, CG_KILL, /* cgroup.c */
+    PROC_TOP, PROC_PID, PID_FDS, PID_FDINFOS, PID_TASKS, PID_TASK, /* directories */
 };
 char *proc_text(const Node *n, size_t *len);
 long proc_write(const Node *n, const char *t);
@@ -146,9 +278,8 @@ size_t files_list(int pid, int *v, size_t cap); /* (fs.c) the numbers a process 
 struct Vol {
     Vol *next;
     Blk *b;
-    char name[48], label[NAME_MAX + 1]; /* its disk's; and what the directory is called that it is */
-    Ent *at;       /* that directory's name (tree) */
-    Node *covered; /* and what had it before, or null */
+    char name[48], label[NAME_MAX + 1]; /* its disk's; and its own, or what the directory is called that it was found a place at */
+    Super *sb;
     uint64_t dev, nblocks;
     Node *root;
     bool loading; /* or going: nothing that happens to it is a change */
@@ -165,8 +296,9 @@ struct Vol {
 extern Vol *vols;
 extern RwLock vols_lock; /* the list: before all of a volume's locks, and `tree` */
 void vols_mount(void);
-long vol_mount(Blk *b, Node *over);
-long vol_unmount(Node *root); /* the reference is taken */
+long vol_mount(Blk *b, Place over);
+long vol_unmount(Vol *v, Mount *m); /* m: the only mount of it, with the caller's reference */
+void vol_close(Vol *v);             /* the last mount of it has gone already */
 long vol_commit(Vol *v); /* all that was logged is on the disk when it returns, with the data it speaks of */
 bool vol_check(Vol *v);  /* everything written; does what is free add up to all that is nobody's? */
 void vols_trim(void);     /* the disks are told now of what has become free */

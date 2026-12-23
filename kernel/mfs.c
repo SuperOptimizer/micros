@@ -767,6 +767,7 @@ static void vol_free(Vol *v)
     page_free(V2P(p->io), 8);
     kfree(p->g), kfree(p->log.runs.a), kfree(p->frees.a), kfree(p->pend), kfree(p), kfree(v);
 }
+static const char *wanted; /* the label that it is to have, or null */
 /* The volume on b, whole in memory and in no list yet; or null and why not. b is taken. */
 static Vol *load(Blk *b, uint64_t *files, uint64_t *dirs, long *err)
 {
@@ -782,6 +783,7 @@ static Vol *load(Blk *b, uint64_t *files, uint64_t *dirs, long *err)
     if (*err != -EIO)
         for (int i = 0; i < 2; i++)
             if (super_ok(&s[i], b) && (!best || s[i].gen > best->gen)) best = &s[i];
+    if (best && wanted && strncmp(wanted, best->label, sizeof best->label - 1)) best = nullptr, *err = -ENOENT;
     if (best) *err = -ENOMEM;
     Vol *v = best && cache_init() ? kzalloc(sizeof *v) : nullptr;
     VolPrivate *p = v ? kzalloc(sizeof *p) : nullptr;
@@ -843,8 +845,8 @@ static void enlist(Vol *v) /* (vols_lock) at the end: the first found is the fir
     while (*t) t = &(*t)->next;
     *t = v;
 }
-/* The volume on b into the tree: in place of the directory `over`, or, if that is null, at /LABEL. */
-static long mount(Blk *b, Node *over)
+/* The volume on b into the tree: at a place, or, if that is null, at /LABEL, or as "/" itself. */
+static long mount(Blk *b, const Place *over, bool top)
 {
     uint64_t t0 = now_ns(), files, dirs;
     long err;
@@ -863,38 +865,49 @@ static long mount(Blk *b, Node *over)
     ksnprintf(other, sizeof other, "%s-%s", label, b->name);
     uint64_t left = (uint64_t)atomic_load(&v->nfree), used = p->log.used; /* (somebody may be at it as soon as it is there) */
     rw_lock(&vols_lock, true);
-    err = over ? fs_mount_at(v, over) : fs_mount(v, label, other) ? 0 : -EEXIST;
-    if (!err) enlist(v);
+    strlcpy(v->label, label, sizeof v->label);
+    if (!(err = mount_vol(v, b->name, over, over || top ? nullptr : label, other))) enlist(v);
     rw_unlock(&vols_lock);
     if (err) {
         if (!over) kprintf("%s: a volume, and no name for it\n", b->name);
         vol_free(v), part_leave(b, true);
         return err;
     }
-    kprintf("%s: volume %s%s: %lu files, %lu directories, %lu of %lu MiB free (its log: %lu KiB, %lu ms)\n", b->name, over ? "" : "/", v->label, files, dirs, left * PAGE / MiB,
+    kprintf("%s: volume %s%s: %lu files, %lu directories, %lu of %lu MiB free (its log: %lu KiB, %lu ms)\n", b->name, over || top ? "" : "/", v->label, files, dirs, left * PAGE / MiB,
             v->nblocks * PAGE / MiB, used * PAGE / KiB, (now_ns() - t0) / 1000000);
     return 0;
 }
 void vols_mount(void)
 {
     const char *m = cmdline_get("mount");
+    const char *r = cmdline_get("root"); /* root=/dev/NAME or root=LABEL: "/" is that volume, and what else there is waits to be mounted */
+    if (r && *r) {
+        bool dev = !strncmp(r, "/dev/", 5);
+        long err = -ENOENT;
+        if (!dev) wanted = strncmp(r, "LABEL=", 6) ? r : r + 6;
+        for (Blk *b = parts_first(); b && err; b = b->next)
+            if (!part_parted(b) && (!dev || !strcmp(r + 5, b->name))) err = mount(b, nullptr, true);
+        wanted = nullptr;
+        if (!err) return;
+        kprintf("root: there is no volume %s\n", r);
+    }
     if (m && !strcmp(m, "off")) return;
     for (Blk *b = parts_first(); b; b = b->next)
-        if (!part_parted(b)) mount(b, nullptr);
+        if (!part_parted(b)) mount(b, nullptr, false);
 }
-long vol_mount(Blk *b, Node *over)
+long vol_mount(Blk *b, Place over)
 {
     mutex_lock(&mounting);
-    long r = mount(b, over);
+    long r = mount(b, &over, false);
     mutex_unlock(&mounting);
     return r;
 }
 /* (disks_hold, tree) Has anybody anything of it but the names that are in it? */
-static bool in_use(Vol *v)
+static bool in_use(Vol *v, const Mount *m) /* m: its mount, which has the node it shows; its file system has the root */
 {
     bool r = false;
     mutex_lock(&v->lock);
-    for (Node *n = v->nodes; n && !r; n = n->vnext) r = !n->nlink || atomic_load(&n->refs) != (int)n->nlink + (n == v->root);
+    for (Node *n = v->nodes; n && !r; n = n->vnext) r = !n->nlink || atomic_load(&n->refs) != (n == v->root ? 2 : (int)n->nlink) + (m && n == m->root);
     mutex_unlock(&v->lock);
     return r;
 }
@@ -909,21 +922,23 @@ static bool written(Vol *v) /* (disks_hold) all that there was to write? A faile
     mutex_unlock(&v->lock);
     return r;
 }
-/* -EIO: the disk failed. If it did so at once the volume is still where it was, for what is in memory to be saved, and goes when asked again. */
-long vol_unmount(Node *n)
+/* -EIO: the disk failed. If it did so at once the volume is still where it was, for what is in memory to be saved, and goes when asked again.
+   m: the only mount of it; null: there is none any more, and whoever still has something of it is about to let go. */
+static long unmount(Vol *v, Mount *m)
 {
     mutex_lock(&mounting);
-    Vol *v = n->vol; /* it does not go while we have n, and then not before we let go of `mounting` */
-    long r = v && n == v->root && v->at ? 0 : -EINVAL;
-    node_put(n);
-    bool was = !r && atomic_load(&v->failed);
-    if (!r) disks_sync();
-    if (!r && !was && atomic_load(&v->failed)) r = -EIO;
-    if (!r) {
+    bool was = atomic_load(&v->failed);
+    long r = 0;
+    disks_sync();
+    if (m && !was && atomic_load(&v->failed)) r = -EIO;
+    for (bool out = r; !out;) {
         disks_hold(true), mutex_lock(&tree);
-        if (in_use(v)) r = -EBUSY;
-        else fs_unmount(v); /* nobody gets in any more; so what has been written since is the last */
+        bool used = in_use(v, m);
+        out = true;
+        if (used) out = m, r = m ? -EBUSY : 0;
+        else if (m && !mount_away(m)) r = -EBUSY; /* nobody gets in any more after this; so what has been written since is the last */
         mutex_unlock(&tree), disks_hold(false);
+        if (!out) thread_sleep(1000000);
     }
     for (bool gone = r; !gone;) {
         disks_sync();
@@ -945,3 +960,5 @@ long vol_unmount(Node *n)
     mutex_unlock(&mounting);
     return r;
 }
+long vol_unmount(Vol *v, Mount *m) { return unmount(v, m); }
+void vol_close(Vol *v) { unmount(v, nullptr); }

@@ -2,6 +2,8 @@
 
 BootInfo *boot;
 bool testing;
+static char whole[4096]; /* as it was given, with a line's end */
+const char *cmdline_text(void) { return whole; }
 static char cmdline[4096]; /* its words, each NUL-terminated, then an empty one */
 
 const char *cmdline_get(const char *key)
@@ -32,12 +34,14 @@ static void cmdline_init(void)
         size_t l = strlen(cmdline + i);
         if (l) {
             kprintf(" %s", cmdline + i);
+            ksnprintf(whole + strlen(whole), sizeof whole - strlen(whole), "%s%s", *whole ? " " : "", cmdline + i);
             memmove(cmdline + o, cmdline + i, l + 1);
             o += l + 1;
         }
         i += l + 1;
     }
     cmdline[o] = 0;
+    if (strlen(whole) < sizeof whole - 1) whole[strlen(whole)] = '\n';
     kprintf("\n");
 }
 

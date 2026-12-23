@@ -141,6 +141,7 @@ static void switched(void)
     p->on_cpu = false;
     bool dead = p->state == DEAD;
     spin_release(&c->lock);
+    if (atomic_load_explicit(&kmsg_news, memory_order_relaxed) && atomic_exchange(&kmsg_news, false)) poll_notify();
     if (dead) {
         stack_put(p->stack);
         uint64_t f = spin_lock(&p->join_lock);
@@ -155,11 +156,11 @@ static void switched(void)
    process to a kernel thread and back costs none of this again. */
 static void user_switch(Cpu *c, Thread *prev, Thread *next)
 {
-    if (prev->proc) {
+    if (prev->proc && prev->xsave) { /* (not a kernel thread that acts for a process as it starts one) */
         xsave(prev->xsave);
         prev->fsbase = rdmsr(MSR_FS_BASE), prev->gsbase = rdmsr(MSR_KERNEL_GS_BASE); /* the process can set them itself (FSGSBASE) */
     }
-    if (next->proc) {
+    if (next->proc && next->xsave) {
         if (c->fpu != next) xrstor(next->xsave), c->fpu = next;
         wrmsr(MSR_FS_BASE, next->fsbase), wrmsr(MSR_KERNEL_GS_BASE, next->gsbase);
         uint64_t root = next->proc->space->root;
@@ -295,7 +296,7 @@ Thread *thread_create(void (*fn)(void *), void *arg, const char *name, int cpu, 
 void thread_drop(Thread *t)
 {
     stack_put(t->stack);
-    kfree(t->xsave);
+    kfree(t->xsave), kfree(t->sent);
     kfree(t);
 }
 void thread_start(Thread *t)
@@ -326,7 +327,7 @@ void thread_join(Thread *t)
     uint64_t f = spin_lock(&t->join_lock);
     while (!t->done) wq_sleep(&t->joiners, &t->join_lock);
     spin_unlock(&t->join_lock, f);
-    kfree(t->xsave);
+    kfree(t->xsave), kfree(t->sent);
     kfree(t);
 }
 void thread_yield(void)

@@ -73,7 +73,7 @@ long node_asked(const Node *n, uint32_t want)
     uint64_t c = caps(t);
     if ((c & CAP(CAP_DAC_OVERRIDE)) && (dir || !(want & 1) || (mode & 0111))) return 0;
     if ((c & CAP(CAP_DAC_READ_SEARCH)) && (dir ? !(want & 2) : want == 4)) return 0;
-    if (n->made == PID_FDS && n->pid == t->proc->pid) return 0; /* one's own, whoever one has become */
+    if ((n->made == PID_FDS || n->made == PID_FDINFOS) && n->pid == t->proc->pid) return 0; /* one's own, whoever one has become */
     node_owner(n, &uid, &gid);
     mode >>= my_uid() == uid ? 6 : in_group(gid) ? 3 : 0;
     return (mode & want) == want ? 0 : -EACCES;
@@ -99,11 +99,12 @@ bool cred_signals(const Proc *from, const Proc *to, int sig)
 }
 
 /* c, of a process that starts the program in n, as it is afterwards. True: the program has powers that whoever started it need not have. */
-bool cred_exec(Cred *c, const Node *n)
+bool cred_exec(Cred *c, const Node *n, bool bare /* on a mount from which nobody gets any */)
 {
+    bare |= c->no_new;
     uint32_t euid = c->euid, egid = c->egid;
-    if (!c->no_new && (n->mode & 04000)) c->euid = n->uid;
-    if (!c->no_new && (n->mode & 02010) == 02010) c->egid = n->gid;
+    if (!bare && (n->mode & 04000)) c->euid = n->uid;
+    if (!bare && (n->mode & 02010) == 02010) c->egid = n->gid;
     if (c->euid != euid || c->egid != egid) c->amb = 0;
     c->suid = c->fsuid = c->euid, c->sgid = c->fsgid = c->egid;
     bool root = !(c->secure & NOROOT) && (!c->uid || !c->euid);

@@ -452,7 +452,6 @@ static long tty_ioctl(File *file, uint64_t cmd, uint64_t arg)
     bool master = file->ops == &ptm_ops, mine;
     Termios t;
     uint16_t w[4];
-    char path[24];
     uint64_t f = spin_lock(&p->sig);
     long r = 0;
     int v;
@@ -537,8 +536,7 @@ static long tty_ioctl(File *file, uint64_t cmd, uint64_t arg)
         return 0;
     case 0x80045439: return copy_out(arg, &(int){y->locked}, 4); /* TIOCGPTLCK */
     case 0x5441:                                                 /* TIOCGPTPEER */
-        ksnprintf(path, sizeof path, "/dev/pts/%d", y->index);
-        return dev_open(p, path, arg);
+        return pts_open(p, y->index, arg);
     case 0x40045436: /* TIOCSIG */
         if (arg < 1 || arg > 64) return -EINVAL;
         if (y->pgrp) proc_kill(nullptr, -y->pgrp, 0, (int)arg);

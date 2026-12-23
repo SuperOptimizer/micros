@@ -4,7 +4,7 @@
    which is why a program that only wants to start another should use vfork or posix_spawn (which borrow the parent's
    memory until the exec). The exception is the stack, which starts small and grows when touched.
    A thread is the scheduler's Thread with a user half; each stays on the processor it was started on. */
-#include "k.h"
+#include "fs.h"
 
 #define ARG_MAX (1 * MiB) /* argv's and envp's strings together */
 static Spin procs; /* who is whose child, and how each one ended */
@@ -194,7 +194,8 @@ void thread_die(int status)
     alarm_cancel(p, true);
     tty_leave(p, true);
     thread_leave_user();
-    space_put(p->space), files_put(p->files), node_put(p->cwd), node_put(p->root), kfree(p->exe);
+    space_put(p->space), files_put(p->files), place_put(p->cwd), place_put(p->root), ns_put(p->ns), kfree(p->exe);
+    cgroup_leave(p);
     thread_charge(t, now_ns()); /* giving everything back was its work too */
     p->spent[0] += t->spent[0], p->spent[1] += t->spent[1];
     f = spin_lock(&procs);
@@ -361,7 +362,7 @@ bool proc_info(int pid, int tid, ProcInfo *i)
     Proc *p = of(pid);
     bool ok = p;
     if (p) {
-        *i = (ProcInfo){.pid = pid, .tid = tid ? tid : pid, .ppid = p->parent ? p->parent->pid : 0, .pgid = p->pgid, .sid = p->sid, .adj = p->adj, .umask = p->umask, .state = 'Z', .born = p->born,
+        *i = (ProcInfo){.pid = pid, .tid = tid ? tid : pid, .ppid = p->parent ? p->parent->pid : 0, .pgid = p->pgid, .sid = p->sid, .adj = p->adj, .loginuid = p->loginuid, .umask = p->umask, .state = 'Z', .born = p->born,
                         .kids = {p->kids[0], p->kids[1]}, };
         spin_acquire(&p->sig);
         tty_info(p, &i->tty, &i->fg);
@@ -392,8 +393,8 @@ void *proc_part(int pid, int which)
         spin_acquire(&p->sig);
         if (!p->nthreads) {} /* it is giving them back */
         else if (which == PART_SPACE) atomic_fetch_add(&p->space->refs, 1), r = p->space;
-        else if (which == PART_CWD) r = node_ref(p->cwd);
-        else if (which == PART_ROOT) r = node_ref(p->root);
+        else if (which == PART_NS) r = ns_ref(p->ns);
+        else if (which == PART_CGROUP) r = p->cg ? cgroup_ref(p->cg) : nullptr;
         else if (p->exe && (r = kmalloc(strlen(p->exe) + 1))) memcpy(r, p->exe, strlen(p->exe) + 1);
         spin_release(&p->sig);
     }
@@ -453,6 +454,27 @@ size_t proc_pids(int *v, size_t cap)
         if (n < cap) v[n] = p->pid;
     spin_unlock(&procs, f);
     return n;
+}
+size_t procs_in(const Cgroup *g, int *v, size_t cap, bool threads)
+{
+    size_t n = 0;
+    uint64_t f = spin_lock(&procs);
+    for (Proc *p = all; p; p = p->next) {
+        if (!cgroup_has(p, g, false)) continue;
+        spin_acquire(&p->sig);
+        for (Thread *t = p->threads; t; t = threads ? t->pnext : nullptr, n++)
+            if (n < cap) v[n] = threads ? t->tid : p->pid;
+        spin_release(&p->sig);
+    }
+    spin_unlock(&procs, f);
+    return n;
+}
+void procs_kill(const Cgroup *g)
+{
+    uint64_t f = spin_lock(&procs);
+    for (Proc *p = all; p; p = p->next)
+        if (!p->exited && cgroup_has(p, g, true)) sig_send(p, 0, 9, nullptr);
+    spin_unlock(&procs, f);
 }
 size_t proc_tids(int pid, int *v, size_t cap)
 {
@@ -643,18 +665,46 @@ int proc_ppid(Proc *p)
     spin_unlock(&procs, f);
     return pid;
 }
-Node *proc_cwd(Proc *p)
+Place proc_cwd(Proc *p)
 {
     uint64_t f = spin_lock(&p->sig);
-    Node *n = node_ref(p->cwd);
+    Place at = place_ref(p->cwd);
     spin_unlock(&p->sig, f);
-    return n;
+    return at;
+}
+bool proc_place(int pid, bool root, Place *at)
+{
+    bool ok = false;
+    uint64_t f = spin_lock(&procs);
+    Proc *p = of(pid);
+    if (p) {
+        spin_acquire(&p->sig);
+        ok = p->nthreads; /* or it is giving them back */
+        if (ok) *at = place_ref(root ? p->root : p->cwd);
+        spin_release(&p->sig);
+    }
+    spin_unlock(&procs, f);
+    return ok;
+}
+void procs_new_root(View *ns, Place was, Place is)
+{
+    uint64_t f = spin_lock(&procs);
+    for (Proc *p = all; p; p = p->next) {
+        spin_acquire(&p->sig);
+        for (int i = 0; i < 2 && p->nthreads && p->ns == ns; i++) {
+            Place *at = i ? &p->root : &p->cwd;
+            if (same_place(*at, was)) *at = place_ref(is), place_put(was);
+        }
+        spin_release(&p->sig);
+    }
+    spin_unlock(&procs, f);
 }
 /* kill(2): pid > 0 that process, 0 the sender's group, -1 everyone but the sender and process 1, below -1 that group.
    Signal 0 only asks whether there is anyone. */
-long proc_kill(Proc *from, long pid, int tid, int sig)
+long proc_kill(Proc *from, long pid, int tid, int sig) { return proc_kill_with(from, pid, tid, sig, nullptr); }
+long proc_kill_with(Proc *from, long pid, int tid, int sig, const SigInfo *with)
 {
-    SigInfo info = {.code = tid ? -6 /* SI_TKILL */ : 0, .pid = from ? from->pid : 0, .uid = from ? (int32_t)from->cred.uid : 0};
+    SigInfo info = with ? *with : (SigInfo){.code = tid ? -6 /* SI_TKILL */ : 0, .pid = from ? from->pid : 0, .uid = from ? (int32_t)from->cred.uid : 0};
     long r = -ESRCH;
     bool refused = false;
     if (sig < 0 || sig > 64) return -EINVAL;
@@ -808,7 +858,8 @@ static long image(Proc *p, char *path /* PATH_MAX bytes */, Args *a, Space **spa
         long err, got;
         uint64_t sp = 0;
         Loaded l = {0};
-        Node *n = fs_exec(p, path, exe, &err);
+        bool bare;
+        Node *n = fs_exec(p, path, exe, &bare, &err);
         if (!n) return err;
         if ((got = node_read(n, head, sizeof head - 1, 0)) > 2 && head[0] == '#' && head[1] == '!') {
             node_put(n);
@@ -819,12 +870,12 @@ static long image(Proc *p, char *path /* PATH_MAX bytes */, Args *a, Space **spa
         }
         Space *s = space_create();
         bool ok = s && image_load(s, n, &l);
-        cred_exec(c, n);
+        cred_exec(c, n, bare);
         node_put(n);
         err = 0;
         if (ok && l.interp) {
             char *real;
-            ok = (n = fs_exec(p, l.interp, &real, &err)) && image_load_linker(s, n, &l);
+            ok = (n = fs_exec(p, l.interp, &real, &bare, &err)) && image_load_linker(s, n, &l);
             if (n) node_put(n), kfree(real);
         }
         kfree(l.interp);
@@ -882,14 +933,14 @@ Proc *proc_spawn(const char *path, const char *const argv[], int cpu)
         for (const char *c = path; *c; c++) bare &= *c != '/';
         ksnprintf(full, PATH_MAX, "%s%s", bare ? "/bin/" : "", path);
         p->pid = p->pgid = p->sid = atomic_fetch_add(&next_pid, 1), p->umask = 022;
-        p->cwd = fs_root(), p->root = fs_root(), p->born = now_ns(), cred_root(&p->cred);
+        p->cwd = fs_root(&p->ns), p->root = fs_root(nullptr), p->born = now_ns(), cred_root(&p->cred);
         for (int i = 0; i < 16; i++) p->lim[i][0] = p->lim[i][1] = ~0ull;
         p->lim[3][0] = STACK_MAX, p->lim[4][0] = 0 /* core files */, p->lim[7][0] = 1024, p->lim[7][1] = FD_MAX;
         ok = (p->files = files_new()) && !image(p, full, &a, &p->space, &start, p->name, &p->exe, &p->cred) && (t = user_thread(p, &start, p->name, cpu));
         if (!ok) {
             if (p->space) space_put(p->space);
             if (p->files) files_put(p->files);
-            node_put(p->cwd), node_put(p->root), kfree(p->exe);
+            place_put(p->cwd), place_put(p->root), ns_put(p->ns), kfree(p->exe);
         }
     }
     kfree(full), kfree(a.buf);
@@ -898,6 +949,7 @@ Proc *proc_spawn(const char *path, const char *const argv[], int cpu)
         return nullptr;
     }
     t->tid = p->pid, p->threads = t, p->nthreads = 1;
+    cgroup_join(p, nullptr), p->loginuid = ~0u;
     tty_console(p); /* what the kernel starts has the console */
     uint64_t f = spin_lock(&procs);
     list(p);
@@ -911,7 +963,7 @@ Proc *proc_spawn(const char *path, const char *const argv[], int cpu)
    or exit (vfork). */
 long proc_clone(Frame *f, uint64_t flags, uint64_t stack, uint64_t ptid, uint64_t ctid, uint64_t tls)
 {
-    enum { VM = 0x100, FILES = 0x400, SIGHAND = 0x800, VFORK = 0x4000, THREAD = 0x10000, SETTLS = 0x80000, PARENT_SETTID = 0x100000,
+    enum { VM = 0x100, FILES = 0x400, SIGHAND = 0x800, VFORK = 0x4000, NEWNS = 0x20000, THREAD = 0x10000, SETTLS = 0x80000, PARENT_SETTID = 0x100000,
            CHILD_CLEARTID = 0x200000, CHILD_SETTID = 0x1000000 };
     Thread *t = me(), *n;
     Proc *p = t->proc, *c = nullptr;
@@ -925,7 +977,7 @@ long proc_clone(Frame *f, uint64_t flags, uint64_t stack, uint64_t ptid, uint64_
         if (!(n = user_thread(p, &start, t->name, -1))) return -ENOMEM;
     } else {
         if (!(c = kzalloc(sizeof *c))) return -ENOMEM;
-        c->born = now_ns(), c->adj = p->adj, memcpy(c->lim, p->lim, sizeof c->lim);
+        c->born = now_ns(), c->adj = p->adj, c->loginuid = p->loginuid, memcpy(c->lim, p->lim, sizeof c->lim);
         c->pid = id, c->pgid = p->pgid, c->sid = p->sid, c->umask = p->umask, c->parent = p;
         memcpy(c->name, p->name, sizeof c->name), c->cred = cred_of(p);
         if (flags & VM)
@@ -937,14 +989,16 @@ long proc_clone(Frame *f, uint64_t flags, uint64_t stack, uint64_t ptid, uint64_
         }
         if (c->space) c->files = flags & FILES ? files_ref(p->files) : files_copy(p->files);
         /* A child that borrows our memory while we sleep starts where the memory's translations already are. */
-        n = c->files ? user_thread(c, &start, c->name, flags & VFORK ? (int)this_cpu()->id : -1) : nullptr;
+        fl = spin_lock(&p->sig), c->cwd = place_ref(p->cwd), c->root = place_ref(p->root), c->ns = ns_ref(p->ns), spin_unlock(&p->sig, fl);
+        long err = flags & NEWNS ? ns_own(c) : 0;
+        n = c->files && !err ? user_thread(c, &start, c->name, flags & VFORK ? (int)this_cpu()->id : -1) : nullptr;
         if (!n) {
             if (c->files) files_put(c->files);
             if (c->space) space_put(c->space);
+            place_put(c->cwd), place_put(c->root), ns_put(c->ns);
             cred_put(&c->cred), kfree(c);
-            return -ENOMEM;
+            return err ? err : -ENOMEM;
         }
-        fl = spin_lock(&p->sig), c->cwd = node_ref(p->cwd), c->root = node_ref(p->root), spin_unlock(&p->sig, fl);
         if (p->exe && (c->exe = kmalloc(strlen(p->exe) + 1))) memcpy(c->exe, p->exe, strlen(p->exe) + 1);
         c->tty = tty_inherit(p);
         c->threads = n, c->nthreads = 1;
@@ -974,6 +1028,7 @@ long proc_clone(Frame *f, uint64_t flags, uint64_t stack, uint64_t ptid, uint64_
         thread_start(n);
         return id;
     }
+    cgroup_join(c, p);
     fl = spin_lock(&procs);
     c->sibling = p->children, p->children = c;
     list(c);

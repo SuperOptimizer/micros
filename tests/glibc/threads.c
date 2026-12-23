@@ -218,6 +218,13 @@ static void turns(void)
     CHECK(getpriority(7, 0) == -1 && errno == EINVAL);
 }
 
+#ifdef __GLIBC__
+static void *read_on(void *fd)
+{
+    char c;
+    return read(*(int *)fd, &c, 1) == 1 ? fd : NULL;
+}
+#endif
 int main(void)
 {
     pthread_t t[N], a, b;
@@ -285,6 +292,15 @@ int main(void)
         _exit(counter == 5 ? 21 : 1);
     }
     CHECK(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 21);
+
+#ifdef __GLIBC__ /* (mcc's C library cannot, on Linux either) */
+    /* one that waits in a call, for ever, can be cancelled */
+    int never[2];
+    CHECK(!pipe(never) && !pthread_create(&a, NULL, read_on, &never[0]));
+    usleep(10000);
+    CHECK(!pthread_cancel(a) && !pthread_join(a, &ret) && ret == PTHREAD_CANCELED);
+    close(never[0]), close(never[1]);
+#endif
 
     /* a process ends with all its threads, whatever they are doing; and an exec by one of them replaces them all */
     if (!(pid = fork())) {

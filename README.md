@@ -112,7 +112,7 @@ real machine" is how to try, and what it will and will not do to the machine.
   on Linux, checks them and copies files in and out.
 - **Volumes from within:** every disk and partition is a file in `/dev` (`/dev/nvme0n1p4`; `/proc/partitions` lists them), read and
   written as on Linux, any bytes at any place. `mount` and `umount` are Linux's calls: a volume goes to `/LABEL`, or in place of
-  any directory in memory, and `/proc/mounts` says which are where. One that somebody has a file of open, or is in, stays (`EBUSY`); when it
+  any directory, and `/proc/mounts` says which are where. One that somebody has a file of open, or is in, stays (`EBUSY`); when it
   goes, all of it is on the disk. What is mounted nobody can write to by its device, nor mount what somebody has open to write. `vol` does
   all of it (`user/vol.c`):
 
@@ -128,12 +128,19 @@ real machine" is how to try, and what it will and will not do to the machine.
   No partition is moved or altered by adding or removing another, whoever made it; a power cut leaves the table from before or the one after. While a volume
   on a disk is mounted, or somebody has a partition of it open, its table stays as it is. A program that writes a table itself tells the kernel as on
   Linux (`BLKRRPART`).
+- **Mounts as on Linux:** beside volumes, `tmpfs` (`size=` is shown, not held to), `proc`, `sysfs`, `devtmpfs`, `devpts` and `cgroup2`; a directory in a second place
+  (`MS_BIND`, with what is mounted below it or not), one moved, read-only or without devices, programs or setuid; what is mounted at one place showing up at others
+  (shared, slave, private), `umount` of what is still in use (`MNT_DETACH`), `pivot_root`. A process may have mounts of its own (`unshare`, `clone` and `setns` with
+  `CLONE_NEWNS`). `root=nvme0n1p2`, or `root=LABEL=name`, on the command line makes a volume `/`, and `init=` says which program on it is first.
+- **For a service manager:** control groups (`cgroup2`: what belongs together, whether any of it still runs, ending all of it; no controllers, so nothing is held to an
+  amount), `inotify`, netlink (events of devices, among programs as well; the cards, addresses and routes there are, to be asked for but not set), what the kernel has said
+  (`/dev/kmsg`, `/proc/kmsg`, `syslog`), timers that say when the clock is set.
 - **Files in memory:** a tree filled from the initrd (a tar archive inside the loader, read in place until a file is
   written): directories, symbolic and hard links, rename, truncate, stat, the `*at` calls; descriptors with dup, fcntl
-  and close-on-exec; pipes; `/dev/null`, `zero`, `random`, `tty`; poll, select and epoll (level, edge, one-shot), eventfd. Mapping a file gives a private copy
+  and close-on-exec; pipes; `/dev/null`, `zero`, `random`, `tty`; poll, select and epoll (level, edge, one-shot, one inside another), eventfd. Mapping a file gives a private copy
   of it, or with `MAP_SHARED` its own pages, to write to as well; `memfd_create` makes a file without a name. (A file on a volume cannot be mapped shared and writable.)
-- **Sockets within the machine** (`AF_UNIX`, `kernel/local.c`): streams and packets (`SOCK_SEQPACKET`), by a name in the tree or as a `socketpair`; open files that go along with what
-  is written (`SCM_RIGHTS`; not such sockets themselves), who is at the other end (`SO_PEERCRED`), timeouts. And a process as an open file, to wait for its end with `poll` (`pidfd_open`).
+- **Sockets within the machine** (`AF_UNIX`, `kernel/local.c`): streams, packets (`SOCK_SEQPACKET`) and datagrams, by a name in the tree or in none (Linux's "abstract" ones), or as a `socketpair`;
+  open files that go along with what is written (`SCM_RIGHTS`), who is at the other end (`SO_PEERCRED`) or sent it (`SO_PASSCRED`), timeouts. And a process as an open file, to wait for its end with `poll` (`pidfd_open`).
 - **`/proc`, as much as our tools ask for:** `cpuinfo` (with the features under Linux's names, which is how
   `-march=native` finds them), `meminfo`, `self/exe`. Processes and threads know the processor time they took, their
   own and the kernel's for them: `time`, `times`, `getrusage`, `wait4`, the CPU clocks.
@@ -203,7 +210,11 @@ Ubuntu 24.04's base system on a volume and links to it in `/`, its bash, coreuti
 `free` and process substitution work. So do users and groups:
 `useradd`, `su`, `dpkg -i` and `apt install` from a local archive say what they say on Linux. A process has user and group ids, capabilities and
 securebits; files have owners, on volumes too (`tools/mfs.py put --owners` keeps those of the files it puts there); programs with the setuid bit run as
-their owner. What is missing: attributes of files with names (so also capabilities of programs), access lists, namespaces, `inotify`.
+their owner. What is missing: attributes of files with names (so also capabilities of programs), access lists, namespaces other than of mounts.
+
+**Ubuntu itself starts, too:** with a whole Ubuntu 24.04 on a volume, and `root=LABEL=ubuntu init=/sbin/init` on the command line, its own systemd takes over: journald, udevd, resolved, logind, D-Bus,
+rsyslog and cron run, no unit fails, and one can log in on the serial console. In QEMU without KVM that takes 4 to 5 s, and `systemctl poweroff` stops all of it in order. The volume has to be
+one of ours (`tools/mfs.py`), not ext4. Not there yet: networking set up by Ubuntu (micros does it before), a login on the screen, disks and cards in `/sys` as udev looks for them.
 
 `bench` (`tests/glibc/bench.c`, in the initrd) says what the kernel's everyday work costs, and runs on Linux as well. Under the same QEMU without KVM, against
 Linux 6.8, mapping and touching memory, `mprotect`, threads, files, exec and loopback TCP take a tenth to a half of its time, a wake across a pipe
@@ -220,9 +231,9 @@ do. The code is about a third larger than clang's; how fast it is has not been m
 though firmware wants one of those: the loader is linked like any other program, and its first bytes are the headers, by hand (`boot/head.S`).
 
 Not there yet: choosing a thread's processor
-(`sched_setaffinity` is accepted and ignored), an epoll inside an epoll,
-IPv6, datagrams and names outside the tree for sockets within the machine, memory that a forked child has without its contents (`MADV_WIPEONFORK` is accepted and ignored), writable shared mappings of
-files on a volume, devices on a volume, a volume mounted on a directory of another or only for reading, changing the partitions
+(`sched_setaffinity` is accepted and ignored),
+IPv6, memory that a forked child has without its contents (`MADV_WIPEONFORK` is accepted and ignored), writable shared mappings of
+files on a volume, changing the partitions
 of a disk that has a volume mounted. What is not under a volume's name is gone at reboot.
 System calls return through `iretq`; the `sysretq` fast path is not written.
 
@@ -373,13 +384,15 @@ requeue is written and not tested: the C library the tests are linked against do
                          power (off, restart, the button), iommu, vfio (devices for programs), report (what the machine is; the pager)
     kernel/net.c         Ethernet, ARP, IPv4, ICMP, UDP, DHCP and the console over UDP; rtl8126.c, virtio.c: the cards
     kernel/tcp.c         TCP; sock.c: sockets, as Linux's calls see it and UDP
-    kernel/local.c       sockets within the machine
+    kernel/local.c       sockets within the machine; netlink.c: those to the kernel
     kernel/proc.c        processes and their threads: clone, exec, exit and wait; image.c: executables, and what of them is shared; library.c: files that
                          programs map, and the same;
                          sys.c: system calls, and memory's; procfs.c: what is in /proc
     kernel/cred.c        users, groups and capabilities: who may do what
     kernel/sig.c         signals and alarms; futex.c: what the C library's locks sleep on
-    kernel/fs.c          the file tree, descriptors, pipes and the file system calls; initrd.c: the archive it starts as
+    kernel/fs.c          the file tree, descriptors, pipes and the file system calls; initrd.c: the archive it starts as;
+                         mount.c: what is mounted where, and for whom; inotify.c: who hears of what happens to files; kmsg.c: what the kernel has said
+    kernel/cgroup.c      control groups; tests/glibc/service.c: these, as a service manager uses them; mounts.c: mounts
     kernel/mfs.c         volumes: the log, free blocks, mounting; cache.c: files' contents on them; part.c: disks and partitions, also as files in /dev
     user/gpu.c           which GPU is there; include/vfio.h: how a program opens a device; tests/glibc/vfio.c, tests/vfio.sh: devices to try that on
     user/vol.c           volumes from within, for people; tests/glibc/mount.c: what they are put through

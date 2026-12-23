@@ -94,7 +94,6 @@ static void in_use(void)
     FAILS(umount("/tmp"), EINVAL);
     FAILS(umount("/"), EINVAL);
     FAILS(umount("/nowhere"), ENOENT);
-    FAILS(umount2("/again", MNT_DETACH), EINVAL);
     FAILS(open(dev, O_RDWR), EBUSY); /* nobody writes to what is mounted */
     CHECK((fd = open(dev, O_RDONLY)) >= 0 && !close(fd));
     snprintf(here, sizeof here, "%s /again mfs rw", dev);
@@ -159,12 +158,14 @@ static void others(void) /* what is refused, and mounting over a directory */
     CHECK(vol("make", dev + 5, "it", "--force", 0) == 0);
     CHECK(!mkdir("/tmp/m", 0700) && put("/tmp/m/under", "x", 1) && !stat("/tmp/m", &was));
     FAILS(mount(dev, "/tmp/m", "ext4", 0, 0), ENODEV);
-    FAILS(mount(dev, "/tmp/m", "mfs", MS_RDONLY, 0), EINVAL);
+    CHECK(!mount(dev, "/tmp/m", "mfs", MS_RDONLY, 0)); /* nobody writes there, until it is said otherwise */
+    FAILS(open("/tmp/m/f", O_WRONLY | O_CREAT, 0644), EROFS);
+    CHECK(!mount(0, "/tmp/m", 0, MS_REMOUNT, 0) && put("/tmp/m/f", "x", 1) && !unlink("/tmp/m/f") && !umount("/tmp/m"));
     FAILS(mount("/dev/null", "/tmp/m", "mfs", 0, 0), ENOTBLK);
     FAILS(mount("/dev/none", "/tmp/m", "mfs", 0, 0), ENOENT);
     FAILS(mount(dev, "/tmp/m/under", "mfs", 0, 0), ENOTDIR);
     FAILS(mount(dev, "/tmp/none", "mfs", 0, 0), ENOENT);
-    FAILS(mount(dev, "/", "mfs", 0, 0), EBUSY);
+    CHECK(!mount(dev, "/", "mfs", 0, 0) && !access("/bin/vol", R_OK) && !umount("/")); /* over the root: who has it for that sees no difference */
     struct stat it;
     CHECK(!stat(dev, &it) && !mknod("/tmp/b", S_IFBLK | 0600, it.st_rdev) && blocks_of("/tmp/b") == blocks_of(dev) && !unlink("/tmp/b")); /* the same disk by another name; */
     CHECK(!mknod("/tmp/b", S_IFBLK | 0600, 0x763) && !unlink("/tmp/b")); /* and one that there is not */

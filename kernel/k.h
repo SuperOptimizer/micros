@@ -60,6 +60,7 @@ static inline void spin_unlock(Spin *l, uint64_t f)
 /* main.c */
 extern BootInfo *boot;
 extern bool testing;                  /* cmdline `test`: run the self tests, then leave the emulator */
+const char *cmdline_text(void); /* all of it, as a line */
 const char *cmdline_get(const char *key); /* `key` or `key=value` on the command line: the value ("" for a bare key), or null */
 
 /* lib.c */
@@ -102,6 +103,9 @@ void fbcon_page(const char *s, size_t n, const char *foot, size_t fn);
 size_t klog_read(size_t off, char *buf, size_t n); /* the console's output since boot, from off: how much was copied */
 size_t klog_since(uint64_t *pos, char *buf, size_t n); /* ... for a reader that follows it: *pos moves on */
 uint64_t klog_end(void);                               /* where such a reader has read everything */
+void kmsg_putc(char c);         /* kmsg.c: one of the kernel's own */
+extern atomic_bool kmsg_news; /* there is something for who reads those: poll_notify is due */
+long sys_syslog(int what, uint64_t buf, int64_t len);
 void console_write(const char *s, size_t n); /* a process's output: whole, not cut into by another's line */
 int fwcfg_read(const char *name, void *buf, int cap); /* a QEMU fw_cfg file: its length, or -1 */
 
@@ -356,6 +360,8 @@ struct Thread {
     Thread *pnext;         /* the process's threads (proc->sig) */
     uint64_t tid_addr;     /* where its end is announced to the others: zeroed, and a futex wake */
     /* signals (proc->sig, but for the three the thread alone touches) */
+    SigInfo *sent;                          /* what came with a signal to this thread alone, by its number; null: none has come, or there was no memory */
+    uint64_t sigwaits;                      /* what sigtimedwait waits for: wanted, even if it would do nothing */
     uint64_t sigmask, sigpending, sigsaved; /* blocked; sent to this thread; the mask to go back to after sigsuspend and its like */
     bool restore_mask;
     bool kbuf;         /* what it now hands to a file's read or write is the kernel's own memory */
@@ -518,7 +524,15 @@ typedef struct Nic {
     void (*drain)(struct Nic *n);                              /* until what was sent has left our memory, but not for long; null: nothing to wait for */
     void *dev;
 } Nic;
-typedef void (*UdpFn)(void *arg, uint32_t src, uint16_t sport, const uint8_t *data, size_t len); /* in an interrupt */
+typedef void (*UdpFn)(void *arg, uint32_t src, uint16_t sport, const uint8_t *data, size_t len, uint32_t dst); /* in an interrupt. data null: what was sent there was refused */
+typedef struct { /* for who asks (netlink.c) */
+    char name[8];
+    uint8_t mac[6];
+    bool loop, up;
+    int index;
+    uint32_t ip, mask, gw, mbps;
+} NetInfo;
+int net_info(NetInfo v[2]); /* ourselves, and the card if there is one: how many */
 extern int net_ncards;
 void net_init(void);
 size_t net_names(char *t, size_t cap);                  /* a process: who knows names, as /etc/resolv.conf says it; its length */
@@ -528,8 +542,8 @@ void net_rx(Nic *n, const uint8_t *frame, size_t len, bool good); /* ... and a f
 void net_rx_end(void);                                  /* ... and that was the last for now: on the same processor, no interrupts in between */
 size_t net_gather(uint8_t *to, size_t cap, const Piece *p, int np); /* the pieces, one after the other; how much it is, or 0 if it is more than cap */
 void net_link(Nic *n);                                  /* ... and its link went up or down */
-int udp_listen(uint16_t port, UdpFn fn, void *arg);     /* datagrams to that port (0: one we choose) go to fn; the port, or -1 */
-void udp_unlisten(uint16_t port);
+int udp_listen(uint32_t ip, uint16_t port, UdpFn fn, void *arg); /* datagrams to that port (0: one we choose) at that address (0: any of ours) go to fn; the port, or -1 */
+void udp_unlisten(uint32_t ip, uint16_t port);
 extern uint32_t net_loop_bad;                           /* n: of TCP's segments to ourselves one in n is lost, and one in n overtakes those waiting */
 uint32_t net_src(uint32_t dst);                         /* the address we would speak to dst from; 0: we have none */
 bool net_reach(uint32_t dst);                           /* a thread: true once it is known where datagrams to dst go */
@@ -540,7 +554,7 @@ uint32_t net_most(uint32_t dst);                        /* so much data goes the
 void ip_push(void);
 uint32_t net_sum(const uint8_t *p, size_t n, uint32_t s); /* the Internet checksum: summed, */
 uint16_t net_fold(uint32_t s);                          /* ... and folded and inverted */
-int udp_send(uint32_t dst, uint16_t sport, uint16_t dport, const void *data, size_t len, bool wait); /* wait: a thread, which may sleep
+int udp_send(uint32_t src /* 0: the one we would use */, uint32_t dst, uint16_t sport, uint16_t dport, const void *data, size_t len, bool wait); /* wait: a thread, which may sleep
                                                            until it is known whose the address is; 0, or -1 */
 void netcon_flush(void);                                /* the rest of the log to the network console, now */
 void rtl8126_init(void);
@@ -585,15 +599,22 @@ bool initrd_next(uint64_t *pos, InitrdFile *f); /* the file at *pos (0 at first)
 /* What Linux's system calls answer when they fail, negated. ERESTART is ours alone and never reaches a program: a call
    that a signal interrupted before it did anything, to be made again or to fail with EINTR (sig.c). */
 enum { EPERM = 1, ENOENT = 2, ESRCH = 3, EINTR = 4, EIO = 5, ENXIO = 6, E2BIG = 7, ENOEXEC = 8, EBADF = 9, ECHILD = 10, EAGAIN = 11, ENOMEM = 12,
-       EACCES = 13, EFAULT = 14, ENOTBLK = 15, EBUSY = 16, EEXIST = 17, EXDEV = 18, ENODEV = 19, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ENFILE = 23,
+       EACCES = 13, EFAULT = 14, ENOTBLK = 15, EBUSY = 16, EEXIST = 17, EXDEV = 18, EROFS = 30, ENODEV = 19, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ENFILE = 23,
        EMFILE = 24, ENOTTY = 25, EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EPIPE = 32, EDOM = 33, ERANGE = 34, EDEADLK = 35, ENAMETOOLONG = 36, ENOLCK = 37, ENOSYS = 38, ENODATA = 61,
        ENOTEMPTY = 39, ELOOP = 40, EOVERFLOW = 75, ENOTSOCK = 88, EDESTADDRREQ = 89, EMSGSIZE = 90, EPROTOTYPE = 91, EPROTONOSUPPORT = 93, EOPNOTSUPP = 95,
-       EAFNOSUPPORT = 97, EADDRINUSE = 98, EADDRNOTAVAIL = 99, ENETUNREACH = 101, ECONNABORTED = 103, ECONNRESET = 104, ENOBUFS = 105,
+       EAFNOSUPPORT = 97, ENOPROTOOPT = 92, ESOCKTNOSUPPORT = 94, ECANCELED = 125, EADDRINUSE = 98, EADDRNOTAVAIL = 99, ENETUNREACH = 101, ECONNABORTED = 103, ECONNRESET = 104, ENOBUFS = 105,
        EISCONN = 106, ENOTCONN = 107, ETIMEDOUT = 110, ECONNREFUSED = 111, EHOSTUNREACH = 113, EALREADY = 114, EINPROGRESS = 115,
        ERESTART = 512 };
 
 /* fs.c: files. One tree, in memory, that starts as the initrd's contents; pipes; what each process has open. */
 typedef struct Node Node; /* a file, directory, symbolic link or device in the tree */
+typedef struct Mount Mount; /* mount.c */
+typedef struct Cgroup Cgroup; /* cgroup.c */
+typedef struct View View;       /* what a process sees mounted where */
+typedef struct {
+    Mount *m; /* null: it is of no mount (a pipe) */
+    Node *n;
+} Place;
 typedef struct Image Image; /* image.c */
 typedef struct File File;
 typedef struct Files Files; /* a process's open files, by number */
@@ -616,6 +637,7 @@ struct File {
     Mutex lock;      /* off */
     uint64_t off;
     Node *node;      /* null: a socket and the like */
+    Mount *mount;    /* the one it was reached by, or null */
     void *priv;
     bool given;      /* its owner has sent it to another program (vfio.c) */
     struct Watch *watch; /* the epolls that ask about it (epoll.c) */
@@ -624,12 +646,18 @@ struct File {
 #define PATH_MAX 4096 /* a path's length, with its NUL */
 void fs_init(void);
 void fs_sync(void); /* before the machine stops: what the disks do not have yet */
-Node *fs_exec(Proc *p, const char *path, char **real, long *err); /* the program a path names, for p; or null and why not. *real: its path with no
+Node *fs_exec(Proc *p, const char *path, char **real, bool *bare /* it gives nobody rights */, long *err); /* the program a path names, for p; or null and why not. *real: its path with no
                                                                      links in it, to be freed; null if there was no memory for it */
 long node_read(Node *n, void *buf, uint64_t len, uint64_t off); /* a regular file's contents into kernel memory */
 void node_put(Node *n);
 Node *node_ref(Node *n);
-Node *fs_root(void); /* a reference to "/" */
+void place_put(Place p);
+void mount_put(Mount *m);
+Place fs_root(View **ns); /* "/" as the kernel has it, and that view, with references */
+View *ns_ref(View *ns);
+void ns_put(View *ns);    /* or null */
+long ns_own(Proc *p);   /* the caller gets a view of its own, a copy of the one it has */
+long sys_setns(Proc *p, uint64_t fd, uint64_t kind);
 Files *files_new(void);          /* with the console as 0, 1 and 2 */
 Files *files_copy(Files *fs);    /* fork: the same open files under the same numbers */
 Files *files_ref(Files *fs);
@@ -671,7 +699,7 @@ void tty_console(Proc *p);       /* p's is the console */
 void tty_leave(Proc *p, bool end); /* p is without one: it begins a session, or ends */
 void tty_info(Proc *p, int *dev, int *pgrp); /* (sig) for /proc: device number and foreground group, or 0 and -1 */
 bool dev_pts(int index, uint64_t rdev, bool gone); /* fs.c: /dev/pts/N comes or goes */
-long dev_open(Proc *p, const char *path, uint64_t flags); /* fs.c: open(2) of a path the kernel knows */
+long pts_open(Proc *p, int index, uint64_t flags); /* fs.c: open(2) of /dev/pts/N, wherever that is */
 void tty_init(void);
 void tty_input(char c);        /* a key was pressed, wherever keys come from; from an interrupt */
 void tty_screen(void); /* the screen is the terminal, if there is no serial port: its size */
@@ -722,9 +750,12 @@ struct Proc {
     char name[16];
     Space *space;
     Files *files;
-    Node *cwd, *root; /* (sig; root: and `tree`) the directory it is in, and what "/" is for it */
+    View *ns; /* (sig, tree) */
+    Cgroup *cg; /* (cgroup.c's lock) null once it has ended */
+    Place cwd, root; /* (sig, tree) the directory it is in, and what "/" is for it */
     char *exe; /* (sig) the path of its program (/proc/self/exe), or null */
     uint64_t born; /* when it was made (now_ns) */
+    uint32_t loginuid; /* only kept, as */
     int adj;       /* oom_score_adj: only kept */
     int pdeath;    /* the signal it wants when its parent ends (prctl) */
     Tty *tty;      /* (sig) the terminal its session had when it was made or found one; it is still that if the terminal says so (tty.c) */
@@ -785,15 +816,15 @@ bool proc_orphans(int pgid); /* nobody in the group has a parent who could conti
 int proc_ppid(Proc *p);
 /* cred.c */
 #define ALL_CAPS ((1ul << 41) - 1)
-enum { CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CAP_KILL, CAP_SETGID, CAP_SETUID, CAP_SETPCAP, CAP_NET_BIND_SERVICE = 10, CAP_SYS_CHROOT = 18, CAP_SYS_PTRACE,
-       CAP_SYS_ADMIN = 21, CAP_SYS_NICE = 23, CAP_SYS_RESOURCE, CAP_MKNOD = 27 };
+enum { CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CAP_KILL, CAP_SETGID, CAP_SETUID, CAP_SETPCAP, CAP_NET_BIND_SERVICE = 10, CAP_NET_ADMIN = 12, CAP_SYS_CHROOT = 18, CAP_SYS_PTRACE,
+       CAP_SYS_ADMIN = 21, CAP_SYS_BOOT, CAP_SYS_NICE = 23, CAP_SYS_RESOURCE, CAP_SYS_TIME, CAP_MKNOD = 27, CAP_SYSLOG = 34 };
 bool can(int cap); /* the running thread; the kernel may everything */
 uint32_t my_uid(void); /* as whom it uses files */
 bool in_group(uint32_t gid);
 void cred_root(Cred *c);
 Cred cred_of(Proc *p); /* a copy, for cred_put */
 void cred_put(Cred *c);
-bool cred_exec(Cred *c, const Node *n);
+bool cred_exec(Cred *c, const Node *n, bool bare);
 bool cred_sees(const Proc *p);
 bool cred_signals(const Proc *from, const Proc *to, int sig);
 long cred_prctl(Proc *p, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e);
@@ -806,9 +837,10 @@ typedef struct { /* what /proc tells of one, or of its thread `tid` */
     char state, name[16];
     uint32_t umask, cpu;
     uint64_t born, spent[2], kids[2], blocked, mine, pending, ignored, caught; /* signals; mine: sent to the thread */
+    uint32_t loginuid;
 } ProcInfo;
 bool proc_info(int pid, int tid /* 0: the process */, ProcInfo *i); /* false: it is no more */
-enum { PART_SPACE, PART_CWD, PART_ROOT, PART_EXE /* a copy, to be freed */ };
+enum { PART_SPACE, PART_NS, PART_CGROUP, PART_EXE /* a copy, to be freed */ };
 void *proc_part(int pid, int which); /* with a reference; null: it is no more */
 bool proc_with(int pid, void (*fn)(Proc *p, void *arg), void *arg); /* with p->sig held and p not yet at its end; false: it is */
 bool proc_there(int pid);
@@ -823,10 +855,24 @@ long proc_waitid(Proc *p, int which, long id, uint64_t uinfo, uint64_t options, 
 int pidfd_pid(File *f); /* or -1 */
 long space_read(Space *s, uint64_t va, void *buf, uint64_t n); /* what is in another's memory: 0 or -EFAULT */
 extern char host_name[65];
+extern char domain_name[65];
+long name_set(bool domain, const char *t, size_t n);
+void clock_was_set(void); /* sig.c: who asked to hear of it does */
 long proc_nice(Proc *p, int which, int who, const int *set); /* getpriority, as the system call gives it (20 - nice), or setpriority */
 long pidfd_open(Proc *p, uint64_t pid, uint64_t flags);
+long proc_kill_with(Proc *from, long pid, int tid, int sig, const SigInfo *with /* what the sender says comes with it; null: what kill says */);
+long sig_queue(Proc *from, long pid, int tid, int sig, uint64_t uinfo); /* sigqueue and its like */
 long proc_kill(Proc *from /* or null: the kernel */, long pid, int tid, int sig); /* kill(2)'s pid; tid: that thread alone (tgkill) */
-Node *proc_cwd(Proc *p);      /* a reference to its working directory */
+size_t procs_in(const Cgroup *g, int *v, size_t cap, bool threads); /* the processes in it */
+void procs_kill(const Cgroup *g);                                   /* and in the groups below: all of them */
+Cgroup *cgroup_ref(Cgroup *g);
+void cgroup_put(Cgroup *g); /* or null */
+void cgroup_join(Proc *p, Proc *of);
+void cgroup_leave(Proc *p);
+bool cgroup_has(Proc *p, const Cgroup *g, bool deep); /* is it in that, or, deep, in one below? */
+Place proc_cwd(Proc *p);      /* its working directory, with references */
+bool proc_place(int pid, bool root, Place *at); /* or another's, or its root */
+void procs_new_root(View *ns, Place was, Place is); /* whoever has that for its root or its working directory in that view has the other now */
 void space_put(Space *s);
 bool vma_remove(Vma **list, uint64_t start, uint64_t end); /* (sys.c) false: no memory to cut a range in two */
 
