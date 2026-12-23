@@ -66,6 +66,7 @@ void space_put(Space *s) /* not the one this processor is on, if it is the last 
 {
     if (atomic_fetch_sub(&s->refs, 1) != 1) return;
     vfio_gone(s);
+    share_unmap(s, 0, USER_END);
     space_free(s->root), library_trim();
     for (DevMap *m = s->devs, *n; m; m = n) n = m->next, file_put(m->f), kfree(m);
     for (int i = 0; i < 2; i++)
@@ -90,6 +91,7 @@ static Space *space_clone(Space *from) /* the caller's own, copied: fork */
         ok = !uvm_copy(s->root, from->root, from->unforked);
         rw_unlock(&from->lent);
     }
+    ok = ok && share_copy(s, from, from->unforked);
     if (!ok) space_put(s), s = nullptr;
     return s;
 }
@@ -738,13 +740,20 @@ long proc_kill_with(Proc *from, long pid, int tid, int sig, const SigInfo *with)
     return r == -ESRCH && refused ? -EPERM : r;
 }
 
-bool ureach(uint64_t dst, uint64_t n)
+static int touch(Space *s, uint64_t va, uint64_t want, bool run) /* uvm_touch, and SHARE_BUS */
 {
-    if (!urange(dst, n)) return false;
-    for (uint64_t va = DOWN(dst, PAGE); va < dst + n; va += PAGE)
-        if (uvm_touch(cur()->space->root, va, PTE_W, false) <= 0) return false;
+    int r = uvm_touch(s->root, va, want, run);
+    return r == TOUCH_FILE ? share_touch(s, va, want & PTE_W) : r;
+}
+static bool reach(uint64_t at, uint64_t n, uint64_t want)
+{
+    if (!urange(at, n)) return false;
+    for (uint64_t va = DOWN(at, PAGE); va < at + n; va += PAGE)
+        if (touch(cur()->space, va, want, false) <= 0) return false;
     return true;
 }
+bool ureach(uint64_t dst, uint64_t n) { return reach(dst, n, PTE_W); }
+bool uread(uint64_t src, uint64_t n) { return reach(src, n, 0); }
 bool proc_trap(Frame *f)
 {
     static const uint8_t sigs[32] = {[0] = 8, [1] = 5, [3] = 5, [6] = 4, [16] = 8, [17] = 7, [19] = 8}; /* FPE TRAP ILL BUS; else SEGV */
@@ -752,16 +761,16 @@ bool proc_trap(Frame *f)
     if (!sched_up || f->vec == 2 || f->vec == 8 || f->vec == 18) return false; /* NMI, double fault, machine check: the machine's */
     Proc *p = cur();
     uint64_t addr = f->vec == 14 ? rdcr2() : 0;
+    int there = 0;
     if (f->vec == 14 && p) {
         Space *s = p->space;
         bool copying = !(f->cs & 3) && (f->rip == (uint64_t)ucopy_fault || f->rip == (uint64_t)ucopy_faultq); /* the kernel, for it */
-        int there = 0;
         if ((!(f->err & 1) || (f->err & 0xb) == 3) && addr < USER_END && ((f->cs & 3) || copying)) { /* nothing there, or not to be written to: is something promised, or a fork's? */
             if (f->rflags & 0x200) irq_on(); /* (off if the kernel copies with a lock held) */
-            there = uvm_touch(s->root, addr, f->err & 2 ? PTE_W : 0, f->err & 16);
+            there = touch(s, addr, f->err & 2 ? PTE_W : 0, f->err & 16);
             irq_off();
             if (there > 0) return true;
-            if (there < 0 && (f->rflags & 0x200)) { /* (a copy with a lock held just fails) */
+            if (there == -1 && (f->rflags & 0x200)) { /* (a copy with a lock held just fails) */
                 kprintf("proc %d (%s): out of memory at %lx: killed\n", p->pid, p->name, addr);
                 SigInfo info = {.code = 0x80};
                 sig_send(p, 0, 9, &info);
@@ -774,9 +783,9 @@ bool proc_trap(Frame *f)
         }
     }
     if (!(f->cs & 3)) return false;
-    int sig = sigs[f->vec] ? sigs[f->vec] : 11;
+    int sig = there == SHARE_BUS ? 7 : sigs[f->vec] ? sigs[f->vec] : 11;
     if (sig_fault(sig, f->vec == 14 ? (f->err & 1 || uvm_flags(p->space->root, addr) ? 2 : 1) : 0x80 /* SI_KERNEL */, addr)) return true; /* its own handler's to deal with */
-    kprintf("proc %d (%s): %s at %lx", p->pid, p->name, what[f->vec] ? what[f->vec] : "exception", f->rip);
+    kprintf("proc %d (%s): %s at %lx", p->pid, p->name, there == SHARE_BUS ? "past the end of a file, or its disk failed or is full," : what[f->vec] ? what[f->vec] : "exception", f->rip);
     if (f->vec == 14) kprintf(", address %lx", addr);
     kprintf(": killed, signal %d\n", sig);
     irq_on();

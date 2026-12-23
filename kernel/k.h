@@ -195,6 +195,7 @@ uint64_t pmm_top(void); /* all of it is below */
 #define PTE_FORK (1ull << 54)      /* a process's own memory that a fork left with others too, as it is: counted like PTE_COMMON's, and never with PTE_W */
 #define PTE_COW  (1ull << 55)      /* and that this one may write to: then it gets a copy, or the page itself if nobody else has it any more */
 #define PTE_NEW  (1ull << 56)      /* with PTE_COW: that copy, while a processor may still read the old page: not to be written to yet */
+#define PTE_FILE (1ull << 57)      /* a page of a file on a volume, as the cache has it (share.c): the promise of one, or one that may be written to only once the file knows (PTE_COW), or one that may be */
 #define PTE_NX   (1ull << 63)
 #define PTE_ADDR 0x000ffffffffff000ull
 #define PTE_WC   PTE_PWT           /* PAT entry 1, write-combining (cpu.c) */
@@ -232,6 +233,9 @@ void page_put(uint64_t pa);                                             /* the c
 uint64_t uvm_flags(uint64_t root, uint64_t va);                         /* what the page at va may be used for, or 0: there is none */
 int uvm_device(uint64_t root, uint64_t va, uint64_t pa, uint64_t len, uint64_t flags); /* a device's memory, where there is nothing yet; 0 or -1 */
 int uvm_lend(uint64_t root, uint64_t va, uint64_t from, uint64_t at, uint64_t len, uint64_t flags); /* pages that are all there at `at` in `from`, with PTE_FORK, also at va in `root`, where there is nothing: as if left by a fork; 0 or -1 */
+int uvm_file_map(uint64_t root, uint64_t va, uint64_t pa, bool write); /* the promise of a file's page is kept with the one at pa. 1; 0: it was already (it can be written to now, too, if it may and `write`); -1: no memory */
+void uvm_file_still(uint64_t root, uint64_t va); /* it may be written to no more, and once uvm_flush has been called no processor thinks otherwise */
+void uvm_flush(uint64_t root, uint64_t va, uint64_t len);
 bool uvm_alone(uint64_t root); /* nobody else has any of its pages */
 int uvm_share(uint64_t to, uint64_t from); /* an image's pages, mapped in `to` as well, shared; 0 or -1 */
 struct Vma;
@@ -365,6 +369,7 @@ struct Thread {
     uint64_t sigmask, sigpending, sigsaved; /* blocked; sent to this thread; the mask to go back to after sigsuspend and its like */
     bool restore_mask;
     bool kbuf;         /* what it now hands to a file's read or write is the kernel's own memory */
+    int still;         /* it has a file locked: a fault may not wait for one (share.c) */
     bool as_real;      /* access: what the real user may is asked for */
     uint32_t walk_how; /* openat2: what the way to the file may not be (fs.c, walk) */
     SigInfo fault; /* what goes with the signal an instruction of its own raised */
@@ -812,6 +817,7 @@ typedef struct Space_ { /* an address space and what is where in it: shared by a
     RwLock lent;        /* held for reading while a disk writes straight into its pages or reads from them: none is given back meanwhile (after `lock`, and after a file's) */
     bool upfront; /* memory is there when it is mapped (mlockall) */
     bool looks;   /* some of it is PTE_LOOK, or was */
+    struct Share *shares; /* the files on volumes that it has mapped shared (share.c) */
 } Space;
 typedef struct { /* what a process does about a signal: sigaction(2)'s structure, as the kernel gets it */
     uint64_t handler, flags, restorer, mask;
@@ -995,6 +1001,21 @@ long sig_mask_swap(Thread *t, uint64_t umask, uint64_t size); /* ppoll's and pse
 void sig_mask_back(Thread *t, bool interrupted);
 void alarm_cancel(Proc *p, bool all); /* its timers go; all: and its alarm */
 
+/* share.c: files on volumes, mapped shared. The space is locked, but for share_touch, share_file and share_place */
+enum { SHARE_BUS = -2, TOUCH_FILE = 2 /* uvm_touch's: ask share_touch */ };
+bool share_wants(File *f); /* it is one of those (or in memory: node_map) */
+long share_map(Space *s, File *f, uint64_t va, uint64_t len, uint64_t off, uint64_t flags);
+bool share_split(Space *s, uint64_t at);
+void share_unmap(Space *s, uint64_t start, uint64_t end);
+bool share_copy(Space *to, Space *from, const Vma *but);
+long share_move(Space *s, uint64_t addr, uint64_t old, uint64_t to, uint64_t len, uint64_t flags);
+bool share_covers(Space *s, uint64_t start, uint64_t end, bool *any);
+File *share_file(Space *s, uint64_t *va, uint64_t end);
+bool share_place(Space *s, uint64_t va, void **n, uint64_t *off);
+int share_touch(Space *s, uint64_t va, bool write); /* 1: it is there; 0: it may not be, or not now; -1: no memory; SHARE_BUS: the file ends before it, or the disk failed or is full */
+long file_sync(File *f); /* fs.c: fsync */
+void cache_left(uint64_t pa); /* cache.c: a page of the cache's is not mapped any more in one of the places where it was */
+
 /* futex.c */
 long futex(Thread *t, uint64_t addr, uint64_t op, uint64_t val, uint64_t arg, uint64_t addr2, uint64_t val3);
 void futex_wake(Space *s, uint64_t addr, int n);
@@ -1007,6 +1028,7 @@ long kbuf_in(void *dst, uint64_t src, uint64_t n); /* it was not the program's m
 static inline long copy_in(void *dst, uint64_t src, uint64_t n) { return urange(src, n) && !ucopy(dst, (void *)src, n) ? 0 : kbuf_in(dst, src, n); }
 /* (With a spin lock held this can fail because a fork left the page to several processes: then let go of the lock, and if ureach() can do something about it, try again.) */
 static inline long copy_out(uint64_t dst, const void *src, uint64_t n) { return urange(dst, n) && !ucopy((void *)dst, src, n) ? 0 : -EFAULT; }
+bool uread(uint64_t src, uint64_t n);  /* the same, to read it */
 bool ureach(uint64_t dst, uint64_t n); /* proc.c: may the running program write there? Its memory is ready for that then. No lock held */
 long copy_str(char *dst, uint64_t src, uint64_t max); /* a string of the process's, NUL included, into max bytes: its length or an error */
 uint64_t rand64(void);

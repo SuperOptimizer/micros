@@ -44,7 +44,7 @@ boot test "test tty trim=0:5 $TEST_CMDLINE" 'tty: type a line' 'hello micros\n' 
 grep -a -e '\] test' -e '^glibc' -e '^files' -e '^procs: [oF]' -e '^threads' -e '^signals: [oF]' -e '^net: [oF]' -e '^local: [oF]' -e '^locks: [oF]' -e '^tty: ok' -e 'panic' -e 'backtrace' -A6 "$b/test.log" |
     grep -av '\] proc \|^sys: \|^--' | tail -n 40
 if [ "$status" -ne 1 ] || ! ksaid 'tests: all passed$' || ! ksaid 'test: nvme0n1 ok (the test disk: written and read back' || ! said 'glibc: hello from glibc, 2 arguments, PATH=/bin:/usr/bin, sum 2088960, sqrt 21097.456, ' ||
-    ! said 'files: ok$' || ! said 'files: ok in /test$' || ! said 'disk: ok, left for the next start' || ! ksaid 'test: nvme1n1p1 ok (a volume' || ! ksaid 'test: nvme2n1 ok (mounted, unmounted' || ! said 'procs: ok$' || ! said 'threads: ok ' || ! said 'signals: ok$' || ! said 'net: ok$' || ! said 'tty: ok, a line and then the keys abc$'; then
+    ! said 'files: ok$' || ! said 'files: ok in /test$' || ! said 'shared: ok, ' || ! said 'disk: ok, left for the next start' || ! ksaid 'test: nvme1n1p1 ok (a volume' || ! ksaid 'test: nvme2n1 ok (mounted, unmounted' || ! said 'procs: ok$' || ! said 'threads: ok ' || ! said 'signals: ok$' || ! said 'net: ok$' || ! said 'tty: ok, a line and then the keys abc$'; then
     echo "FAIL (qemu status $status; the log: $b/test.log)"
     exit 1
 fi
@@ -68,7 +68,7 @@ fi
 boot disk "test=disk $TEST_CMDLINE cache=16"
 grep -a '^disk: \|\] nvme.*volume' "$b/disk.log"
 rm -rf "$b/back"
-if [ "$status" -ne 1 ] || ! grep -aq '^disk: ok, all as it was left' "$b/disk.log" || ! grep -aq 'nvme2n1: volume /again: 4 files, 1 directories' "$b/disk.log" || ! $mfs check "$vol" || ! $mfs get "$vol" / "$b/back" ||
+if [ "$status" -ne 1 ] || ! grep -aq '^shared: ok, ' "$b/disk.log" || ! grep -aq '^disk: ok, all as it was left' "$b/disk.log" || ! grep -aq 'nvme2n1: volume /again: 4 files, 1 directories' "$b/disk.log" || ! $mfs check "$vol" || ! $mfs get "$vol" / "$b/back" ||
     ! diff -r "$(dirname "$0")/../kernel" "$b/back/kernel" || [ "$(ls "$b/back" | tr '\n' ' ')" != "etc host.txt kernel " ]; then
     echo "FAIL: the disk after a restart (qemu status $status; the log: $b/disk.log)"
     exit 1

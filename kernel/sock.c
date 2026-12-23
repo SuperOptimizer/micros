@@ -125,13 +125,19 @@ static long udp_rx(Sock *s, Where *w, uint64_t n, bool nonblock, uint64_t flags,
         }
     Dgram *d = s->head;
     if (dst) *dst = d->dst;
-    bool peek = flags & MSG_PEEK; /* it stays, for anybody to take: it is copied before the lock is let go */
-    if (!peek && !(s->head = d->next)) s->tail = &s->head;
-    if (!peek) s->queued -= d->len, spin_unlock(&s->lock, f);
+    if (flags & MSG_PEEK) { /* it stays, for anybody to take */
+        Dgram *c = kmalloc(sizeof *c + d->len);
+        if (c) memcpy(c, d, sizeof *c + d->len);
+        d = c;
+    } else {
+        if (!(s->head = d->next)) s->tail = &s->head;
+        s->queued -= d->len;
+    }
+    spin_unlock(&s->lock, f);
+    if (!d) return -ENOBUFS;
     long r = where_move(w, d->data, MIN(n, d->len), true) ? -EFAULT : addr_out(uaddr, ulen, d->src, d->sport); /* what does not fit is lost, as it is said to be */
     if (!r) r = (long)(flags & MSG_TRUNC ? d->len : MIN(n, d->len));
-    if (peek) spin_unlock(&s->lock, f);
-    else kfree(d);
+    kfree(d);
     return r;
 }
 

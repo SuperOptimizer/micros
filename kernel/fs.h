@@ -59,6 +59,9 @@ struct Node {
     uint32_t next, cext;
     uint64_t nmapped, dsize; /* blocks in all of them; the size the disk has been told, which counts only what has been written there */
     _Atomic uint32_t over;   /* cache.c: programs' memory is being written straight over some of it: nothing of it that is not in the cache may come there */
+    struct Share *shares;    /* share.c: who has it mapped (lock) */
+    uint32_t nwriting;       /* and of them, how many may write to it */
+    bool scribbled;          /* somebody could once: there may be anything in its last page after its end */
     uint32_t dirty, ndirty;  /* cache.c: its pages that the disk does not have yet */
     Node *dnext, *dprev;
 };
@@ -271,6 +274,15 @@ long file_read(Node *n, uint64_t buf, uint64_t len, uint64_t off, bool user);
 long file_direct(Node *n, uint64_t buf, uint64_t len, uint64_t off); /* the same into the running program's memory, and not into the cache */
 long file_direct_write(Node *n, uint64_t buf, uint64_t len, uint64_t off); /* and from there */
 long file_write(Node *n, uint64_t buf, uint64_t len, uint64_t off, bool user);
+/* for share.c, which has the file locked: for writing if `write`. The first two: a page that is to be mapped, counted as such (cache_left) */
+uint64_t file_page(Node *n, uint64_t at, bool write, long *err); /* write: it is dirty from now on. 0: *err; -EAGAIN: there is no page to be had just now */
+uint64_t file_here(Node *n, uint64_t at); /* only if it is in the cache; or 0 */
+bool cache_crowded(void); /* too much of it is mapped */
+void cache_room(void); /* not too much of it waits to be written, from now on; no file locked */
+void disk_stir(bool now);
+bool more_room(Vol *v);
+void shares_forget(Node *n, uint64_t from, uint64_t to), shares_flush(Node *n, uint64_t from, uint64_t to); /* share.c */
+void shares_still(Node *n, uint64_t at);
 uint64_t cache_bytes(void); /* the memory it has taken */
 void disks_sync(void); /* everything on every volume, for good */
 void disks_hold(bool on); /* on: from now until off nobody writes a file back, or has a reference to one for that */

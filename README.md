@@ -138,7 +138,8 @@ real machine" is how to try, and what it will and will not do to the machine.
 - **Files in memory:** a tree filled from the initrd (a tar archive inside the loader, read in place until a file is
   written): directories, symbolic and hard links, rename, truncate, stat, the `*at` calls; descriptors with dup, fcntl
   and close-on-exec; pipes; `/dev/null`, `zero`, `random`, `tty`; poll, select and epoll (level, edge, one-shot, one inside another), eventfd. Mapping a file gives a private copy
-  of it, or with `MAP_SHARED` its own pages, to write to as well; `memfd_create` makes a file without a name. (A file on a volume cannot be mapped shared and writable.)
+  of it, or with `MAP_SHARED` its own pages, to write to as well; `memfd_create` makes a file without a name. A file on a volume that is mapped shared (`kernel/share.c`) is the disk cache's own
+  pages: whoever reads, writes or maps it sees the same at once, and what is written through a mapping goes to the disk like everything else, after some seconds or at `msync` or `fsync`.
 - **Sockets within the machine** (`AF_UNIX`, `kernel/local.c`): streams, packets (`SOCK_SEQPACKET`) and datagrams, by a name in the tree or in none (Linux's "abstract" ones), or as a `socketpair`;
   open files that go along with what is written (`SCM_RIGHTS`), who is at the other end (`SO_PEERCRED`) or sent it (`SO_PASSCRED`), timeouts. And a process as an open file, to wait for its end with `poll` (`pidfd_open`).
 - **`/proc`, as much as our tools ask for:** `cpuinfo` (with the features under Linux's names, which is how
@@ -221,7 +222,7 @@ their owner. What is missing: attributes of files with names (so also capabiliti
 **Ubuntu itself starts, too:** with a whole Ubuntu 24.04 on a volume, and `root=LABEL=ubuntu init=/sbin/init` on the command line, its own systemd takes over: journald, udevd, resolved, logind, D-Bus,
 rsyslog and cron run, no unit fails, and one can log in on the serial console. udev finds the disks (`/dev/disk/by-id`) and names the card (`enp0s4`), systemd-networkd gets it an address by DHCP and tells
 resolved whom to ask for names, and `ssh` gets in. In QEMU without KVM that takes 4 to 5 s, and `systemctl poweroff` stops all of it in order. The volume has to be
-one of ours (`tools/mfs.py`), not ext4. Not there yet: a login on the screen, and files on a volume mapped shared and writable, without which journald keeps its log in memory only.
+one of ours (`tools/mfs.py`), not ext4. Not there yet: a login on the screen.
 
 `bench` (`tests/glibc/bench.c`, in the initrd) says what the kernel's everyday work costs, and runs on Linux as well. Under the same QEMU without KVM, against
 Linux 6.8, mapping and touching memory, `mprotect`, threads, files, exec and loopback TCP take a tenth to a half of its time, a wake across a pipe
@@ -239,8 +240,7 @@ though firmware wants one of those: the loader is linked like any other program,
 
 Not there yet: choosing a thread's processor
 (`sched_setaffinity` is accepted and ignored),
-IPv6, memory that a forked child has without its contents (`MADV_WIPEONFORK` is accepted and ignored), writable shared mappings of
-files on a volume, changing the partitions
+IPv6, memory that a forked child has without its contents (`MADV_WIPEONFORK` is accepted and ignored), changing the partitions
 of a disk that has a volume mounted. What is not under a volume's name is gone at reboot.
 System calls return through `iretq`; the `sysretq` fast path is not written.
 
@@ -401,7 +401,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/fs.c          the file tree, descriptors, pipes and the file system calls; initrd.c: the archive it starts as;
                          mount.c: what is mounted where, and for whom; inotify.c: who hears of what happens to files; kmsg.c: what the kernel has said
     kernel/cgroup.c      control groups; tests/glibc/service.c: these, as a service manager uses them; mounts.c: mounts
-    kernel/mfs.c         volumes: the log, free blocks, mounting; cache.c: files' contents on them; part.c: disks and partitions, also as files in /dev
+    kernel/mfs.c         volumes: the log, free blocks, mounting; cache.c: files' contents on them; share.c: these, mapped by programs; part.c: disks and partitions, also as files in /dev
     user/gpu.c           which GPU is there; include/vfio.h: how a program opens a device; tests/glibc/vfio.c, tests/vfio.sh: devices to try that on
     user/vol.c           volumes from within, for people; tests/glibc/mount.c: what they are put through
     kernel/locks.c       locks on files

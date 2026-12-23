@@ -1,4 +1,4 @@
-/* Libraries: files that programs map for themselves (MAP_PRIVATE), or shared but only to read from a disk. What of such a file has been mapped
+/* Libraries: files that programs map for themselves (MAP_PRIVATE). What of such a file has been mapped
    once is kept, and every process that maps it gets the same pages, as after a fork (PTE_FORK): who writes to one gets a copy. So a
    dynamic linker's work costs neither reading nor memory, but for what a program changes. Processes have the pages, not the
    library: it may go before they do. It is of the file as it was when it was read; when that changes, the next to map it starts a new one.

@@ -179,7 +179,7 @@ static void map_line(Text *x, Space *s, const char *exe, uint64_t a, uint64_t b,
 {
     const char *name = b == STACK_TOP ? "[stack]" : a >= s->brk0 && b <= UP(s->brk, PAGE) && a < b ? "[heap]" : b <= s->brk0 && exe ? exe : "";
     say(x, "%lx-%lx %c%c%c%c 00000000 00:00 0 %s%s\n", a, b, flags & PTE_U ? 'r' : '-', flags & PTE_W ? 'w' : '-', (flags & PTE_U) && !(flags & PTE_NX) ? 'x' : '-',
-        flags & PTE_COMMON ? 's' : 'p', *name ? "                         " : "", name);
+        flags & (PTE_COMMON | PTE_FILE) ? 's' : 'p', *name ? "                         " : "", name);
 }
 static void maps(Text *x, int pid)
 {

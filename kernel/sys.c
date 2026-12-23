@@ -95,11 +95,11 @@ static int memory(Space *s, uint64_t addr, uint64_t len, uint64_t flags)
     if (flags & PTE_COMMON) return uvm_alloc(s->root, addr, len, flags);
     return uvm_promise(s->root, addr, len, flags) || (s->upfront && uvm_populate(s->root, addr, len)) ? -1 : 0;
 }
-/* A file in memory can be mapped shared: that is the file itself (fs.c). Any file can be mapped privately, and one on a disk shared if it will only
-   be read: then the mapping is the file's contents copied, now, into memory of the process's own. What is written to such memory never reaches the file. Memory without a
+/* A file can be mapped shared: that is the file itself, one in memory (fs.c) or on a disk (share.c). Any can be mapped privately: then the mapping is the file's contents copied, now, into memory of the process's own. What is written to such memory never reaches the file. Memory without a
    file can be shared, with the children that a process makes: it is there from the start, whatever may be done with it at first. */
 static void give_back(Space *s, uint64_t addr, uint64_t len) /* memory, but not from under a disk that is writing to it (cache.c) */
 {
+    share_unmap(s, addr, addr + len);
     rw_lock(&s->lent, true);
     uvm_free(s->root, addr, len);
     rw_unlock(&s->lent);
@@ -107,7 +107,7 @@ static void give_back(Space *s, uint64_t addr, uint64_t len) /* memory, but not 
 }
 static bool forget(Space *s, uint64_t start, uint64_t end) /* nothing is mapped there any more, say the lists. False: no memory to say that, and all of it still is */
 {
-    return vma_remove(&s->unforked, start, end) && vma_remove(&s->vmas, start, end);
+    return share_split(s, start) && share_split(s, end) && vma_remove(&s->unforked, start, end) && vma_remove(&s->vmas, start, end);
 }
 static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64_t flags, uint64_t fd, uint64_t off)
 {
@@ -164,7 +164,8 @@ static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64
         kfree(dm);
     bool look = shares && (file->flags & 3) != 2;
     if (look) s->looks = true;
-    if (!r && shares && (r = node_map(file, s->root, addr, len, off, prot_flags(prot) | (look ? PTE_LOOK : 0)))) give_back(s, addr, len), forget(s, addr, addr + len);
+    uint64_t kind = prot_flags(prot) | (look ? PTE_LOOK : 0);
+    if (!r && shares && (r = share_wants(file) ? share_map(s, file, addr, len, off, kind) : node_map(file, s->root, addr, len, off, kind))) give_back(s, addr, len), forget(s, addr, addr + len);
     enum { SMALL = 256 * KiB };
     Node *lib = !r && mem && file && (!(prot & 2) || len > SMALL) ? node_private(file) : nullptr; /* (most of a library's few variables are written to at once: a copy to begin with is cheaper) */
     if (lib && library_map(lib, s->root, addr, len, off, prot_flags(prot))) mem = false;
@@ -229,12 +230,13 @@ static long sys_mremap(Space *s, uint64_t addr, uint64_t old, uint64_t len, uint
     long r = 0;
     mutex_lock(&s->lock);
     uint64_t keep = MIN(old, len), prot;
-    bool unforked; /* that goes with it, and is so for what is new */
+    bool unforked, ours, any; /* unforked: that goes with it, and is so for what is new; ours: it is a file's on a disk */
     if (devs_in(s, addr, addr + old, false) || ((flags & FIXED) && devs_in(s, to, to + len, true))) {
         r = -EINVAL;
         goto out;
     }
-    if (!vma_covers(s->vmas, addr, addr + old)) {
+    ours = share_covers(s, addr, addr + old, &any);
+    if (!vma_covers(s->vmas, addr, addr + old) || any != ours) {
         r = -EFAULT;
         goto out;
     }
@@ -244,7 +246,7 @@ static long sys_mremap(Space *s, uint64_t addr, uint64_t old, uint64_t len, uint
         goto out;
     }
     prot = uvm_flags(s->root, addr + old - PAGE);
-    if (len > old && prot && too_much(len - old, prot & PTE_COMMON)) {
+    if (len > old && prot && !ours && too_much(len - old, prot & PTE_COMMON)) {
         r = -ENOMEM;
         goto out;
     }
@@ -265,7 +267,7 @@ static long sys_mremap(Space *s, uint64_t addr, uint64_t old, uint64_t len, uint
         goto out;
     }
     if ((unforked && (to != addr ? !vma_add(&s->unforked, to, to + len) : len > old && !vma_add(&s->unforked, addr + old, addr + len))) ||
-        (len > old && prot && memory(s, to + old, len - old, prot)) || (to != addr && uvm_move(s->root, addr, to, keep))) {
+        (ours ? share_move(s, addr, old, to, len, prot) != 0 : (len > old && prot && memory(s, to + old, len - old, prot)) || (to != addr && uvm_move(s->root, addr, to, keep)))) {
         if (len > old) give_back(s, to + old, len - old);
         forget(s, to != addr ? to : addr + old, to + len);
         r = -ENOMEM;
@@ -308,8 +310,7 @@ static uint64_t mapped(Space *s, uint64_t va, uint64_t end)
     }
     return va;
 }
-/* msync: a file that is mapped to be written to is in memory only (sys_mmap), and what is mapped of a disk's is a copy that nothing is written to. So
-   there never is anything to write; what is asked for must be mapped, though. */
+/* msync: what is mapped of files on disks goes there, if it is to be waited for; by itself it does soon anyway. What is asked for must be mapped. */
 static long sys_msync(Space *s, uint64_t addr, uint64_t len, uint64_t flags)
 {
     enum { ASYNC = 1, INVALIDATE = 2, SYNC = 4 };
@@ -320,6 +321,7 @@ static long sys_msync(Space *s, uint64_t addr, uint64_t len, uint64_t flags)
     mutex_lock(&s->lock);
     long r = mapped(s, addr, end) == end ? 0 : -ENOMEM;
     mutex_unlock(&s->lock);
+    for (File *f; !r && (flags & SYNC) && addr < end && (f = share_file(s, &addr, end));) r = file_sync(f), file_put(f);
     return r;
 }
 /* madvise's DONTFORK and DOFORK: a child does not have the range, as if it had never been mapped, or has it again. Holes are an error, said when the rest is done. */

@@ -442,7 +442,7 @@ static void test_volumes(void)
         if (strcmp(v->label, "test")) continue;
         CHECK(vol_check(v));
         if (atomic_load(&v->nfree) >= (long)(6 * MiB / PAGE)) CHECK(run("files", "/test") == 0 && vol_check(v));
-        if (v->nblocks >= 128 * MiB / PAGE) CHECK(run("disk", "/test") == 0 && vol_check(v)); /* (it wants room) */
+        if (v->nblocks >= 128 * MiB / PAGE) CHECK(run("shared", "/test") == 0 && run("disk", "/test") == 0 && vol_check(v)); /* (it wants room) */
         kprintf("test: %s ok (a volume: %lu of %lu MiB free, every block of it accounted for)\n", v->name, (uint64_t)atomic_load(&v->nfree) * PAGE / MiB,
                 v->nblocks * PAGE / MiB);
     }

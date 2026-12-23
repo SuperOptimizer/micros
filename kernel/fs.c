@@ -692,7 +692,8 @@ static const struct {
 
 /* mmap with MAP_SHARED: the file's own pages at va, where there is nothing yet, all of them from now on; there is nothing behind its
    end. Only a file in memory has such pages. What fails leaves some, for the caller to take away. */
-bool node_shares(File *f, bool write) { return f->ops == &reg_ops && !f->node->vol && (write || !f->node->ro); }
+bool node_shares(File *f, bool write) { return f->ops == &reg_ops && !f->node->made && (f->node->vol || write || !f->node->ro); }
+long file_sync(File *f) { return node_sync(f->node); }
 Node *node_private(File *f) { return f->ops == &reg_ops && !f->node->made && !atomic_load(&f->node->mapped) ? f->node : nullptr; } /* (nobody tells of what is written to a mapped one) */
 long node_map(File *f, uint64_t root, uint64_t va, uint64_t len, uint64_t off, uint64_t flags)
 {
@@ -799,8 +800,11 @@ static long pipe_write(File *f, uint64_t buf, uint64_t n, uint64_t)
                 err = -ERESTART;
         } else {
             uint32_t c = MIN(room, want), tail = (p->head + p->len) % PIPE_SIZE, c1 = MIN(c, PIPE_SIZE - tail);
-            if (copy_in(p->buf + tail, buf + done, c1) || copy_in(p->buf, buf + done + c1, c - c1))
-                err = -EFAULT;
+            if (copy_in(p->buf + tail, buf + done, c1) || copy_in(p->buf, buf + done + c1, c - c1)) {
+                spin_unlock(&p->lock, fl);
+                if (!uread(buf + done, c)) err = -EFAULT;
+                fl = spin_lock(&p->lock);
+            }
             else {
                 p->len += c, done += c, p->came++;
                 wq_wake(&p->rwait, ALL);

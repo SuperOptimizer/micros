@@ -6,7 +6,7 @@
 #include "k.h"
 
 typedef struct {
-    Space *space; /* null: addr is a physical one */
+    void *space; /* null: addr is a physical one; or a file, and the place in it */
     uint64_t addr;
 } Key;
 typedef struct Waiter {
@@ -21,7 +21,9 @@ static Waiter *buckets[256]; /* each in the order they came */
 
 static Key key(Space *s, uint64_t addr, bool private)
 {
-    uint64_t pa = private ? 0 : uvm_common(s->root, addr);
+    uint64_t pa = private ? 0 : uvm_common(s->root, addr), off;
+    void *file;
+    if (!private && !pa && share_place(s, addr, &file, &off)) return (Key){file, off}; /* (a file on a volume, whose pages come and go) */
     return pa ? (Key){nullptr, pa} : (Key){s, addr};
 }
 static Waiter **bucket(Key k) { return &buckets[((uint64_t)k.space ^ k.addr >> 2) * 0x9e3779b97f4a7c15ull >> 56]; }
@@ -84,10 +86,12 @@ long futex(Thread *t, uint64_t addr, uint64_t op, uint64_t val, uint64_t arg, ui
             deadline = MAX(cmd == WAIT ? ns + now_ns() : ns > base ? ns - base : 0, 1);
         }
         Waiter w = {.key = k, .bits = (uint32_t)val3};
+    again:
         f = spin_lock(&lock);
         r = copy_in(&now, addr, 4); /* read under the lock a waker takes after it has changed the word */
         if (r || now != (uint32_t)val) {
             spin_unlock(&lock, f);
+            if (r && uread(addr, 4)) goto again;
             return r ? r : -EAGAIN;
         }
         put(&w);
@@ -109,10 +113,12 @@ long futex(Thread *t, uint64_t addr, uint64_t op, uint64_t val, uint64_t arg, ui
     case CMP_REQUEUE:
         if ((addr2 & 3) || !urange(addr2, 4) || (int)val < 0 || (int)arg < 0) return -EINVAL;
         to = key(s, addr2, op & 0x80);
+    once_more:
         f = spin_lock(&lock);
         r = cmd == CMP_REQUEUE ? copy_in(&now, addr, 4) : 0;
         if (!r) r = cmd == CMP_REQUEUE && now != (uint32_t)val3 ? -EAGAIN : wake(k, (int)val, ~0u, (int)arg, to);
         spin_unlock(&lock, f);
+        if (r == -EFAULT && uread(addr, 4)) goto once_more;
         return r;
     }
     return -ENOSYS; /* priority inheritance and the rest: nothing we run asks */
