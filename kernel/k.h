@@ -209,7 +209,9 @@ void page_put(uint64_t pa);                                             /* the c
 uint64_t uvm_flags(uint64_t root, uint64_t va);                         /* what the page at va may be used for, or 0: there is none */
 int uvm_device(uint64_t root, uint64_t va, uint64_t pa, uint64_t len, uint64_t flags); /* a device's memory, where there is nothing yet; 0 or -1 */
 int uvm_share(uint64_t to, uint64_t from); /* an image's pages, mapped in `to` as well, shared; 0 or -1 */
-int uvm_copy(uint64_t to, uint64_t from); /* everything in the caller's space `from`, again in the empty `to`; 0 or -1 */
+struct Vma;
+int uvm_copy(uint64_t to, uint64_t from, const struct Vma *but); /* everything in the caller's space `from`, but for those ranges, again in the empty `to`; 0 or -1 */
+uint64_t uvm_next(uint64_t root, uint64_t va, uint64_t end, bool there); /* the first address from va on that has a page, or that has none; or end */
 extern uint64_t xsave_features;           /* the register sets a thread's saved state holds (XCR0) */
 extern uint32_t mxcsr_mask;               /* the bits of MXCSR this processor has */
 
@@ -642,9 +644,10 @@ typedef struct DevMap { /* a device's memory in a program's */
 typedef struct Space_ { /* an address space and what is where in it: shared by a process's threads, lent to a vfork child */
     atomic_int refs;
     uint64_t root;      /* the top-level page table (vm.c) */
-    Mutex lock;         /* the three below; held by whoever maps, unmaps or copies */
+    Mutex lock;         /* what is below; held by whoever maps, unmaps or copies */
     uint64_t brk0, brk; /* the heap after the image: where it began, where it ends */
     Vma *vmas;          /* the ranges mmap gave out, highest first, neighbours merged */
+    Vma *unforked;      /* the ranges, of all that is mapped, that a child is not to have (MADV_DONTFORK), in the same order */
     DevMap *devs;       /* of them, those that are a device's */
     Image *image;       /* the pages it shares with others that run the same program, or null */
     RwLock lent;        /* held for reading while a disk writes straight into its pages or reads from them: none is given back meanwhile (after `lock`, and after a file's) */
@@ -710,6 +713,7 @@ long pidfd_open(Proc *p, uint64_t pid, uint64_t flags);
 long proc_kill(Proc *from /* or null: the kernel */, long pid, int tid, int sig); /* kill(2)'s pid; tid: that thread alone (tgkill) */
 Node *proc_cwd(Proc *p);      /* a reference to its working directory */
 void space_put(Space *s);
+bool vma_remove(Vma **list, uint64_t start, uint64_t end); /* (sys.c) false: no memory to cut a range in two */
 
 /* image.c: executables */
 #define PHDR_SIZE 56 /* a program header's, as a program is told */

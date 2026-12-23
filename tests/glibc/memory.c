@@ -202,9 +202,75 @@ static void files(void)
     CHECK(!munmap(a, P) && !munmap(b, P));
 }
 
+static char *heap_end(char *to) { return (char *)syscall(12, to); } /* brk: the new end, or the old one (0: asks) */
+static int unmapped(const char *p) { return msync((void *)p, P, MS_ASYNC) == -1 && errno == ENOMEM; }
+/* What msync says of what is there and what is not; and memory that a child is not to have (MADV_DONTFORK, 10; 11: again to have). */
+static void synced(void)
+{
+    enum { RW = PROT_READ | PROT_WRITE, NO = 10, YES = 11 };
+    char *a = map(NULL, 8 * P, RW, 0), *b, *c, *top;
+    static char data[3 * P];
+    char stack[P], *mid = (char *)(((uintptr_t)data + P) & ~(P - 1));
+    CHECK(a && !msync(a, 8 * P, MS_SYNC) && !msync(a, 1, MS_ASYNC) && !msync(a, 8 * P, MS_SYNC | MS_INVALIDATE) && !msync(a, 0, MS_SYNC) && !msync(a, 8 * P, 0));
+    CHECK(msync(a + 1, P, MS_SYNC) == -1 && errno == EINVAL && msync(a, P, MS_SYNC | MS_ASYNC) == -1 && errno == EINVAL && msync(a, P, 8) == -1 && errno == EINVAL);
+    CHECK(msync(a, ~0ul - P, MS_SYNC) == -1 && errno == ENOMEM);
+    CHECK(!munmap(a + 3 * P, P) && msync(a, 8 * P, MS_SYNC) == -1 && errno == ENOMEM && !msync(a, 3 * P, MS_SYNC) && unmapped(a + 3 * P) && !msync(a + 4 * P, 4 * P, MS_SYNC));
+    CHECK(!mprotect(a, P, PROT_NONE) && !msync(a, 3 * P, MS_SYNC) && !msync((void *)((uintptr_t)stack & ~(P - 1)), P, MS_SYNC) && !msync(mid, P, MS_SYNC));
+    CHECK(!msync((void *)((uintptr_t)synced & ~(P - 1)), P, MS_SYNC)); /* (the program itself) */
+    CHECK((b = map(NULL, P, PROT_NONE, 0)) && !msync(b, P, MS_SYNC) && !munmap(b, P) && unmapped(b) && !munmap(a, 8 * P));
+
+    /* pages small and large, cut out of the middle of a large one; shared ones; the heap and the program's data; and one that has no access */
+    CHECK((b = map(NULL, 10 * M, RW, 0)));
+    a = (char *)(((uintptr_t)b + 2 * M - 1) & ~(2 * M - 1));
+    fill(a, 0, 8 * M);
+    CHECK(!madvise(a + 2 * M + 5 * P, 3 * P, NO) && !madvise(a + 5 * M, 2 * M + P, NO) && !madvise(a + 7 * M + 9 * P, P, NO));
+    CHECK((c = mmap(NULL, 3 * P, RW, MAP_SHARED | MAP_ANONYMOUS, -1, 0)) != MAP_FAILED && !madvise(c + P, P, NO) && !madvise(mid, P, NO));
+    CHECK((top = heap_end(0)));
+    char *was = top;
+    top += -(uintptr_t)top & (P - 1);
+    CHECK(heap_end(top + 6 * P) == top + 6 * P && !madvise(top + P, 2 * P, NO) && !madvise(top + 4 * P, 2 * P, NO));
+    CHECK(heap_end(top + 5 * P) == top + 5 * P && heap_end(top + 6 * P) == top + 6 * P); /* (the last page is a new one) */
+    top[0] = top[3 * P] = top[5 * P] = 1, c[0] = c[2 * P] = 2, mid[0] = 3;
+    pid_t pid = fork();
+    if (!pid) {
+        int bad = 0;
+#define MUST(x) (bad || (x) ? 0 : (bad = __LINE__))
+        MUST(is(a, 2 * M + 5 * P, 0) && unmapped(a + 2 * M + 5 * P) && unmapped(a + 2 * M + 7 * P) && is(a + 2 * M + 8 * P, 3 * M - 8 * P, 2 * M + 8 * P));
+        MUST(unmapped(a + 5 * M) && unmapped(a + 6 * M) && unmapped(a + 7 * M) && is(a + 7 * M + P, 8 * P, 7 * M + P) && unmapped(a + 7 * M + 9 * P) && is(a + 7 * M + 10 * P, M - 10 * P, 7 * M + 10 * P));
+        MUST(gone(a + 2 * M + 6 * P) && gone(a + 6 * M) && !gone(a + 2 * M + 8 * P));
+        MUST(c[0] == 2 && c[2 * P] == 2 && unmapped(c + P) && unmapped(mid));
+        MUST(top[0] == 1 && unmapped(top + P) && unmapped(top + 2 * P) && top[3 * P] == 1 && unmapped(top + 4 * P) && top[5 * P] == 1);
+        /* the room is free for others, and what the child maps there its own child has */
+        char *n = mmap(a + 5 * M, 2 * M, RW, MAP_PRIVATE | MAP_ANONYMOUS | 0x100000 /* and nowhere else */, -1, 0);
+        MUST(n == a + 5 * M && zero(n, 2 * M) && !gone(n));
+        if (bad) printf("memory: FAILED in a child (line %d, errno %d)\n", bad, errno), fflush(stdout);
+        _exit(!!bad);
+    }
+    CHECK(ended(pid) && is(a, 8 * M, 0) && mid[0] == 3);
+    /* given back to children: part of it, then all */
+    CHECK(!madvise(a + 5 * M + P, M, YES) && gone(a + 5 * M) && !gone(a + 5 * M + P) && !gone(a + 6 * M) && gone(a + 6 * M + P));
+    CHECK(!madvise(a, 8 * M, YES) && !madvise(mid, P, YES) && !madvise(c, 3 * P, YES) && heap_end(was) == was);
+    pid = fork();
+    if (!pid) _exit(!is(a, 8 * M, 0) || mid[0] != 3 || msync(c, 3 * P, MS_SYNC));
+    CHECK(ended(pid));
+    /* what is mapped anew is a child's; what is moved or grows stays as it was, and a range that is partly so cannot be moved */
+    CHECK(!madvise(a, 4 * P, NO) && !munmap(a + P, P) && mmap(a + P, P, RW, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == a + P && gone(a) && !gone(a + P) && gone(a + 2 * P));
+    CHECK(mremap(a, 3 * P, 4 * P, MREMAP_MAYMOVE | MREMAP_FIXED, a + 4 * M) == MAP_FAILED && errno == EFAULT);
+    CHECK(mremap(a + 2 * P, 2 * P, 3 * P, MREMAP_MAYMOVE | MREMAP_FIXED, a + 4 * M) == a + 4 * M && gone(a + 4 * M) && gone(a + 4 * M + 2 * P) && !gone(a + 4 * M + 3 * P));
+    CHECK(mmap(a + 2 * P, 2 * P, RW, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == a + 2 * P && !gone(a + 2 * P) && !gone(a + 3 * P));
+    CHECK(!munmap(a + 4 * M + 3 * P, P) && mremap(a + 4 * M, 3 * P, 4 * P, 0) == a + 4 * M && gone(a + 4 * M + 3 * P) && mremap(a + 4 * M, 4 * P, 2 * P, 0) == a + 4 * M && gone(a + 4 * M + P));
+    CHECK(mmap(a + 4 * M + 2 * P, 2 * P, RW, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == a + 4 * M + 2 * P && !gone(a + 4 * M + 2 * P));
+    /* holes: the rest is done, and it is said; and what is refused */
+    CHECK(!munmap(a + 9 * P, 2 * P) && madvise(a + 8 * P, 5 * P, NO) == -1 && errno == ENOMEM && gone(a + 8 * P) && gone(a + 11 * P) && gone(a + 12 * P) && !gone(a + 13 * P));
+    CHECK(!munmap(a + 20 * P, 4 * P) && mmap(a + 22 * P, P, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == a + 22 * P); /* (behind a hole, without access) */
+    CHECK(madvise(a + 19 * P, 6 * P, NO) == -1 && errno == ENOMEM && !mprotect(a + 22 * P, P, RW) && !(a[22 * P] = 0) && gone(a + 19 * P) && gone(a + 22 * P) && gone(a + 24 * P));
+    CHECK(madvise(a + 1, P, NO) == -1 && errno == EINVAL && !madvise(a, 0, NO) && !munmap(b, 10 * M) && !munmap(c, 3 * P));
+}
+
 int main(void)
 {
     enum { RW = PROT_READ | PROT_WRITE };
+    synced(); /* (first: where small pages have been, there are no large ones) */
     /* room of our own, in which everything is where we say */
     char *room = map(NULL, 64 * M, PROT_NONE, MAP_NORESERVE), *big = (char *)(((uintptr_t)room + 2 * M - 1) & ~(2 * M - 1)), *a, *b;
     CHECK(room);

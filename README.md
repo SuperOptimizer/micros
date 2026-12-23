@@ -81,7 +81,7 @@ real machine" is how to try, and what it will and will not do to the machine.
   executable runs unchanged: the test programs are linked against glibc (start-up code, thread-local storage, stdio,
   malloc from the heap and from mmap, floating point). What a program only reads or runs is in memory once for all
   processes that run it, and for the next: starting mcc (7 MB) from a shell takes 3 ms in QEMU without KVM, where
-  copying it took 38. `mremap` moves pages, not what is in them. Memory
+  copying it took 38. `mremap` moves pages, not what is in them. What `madvise` says a child is not to have (`MADV_DONTFORK`), fork leaves out: neither copied nor mapped. Memory
   mapped shared (`MAP_SHARED | MAP_ANONYMOUS`) is the same for a process and the children it makes, and locks and semaphores in it work between them. fork, vfork and `posix_spawn`; execve with arguments, an
   environment and `#!` scripts; exit, wait and orphans; process groups and sessions as numbers. A program that breaks
   the rules (16 ways are tested) is killed with the signal Linux would send, and nothing else notices.
@@ -210,7 +210,7 @@ though firmware wants one of those: the loader is linked like any other program,
 Not there yet: stopping and continuing a process (^Z does nothing), moving a thread to another processor
 (`sched_setaffinity` is accepted and ignored), an epoll inside an epoll,
 IPv6, datagrams and names outside the tree for sockets within the machine, the rest of `/proc` (so `ps`
-has nothing to show), `msync`, memory that a forked child is not to have (`MADV_DONTFORK` is accepted and ignored), executables that need a dynamic linker; writable shared mappings of
+has nothing to show), memory that a forked child has without its contents (`MADV_WIPEONFORK` is accepted and ignored), executables that need a dynamic linker; writable shared mappings of
 files on a volume, devices on a volume, a volume mounted on a directory of another or only for reading, changing the partitions
 of a disk that has a volume mounted. What is not under a volume's name is gone at reboot.
 System calls return through `iretq`; the `sysretq` fast path is not written.
@@ -392,7 +392,7 @@ requeue is written and not tested: the C library the tests are linked against do
 - **Memory up front.** What a process maps is there when mmap or brk returns, zeroed, in 2 MiB pages wherever the
   request allows: a training loop takes no page faults and few TLB misses. Reserving addresses without access
   (`PROT_NONE`) costs nothing; the stack alone grows on demand. The price: a program that maps far more than it touches
-  and counts on never paying for it gets `ENOMEM` here, and fork copies all that the parent can write there and then. A
+  and counts on never paying for it gets `ENOMEM` here, and fork copies all that the parent can write there and then, but for `MADV_DONTFORK`'s. A
   big process starts others with vfork or `posix_spawn`, which copy nothing.
 - **A volume is a log.** All a volume holds besides the files' data is one log of small changes, each with a checksum:
   read once at boot, in memory from then on, so that opening a file or finding a block never waits for the disk. Data

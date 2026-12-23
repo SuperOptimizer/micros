@@ -2,18 +2,18 @@
    about files in fs.c. A call that is not here is said once on the console and fails with ENOSYS. */
 #include "k.h"
 
-/* ---- mmap's ranges ---- */
+/* ---- ranges: those that mmap gave out, and those that a child is not to have ---- */
 
-static bool vma_overlap(Space *s, uint64_t start, uint64_t end)
+static bool vma_overlap(const Vma *v, uint64_t start, uint64_t end)
 {
-    for (Vma *v = s->vmas; v && v->end > start; v = v->next)
+    for (; v && v->end > start; v = v->next)
         if (v->start < end) return true;
     return false;
 }
-/* [start, end), which overlaps none, is mmap's. False: no memory to note it. */
-static bool vma_add(Space *s, uint64_t start, uint64_t end)
+/* [start, end), which overlaps none of the list, is in it. False: no memory to note it. */
+static bool vma_add(Vma **list, uint64_t start, uint64_t end)
 {
-    Vma **pa = nullptr, **pp = &s->vmas; /* pa: the link to the range just above the new one; pp: to the one below */
+    Vma **pa = nullptr, **pp = list; /* pa: the link to the range just above the new one; pp: to the one below */
     while (*pp && (*pp)->start > start) pa = pp, pp = &(*pp)->next;
     Vma *below = *pp, *above = pa ? *pa : nullptr;
     bool ja = above && above->start == end, jb = below && below->end == start;
@@ -32,10 +32,10 @@ static bool vma_add(Space *s, uint64_t start, uint64_t end)
     }
     return true;
 }
-/* Nothing in [start, end) is mmap's any more. False: no memory to cut a range in two, and nothing has changed. */
-static bool vma_remove(Space *s, uint64_t start, uint64_t end)
+/* Nothing in [start, end) is in the list any more. False: no memory to cut a range in two, and nothing has changed. */
+bool vma_remove(Vma **list, uint64_t start, uint64_t end)
 {
-    for (Vma **pp = &s->vmas, *v; (v = *pp) && v->end > start;) {
+    for (Vma **pp = list, *v; (v = *pp) && v->end > start;) {
         if (v->start >= end)
             pp = &v->next;
         else if (v->start < start && v->end > end) {
@@ -97,6 +97,10 @@ static void give_back(Space *s, uint64_t addr, uint64_t len) /* memory, but not 
     rw_unlock(&s->lent);
     devs_drop(s, addr, addr + len);
 }
+static bool forget(Space *s, uint64_t start, uint64_t end) /* nothing is mapped there any more, say the lists. False: no memory to say that, and all of it still is */
+{
+    return vma_remove(&s->unforked, start, end) && vma_remove(&s->vmas, start, end);
+}
 static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64_t flags, uint64_t fd, uint64_t off)
 {
     enum { SHARED = 1, FIXED = 0x10, ANON = 0x20, NOREPLACE = 0x100000 };
@@ -134,26 +138,26 @@ static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64
         if (addr < USER_MIN || !urange(addr, len))
             r = -ENOMEM;
         else if (flags & NOREPLACE)
-            r = vma_overlap(s, addr, addr + len) ? -EEXIST : 0;
+            r = vma_overlap(s->vmas, addr, addr + len) ? -EEXIST : 0;
         else if (devs_in(s, addr, addr + len, true))
             r = -EINVAL;
-        else if (!vma_remove(s, addr, addr + len))
+        else if (!forget(s, addr, addr + len))
             r = -ENOMEM;
         else
             give_back(s, addr, len);
-    } else if (addr < MMAP_BASE || addr >= MMAP_TOP || len > MMAP_TOP - addr || vma_overlap(s, addr, addr + len)) /* no hint we can follow */
+    } else if (addr < MMAP_BASE || addr >= MMAP_TOP || len > MMAP_TOP - addr || vma_overlap(s->vmas, addr, addr + len)) /* no hint we can follow */
         r = (addr = vma_gap(s, len)) ? 0 : -ENOMEM;
-    if (!r && !vma_add(s, addr, addr + len)) r = -ENOMEM;
+    if (!r && !vma_add(&s->vmas, addr, addr + len)) r = -ENOMEM;
     if (!r && dm) {
         *dm = (DevMap){addr, addr + len, file, s->devs}, s->devs = dm, file = nullptr;
-        if (uvm_device(s->root, addr, pa, len, prot_flags(prot) | (dm->f->ops->combine ? PTE_WC : PTE_UC))) give_back(s, addr, len), vma_remove(s, addr, addr + len), r = -ENOMEM;
+        if (uvm_device(s->root, addr, pa, len, prot_flags(prot) | (dm->f->ops->combine ? PTE_WC : PTE_UC))) give_back(s, addr, len), forget(s, addr, addr + len), r = -ENOMEM;
     } else
         kfree(dm);
-    if (!r && shares && (r = node_map(file, s->root, addr, len, off, prot_flags(prot)))) give_back(s, addr, len), vma_remove(s, addr, addr + len);
+    if (!r && shares && (r = node_map(file, s->root, addr, len, off, prot_flags(prot)))) give_back(s, addr, len), forget(s, addr, addr + len);
     if (!r && mem) {
         if (uvm_alloc(s->root, addr, len, prot_flags(file ? prot | 3 : prot) | common) || (file && file->ops->read(file, addr, len, off) < 0)) {
             give_back(s, addr, len);
-            vma_remove(s, addr, addr + len); /* if even that fails, the range stays reserved and empty */
+            forget(s, addr, addr + len); /* if even that fails, the range stays reserved and empty */
             r = -ENOMEM;
         } else if (file && (prot & 3) != 3)
             uvm_protect(s->root, addr, len, prot_flags(prot));
@@ -168,7 +172,7 @@ static long sys_munmap(Space *s, uint64_t addr, uint64_t len)
     len = UP(len, PAGE);
     mutex_lock(&s->lock);
     if (devs_in(s, addr, addr + len, true)) return mutex_unlock(&s->lock), -EINVAL;
-    bool ok = vma_remove(s, addr, addr + len);
+    bool ok = forget(s, addr, addr + len);
     if (ok) give_back(s, addr, len);
     mutex_unlock(&s->lock);
     return ok ? 0 : -ENOMEM;
@@ -191,9 +195,9 @@ static long sys_mprotect(Space *s, uint64_t addr, uint64_t len, uint64_t prot)
 }
 /* mremap: a range of mmap's made longer or shorter, where it is or, if it may, at another address: its pages are mapped there, not
    copied. What is new is zeroes, in the way the last page before it could be used; for a file's copy too, which here does not go on. */
-static bool vma_covers(Space *s, uint64_t start, uint64_t end)
+static bool vma_covers(const Vma *v, uint64_t start, uint64_t end)
 {
-    for (Vma *v = s->vmas; v && v->end > start; v = v->next)
+    for (; v && v->end > start; v = v->next)
         if (v->start <= start && v->end >= end) return true;
     return false;
 }
@@ -206,11 +210,17 @@ static long sys_mremap(Space *s, uint64_t addr, uint64_t old, uint64_t len, uint
     long r = 0;
     mutex_lock(&s->lock);
     uint64_t keep = MIN(old, len), prot;
+    bool unforked; /* that goes with it, and is so for what is new */
     if (devs_in(s, addr, addr + old, false) || ((flags & FIXED) && devs_in(s, to, to + len, true))) {
         r = -EINVAL;
         goto out;
     }
-    if (!vma_covers(s, addr, addr + old)) {
+    if (!vma_covers(s->vmas, addr, addr + old)) {
+        r = -EFAULT;
+        goto out;
+    }
+    unforked = vma_overlap(s->unforked, addr, addr + old);
+    if (unforked && !vma_covers(s->unforked, addr, addr + old)) { /* (two mappings, for Linux) */
         r = -EFAULT;
         goto out;
     }
@@ -219,31 +229,32 @@ static long sys_mremap(Space *s, uint64_t addr, uint64_t old, uint64_t len, uint
         r = -ENOMEM;
         goto out;
     }
-    if (!(flags & FIXED) && (len <= old || (addr + len <= MMAP_TOP && !vma_overlap(s, addr + old, addr + len)))) /* it can stay */
+    if (!(flags & FIXED) && (len <= old || (addr + len <= MMAP_TOP && !vma_overlap(s->vmas, addr + old, addr + len)))) /* it can stay */
         to = addr;
     else if (!(flags & MAYMOVE))
         r = -ENOMEM;
     else if (!(flags & FIXED))
         r = (to = vma_gap(s, len)) ? 0 : -ENOMEM;
-    else if (vma_remove(s, to, to + len))
+    else if (forget(s, to, to + len))
         give_back(s, to, len);
     else
         r = -ENOMEM;
     if (r) goto out;
     /* the new range first, and what can fail; then what it was */
-    if (to != addr ? !vma_add(s, to, to + len) : len > old && !vma_add(s, addr + old, addr + len)) {
+    if (to != addr ? !vma_add(&s->vmas, to, to + len) : len > old && !vma_add(&s->vmas, addr + old, addr + len)) {
         r = -ENOMEM;
         goto out;
     }
-    if ((len > old && prot && uvm_alloc(s->root, to + old, len - old, prot)) || (to != addr && uvm_move(s->root, addr, to, keep))) {
+    if ((unforked && (to != addr ? !vma_add(&s->unforked, to, to + len) : len > old && !vma_add(&s->unforked, addr + old, addr + len))) ||
+        (len > old && prot && uvm_alloc(s->root, to + old, len - old, prot)) || (to != addr && uvm_move(s->root, addr, to, keep))) {
         if (len > old) give_back(s, to + old, len - old);
-        vma_remove(s, to != addr ? to : addr + old, to + len);
+        forget(s, to != addr ? to : addr + old, to + len);
         r = -ENOMEM;
         goto out;
     }
     if (to != addr || len < old) {
         uint64_t from = to != addr ? addr : addr + len;
-        if (vma_remove(s, from, addr + old)) give_back(s, from, addr + old - from);
+        if (forget(s, from, addr + old)) give_back(s, from, addr + old - from);
         else if (to == addr) r = -ENOMEM; /* as it was; a range that has moved is left reserved and empty but for what was cut off */
     }
     if (!r) r = (long)to;
@@ -259,13 +270,59 @@ static long sys_mincore(Space *s, uint64_t addr, uint64_t len, uint64_t uvec) /*
         uint8_t in = uvm_flags(s->root, va) & PTE_U ? 1 : 0;
         if (!in) {
             mutex_lock(&s->lock);
-            bool ours = vma_covers(s, va, va + PAGE);
+            bool ours = vma_covers(s->vmas, va, va + PAGE);
             mutex_unlock(&s->lock);
             if (!ours) return -ENOMEM;
         }
         if (copy_out(uvec, &in, 1)) return -EFAULT;
     }
     return 0;
+}
+/* The end of what is mapped from va on without a hole, not further than `end`: va itself, if nothing is there. */
+static uint64_t mapped(Space *s, uint64_t va, uint64_t end)
+{
+    for (uint64_t was = end; va < end && va != was;) {
+        was = va;
+        for (const Vma *v = s->vmas; v && v->end > va; v = v->next) /* (some of it may have no pages: PROT_NONE) */
+            if (v->start <= va) va = MIN(v->end, end);
+        va = uvm_next(s->root, va, end, false);
+    }
+    return va;
+}
+/* msync: a file that is mapped to be written to is in memory only (sys_mmap), and what is mapped of a disk's is a copy that nothing is written to. So
+   there never is anything to write; what is asked for must be mapped, though. */
+static long sys_msync(Space *s, uint64_t addr, uint64_t len, uint64_t flags)
+{
+    enum { ASYNC = 1, INVALIDATE = 2, SYNC = 4 };
+    if ((addr & (PAGE - 1)) || (flags & ~7ull) || (flags & (ASYNC | SYNC)) == (ASYNC | SYNC)) return -EINVAL;
+    if (!len) return 0;
+    if (!urange(addr, len)) return -ENOMEM;
+    uint64_t end = UP(addr + len, PAGE);
+    mutex_lock(&s->lock);
+    long r = mapped(s, addr, end) == end ? 0 : -ENOMEM;
+    mutex_unlock(&s->lock);
+    return r;
+}
+/* madvise's DONTFORK and DOFORK: a child does not have the range, as if it had never been mapped, or has it again. Holes are an error, said when the rest is done. */
+static long set_unforked(Space *s, uint64_t addr, uint64_t end, bool on)
+{
+    long r = 0;
+    mutex_lock(&s->lock);
+    if (!on && devs_in(s, addr, end, false)) r = -EINVAL; /* (never a child's) */
+    while (addr < end && (!r || r == -ENOMEM)) {
+        uint64_t to = mapped(s, addr, end);
+        if (to > addr) {
+            if (!vma_remove(&s->unforked, addr, to) || (on && !vma_add(&s->unforked, addr, to))) r = -EAGAIN;
+            addr = to;
+            continue;
+        }
+        r = -ENOMEM, to = uvm_next(s->root, addr, end, true);
+        for (const Vma *v = s->vmas; v; v = v->next)
+            if (v->start > addr && v->start < to) to = v->start;
+        addr = to;
+    }
+    mutex_unlock(&s->lock);
+    return r;
 }
 static long sys_brk(Space *s, uint64_t addr)
 {
@@ -276,7 +333,7 @@ static long sys_brk(Space *s, uint64_t addr)
     else if (new > old && uvm_alloc(s->root, old, new - old, PTE_U | PTE_W | PTE_NX))
         give_back(s, old, new - old), addr = s->brk;
     else if (new < old)
-        give_back(s, new, old - new);
+        vma_remove(&s->unforked, new, old) /* (its end, so nothing is cut in two) */, give_back(s, new, old - new);
     s->brk = addr;
     mutex_unlock(&s->lock);
     return (long)addr;
@@ -420,10 +477,12 @@ static void call(Frame *f)
         if ((uint32_t)a == 0xfee1dead && (uint32_t)c == 0x01234567) reboot();
         break;
     case 25: r = sys_mremap(s, a, b, c, d, arg[4]); break;
+    case 26: r = sys_msync(s, a, b, c); break;
     case 27: r = sys_mincore(s, a, b, c); break;
     case 28:                                                                   /* madvise: 4, "don't need", promises zeroes (and a program's code again) */
         r = (a & (PAGE - 1)) || !urange(a, b) ? -EINVAL : 0;
         if (!r && c == 4) uvm_zero(s->root, a, UP(b, PAGE));
+        if (!r && (c == 10 || c == 11)) r = set_unforked(s, a, a + UP(b, PAGE), c == 10);
         break;
     case 35: r = sys_sleep(a, b, false, 0); break;                                /* nanosleep */
     case 39: r = p->pid; break;                                                /* getpid */

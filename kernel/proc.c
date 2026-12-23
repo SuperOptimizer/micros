@@ -58,6 +58,7 @@ void space_put(Space *s) /* not the one this processor is on, if it is the last 
     for (DevMap *m = s->devs, *n; m; m = n) n = m->next, file_put(m->f), kfree(m);
     if (s->image) image_put(s->image);
     for (Vma *v = s->vmas, *n; v; v = n) n = v->next, kfree(v);
+    for (Vma *v = s->unforked, *n; v; v = n) n = v->next, kfree(v);
     kfree(s);
 }
 static Space *space_clone(Space *from) /* the caller's own, copied: fork */
@@ -68,7 +69,9 @@ static Space *space_clone(Space *from) /* the caller's own, copied: fork */
     if (from->image) s->image = image_ref(from->image);
     s->brk0 = from->brk0, s->brk = from->brk, s->stack_lo = from->stack_lo;
     for (Vma *v = from->vmas; v && (c = kmalloc(sizeof *c)); v = v->next, pp = &c->next) *c = (Vma){v->start, v->end, nullptr}, *pp = c;
-    if ((from->vmas && !c) || uvm_copy(s->root, from->root)) space_put(s), s = nullptr;
+    bool ok = c || !from->vmas;
+    for (const Vma *v = from->unforked; ok && v; v = v->next) ok = vma_remove(&s->vmas, v->start, v->end);
+    if (!ok || uvm_copy(s->root, from->root, from->unforked)) space_put(s), s = nullptr;
     return s;
 }
 

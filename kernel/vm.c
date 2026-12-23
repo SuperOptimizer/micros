@@ -280,20 +280,31 @@ static int copy_page(uint64_t *to, uint64_t va, uint64_t e, int level)
     if (!d) page_free(pa, 9 * (unsigned)level);
     return d ? 0 : -1;
 }
-static int copy_table(uint64_t *to, uint64_t *t, int level, uint64_t va, int n, uint64_t share /* or PTE_SHARED: every page */)
+/* The same, but for what the list has of it. */
+static int copy_but(uint64_t *to, uint64_t va, uint64_t e, int level, const Vma *but)
+{
+    const Vma *v = but;
+    while (v && v->start >= va + SIZE(level)) v = v->next;
+    if (!v || v->end <= va) return copy_page(to, va, e, level);
+    if (v->start <= va && v->end >= va + SIZE(level)) return 0;
+    for (uint64_t off = 0; off < SIZE(level); off += SIZE(level - 1)) /* a part of a large page */
+        if (copy_but(to, va + off, ((e & ~(level == 1 ? PTE_PS : 0)) + off), level - 1, v)) return -1;
+    return 0;
+}
+static int copy_table(uint64_t *to, uint64_t *t, int level, uint64_t va, int n, uint64_t share /* or PTE_SHARED: every page */, const Vma *but)
 {
     for (int i = 0; i < n; i++) {
         uint64_t e = t[i], at = va + (uint64_t)i * SIZE(level);
         if (!(e & PTE_P)) continue;
-        if (level == 0 || (e & PTE_PS) ? copy_page(to, at, e | share, level) : copy_table(to, P2V(e & PTE_ADDR), level - 1, at, 512, share)) return -1;
+        if (level == 0 || (e & PTE_PS) ? copy_but(to, at, e | share, level, but) : copy_table(to, P2V(e & PTE_ADDR), level - 1, at, 512, share, but)) return -1;
     }
     return 0;
 }
 /* All of one process's memory again in another's empty address space: fork. The process whose memory it is must be
    the caller, so nothing changes under the copy. 0, or -1 when memory runs out (what was copied stays, for the caller
    to free with the space). */
-int uvm_copy(uint64_t to, uint64_t from) { return copy_table(P2V(to), P2V(from), 3, 0, 256, 0); }
-int uvm_share(uint64_t to, uint64_t from) { return copy_table(P2V(to), P2V(from), 3, 0, 256, PTE_SHARED); }
+int uvm_copy(uint64_t to, uint64_t from, const Vma *but) { return copy_table(P2V(to), P2V(from), 3, 0, 256, 0, but); }
+int uvm_share(uint64_t to, uint64_t from) { return copy_table(P2V(to), P2V(from), 3, 0, 256, PTE_SHARED, nullptr); }
 
 /* A 2 MiB page as 512 small ones with the same permissions: for an unmap or a protection change of part of it. The
    buddy allocator takes the pieces back one by one just as well. */
@@ -342,6 +353,14 @@ uint64_t uvm_flags(uint64_t root, uint64_t va)
     uint64_t f = spin_lock(&lock), *e = leaf(P2V(root), va, &level), flags = e ? *e & (PTE_U | PTE_W | PTE_NX | PTE_COMMON) : 0;
     spin_unlock(&lock, f);
     return flags;
+}
+uint64_t uvm_next(uint64_t root, uint64_t va, uint64_t end, bool there)
+{
+    uint64_t f = spin_lock(&lock);
+    for (int level, n = 1; va < end && !leaf(P2V(root), va, &level) == there; va = NEXT(va, level))
+        if (!(n++ % 512)) spin_unlock(&lock, f), f = spin_lock(&lock); /* a moment for interrupts */
+    spin_unlock(&lock, f);
+    return MIN(va, end);
 }
 uint32_t uvm_pages(uint64_t root, uint64_t va, uint32_t n, bool into, uint64_t *pa)
 {
