@@ -185,7 +185,7 @@ void panic_enter(void)
     if (atomic_fetch_add(&panicking, 1))
         for (;;) cpu_halt();
     atomic_store(&print_lock.v, 0); /* whoever held it is not coming back */
-    fbcon_hold(false);
+    fbcon_panic();
     if (ncpu > 1) lapic_ipi_others(VEC_HALT);
 }
 void panic_exit(void)

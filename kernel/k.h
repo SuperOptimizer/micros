@@ -101,6 +101,13 @@ void fbcon_lose(void);     /* the screen's memory is about to be somebody else's
 void fbcon_cursor(void);   /* somebody types: where they are is to be seen */
 void fbcon_hold(bool on);  /* on: the console's output no longer goes to the screen (it still goes to the log) */
 void fbcon_page(const char *s, size_t n, const char *foot, size_t fn);
+void fbcon_panic(void);    /* the console is to be seen, whoever held what */
+typedef struct Screen Screen; /* others than the console's: a terminal's each (tty.c) */
+Screen *screen_new(void);  /* or null */
+void screen_write(Screen *s, const char *t, size_t n); /* as a terminal of the kind `linux` */
+size_t screen_said(Screen *s, char *t, size_t n);      /* its answers, if that asked something */
+bool screen_arrows(const Screen *s);                   /* the arrows are to be sent as an editor asked for */
+void screen_show(Screen *s);                           /* this one is seen from now on; null: the console's */
 size_t klog_read(size_t off, char *buf, size_t n); /* the console's output since boot, from off: how much was copied */
 size_t klog_since(uint64_t *pos, char *buf, size_t n); /* ... for a reader that follows it: *pos moves on */
 uint64_t klog_end(void);                               /* where such a reader has read everything */
@@ -793,7 +800,11 @@ void tty_info(Proc *p, int *dev, int *pgrp); /* (sig) for /proc: device number a
 bool dev_pts(int index, uint64_t rdev, bool gone); /* fs.c: /dev/pts/N comes or goes */
 long pts_open(Proc *p, int index, uint64_t flags); /* fs.c: open(2) of /dev/pts/N, wherever that is */
 void tty_init(void);
-void tty_input(char c);        /* a key was pressed, wherever keys come from; from an interrupt */
+void tty_key(const char *s, size_t n); /* the same, a keyboard's: for the terminal that is seen */
+bool vt_turn(int n);           /* /dev/ttyN is seen, or, 0, the console */
+int vt_active(uint32_t *stamp); /* which one is; another stamp when that has changed */
+long tty_hangup(Proc *p);      /* vhangup(2) */
+void tty_input(char c);        /* something was typed at the console from afar; from an interrupt */
 void tty_screen(void); /* the screen is the terminal, if there is no serial port: its size */
 
 /* proc.c: processes and their threads; sys.c: Linux's system calls, so that a static Linux binary runs unchanged */

@@ -241,7 +241,7 @@ const Blk *part_whole(const Blk *b, int *index, uint64_t *start); /* part.c: the
 
 /* vfio.c */
 extern const FileOps vfio_ops, vfio_group_ops, vfio_bar_ops;
-enum { PTS_MAJOR = 136, TTYS0 = 0x440 /* the console by another name, if it is at a serial port */ };
+enum { PTS_MAJOR = 136, TTYS = 11 /* /dev/tty1 to that */, TTYS0 = 0x440 /* the console by another name, if it is at a serial port */ };
 enum { VFIO_RDEV = DEV(10, 196), VFIO_GROUP_MAJOR = 240 };
 long vfio_open(File *f);
 void vfio_files(Node *(*make)(Node *dir, const char *name, uint32_t mode), Node *sys, Node *dev); /* the files for them */
@@ -296,7 +296,7 @@ enum { /* Node.made */
     PROC_SELF, PROC_THREAD_SELF, PID_EXE, PID_CWD, PID_ROOT, PID_FD /* number `rdev` */, /* links */
     PID_NS, PID_NSS,
     NET_TCP, NET_UDP, NET_UNIX, NET_DEV, NET_ROUTE, NET_ARP, NET_SOCKSTAT, /* netstat.c */
-    SYS_TEXT /* `link` */, SYS_UEVENT, SYS_NET, SYS_SEQNUM, SYS_PCI, /* sysdev.c */
+    SYS_TEXT /* `link` */, SYS_UEVENT, SYS_NET, SYS_SEQNUM, SYS_VT, SYS_PCI, /* sysdev.c */
     CG_DIR, CG_PROCS, CG_THREADS, CG_CONTROLLERS, CG_CONTROL, CG_STAT, CG_MAX, CG_EVENTS, CG_TYPE, CG_KILL, /* cgroup.c */
     PROC_TOP, PROC_PID, PID_FDS, PID_FDINFOS, PID_TASKS, PID_TASK, /* directories */
 };

@@ -50,7 +50,7 @@ static void stop_the_rest(void)
 }
 void poweroff(void)
 {
-    fs_sync(), vols_trim(), vols_rest();
+    vt_turn(0), fs_sync(), vols_trim(), vols_rest();
     kprintf("power: off\n");
     stop_the_rest();
     if (can_off) {
@@ -63,7 +63,7 @@ void poweroff(void)
 }
 void reboot(void)
 {
-    fs_sync(), vols_trim(), vols_rest();
+    vt_turn(0), fs_sync(), vols_trim(), vols_rest();
     kprintf("power: starting again\n");
     stop_the_rest();
     if (reset_reg) { /* the way the board names */

@@ -42,9 +42,12 @@ static void type(Keyboard *k, uint8_t c)
         ch = "/*-+\r"[c - 84];
     } else if (c == 100) {
         ch = shift ? '|' : '\\';
+    } else if (alt && c >= 58 && c < 70) { /* Alt and F1 to F11: that terminal; F12: the console */
+        vt_turn(c == 69 ? 0 : c - 57);
+        return;
     } else if (c >= 58 && c < 83 && special[c - 58]) {
-        tty_input(0x1b);
-        for (const char *s = special[c - 58]; *s; s++) tty_input(*s);
+        char s[8];
+        tty_key(s, (size_t)ksnprintf(s, sizeof s, "\33%s", special[c - 58]));
         return;
     }
     if (ch < 0) return;
@@ -52,8 +55,7 @@ static void type(Keyboard *k, uint8_t c)
     else if (ctrl && ch == '?') ch = 0x7f;
     else if (ctrl && ch >= '@' && ch < 0x7f) ch &= 0x1f;
     else if (ctrl && ch == '-') ch = 0x1f;
-    if (alt) tty_input(0x1b);
-    tty_input((char)ch);
+    tty_key((char[]){0x1b, (char)ch} + !alt, 1u + alt);
 }
 static bool has(const uint8_t *keys, uint8_t c)
 {

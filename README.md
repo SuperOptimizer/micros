@@ -18,6 +18,7 @@ that nwc and mega need.
     microbuild :usb                 # build/micros.img: what goes on a USB stick to start a real machine (see "On a real machine")
     microbuild test :usbtest        # QEMU started from such an image, as a machine would be
     microbuild test :keyboardtest   # a USB keyboard, typed on, pulled out and put in again, behind hubs
+    microbuild test :screentest     # the terminals on the screen, typed at, and read from pictures of it
     microbuild test :vfiotest       # devices driven by programs: QEMU's teaching device and four others
     microbuild test -j 1            # those four, one after another
     MICROC=../microc MICROBUILD=../microbuild microbuild test //tests:tools   # as root: mcc, microbuild and git at work here, against Linux
@@ -69,8 +70,11 @@ real machine" is how to try, and what it will and will not do to the machine.
 - **Locks on files:** `flock`, and `fcntl`'s on parts of a file, by process and by open file (`F_OFD_SETLK`), with waiting, `EDEADLK`, and
   what Linux takes away when a file is closed.
 - **Keyboards:** on any xHCI controller, directly or behind hubs, put in and pulled out at any time; the layout is the American one. What is
-  typed goes to the terminal, as what comes over the serial port does. Without a serial port the screen is that terminal: with a cursor, its real size,
-  and what programs that edit a line or draw a screen need of a VT100, in one colour. The first key ends `pager=`.
+  typed goes to the terminal that is seen: the console, as what comes over the serial port does, or one of those below. The first key ends `pager=`.
+- **Terminals on the screen:** `/dev/tty1` to `tty11`, as on Linux (`kernel/tty.c`, `kernel/fbcon.c`), each with what is on it: Alt and F1 to F11 show one, Alt and F12 the console with
+  what the kernel says. The first program that writes to one of them turns the screen to it. They understand what Linux's do (`TERM=linux`): sixteen colours, regions that
+  scroll, UTF-8, as far as the font has it (ASCII, lines and blocks; other letters without their accents). A program can ask which is seen and choose another (`VT_ACTIVATE`), but not draw on the
+  screen itself, load a font or a layout of the keys, or have a say in the turning (`VT_PROCESS`), so no graphical desktop.
 - **NVMe:** every namespace of every controller; reads and writes by interrupt, any number of blocks, a large
   request as many commands at once. Each processor has a queue of its own, where the drive has enough. A command
   that is never answered fails after half a minute, a lost interrupt costs a second, and the drives are told before the power goes.
@@ -227,9 +231,9 @@ securebits; files have owners, on volumes too (`tools/mfs.py put --owners` keeps
 their owner. What is missing: attributes of files with names (so also capabilities of programs), access lists, namespaces other than of mounts.
 
 **Ubuntu itself starts, too:** with a whole Ubuntu 24.04 on a volume, and `root=LABEL=ubuntu init=/sbin/init` on the command line, its own systemd takes over: journald, udevd, resolved, logind, D-Bus,
-rsyslog and cron run, no unit fails, and one can log in on the serial console. udev finds the disks (`/dev/disk/by-id`) and names the card (`enp0s4`), systemd-networkd gets it an address by DHCP and tells
+rsyslog and cron run, no unit fails, and one can log in on the screen, where Alt and F2 have a second login, and on the serial console. udev finds the disks (`/dev/disk/by-id`) and names the card (`enp0s4`), systemd-networkd gets it an address by DHCP and tells
 resolved whom to ask for names, and `ssh` gets in. In QEMU without KVM that takes 4 to 5 s, and `systemctl poweroff` stops all of it in order. The volume can be
-one of ours (`tools/mfs.py`) or an ext4. Not there yet: a login on the screen.
+one of ours (`tools/mfs.py`) or an ext4.
 
 `bench` (`tests/glibc/bench.c`, in the initrd) says what the kernel's everyday work costs, and runs on Linux as well. Under the same QEMU without KVM, against
 Linux 6.8, mapping and touching memory, `mprotect`, threads, files, exec and loopback TCP take a tenth to a half of its time, a wake across a pipe
@@ -413,7 +417,7 @@ requeue is written and not tested: the C library the tests are linked against do
     user/gpu.c           which GPU is there; include/vfio.h: how a program opens a device; tests/glibc/vfio.c, tests/vfio.sh: devices to try that on
     user/vol.c           volumes from within, for people; tests/glibc/mount.c: what they are put through
     kernel/locks.c       locks on files
-    kernel/xhci.c        the USB controller; usb.c: hubs and keyboards; tests/keyboard.py types on one
+    kernel/xhci.c        the USB controller; usb.c: hubs and keyboards; tests/keyboard.py types on one; tests/screens.py, screen.py, tests/glibc/screen.c: what is on the screen
     kernel/epoll.c       epoll and eventfd; tty.c: the terminal
     kernel/test.c        the self tests; tests/run.sh runs them; tools/mkdisk.py makes their disk
     tools/mfs.py         volumes from Linux; tests/crash.py: the power cuts (tests/glibc/crash.c is what is interrupted); tests/ext4.sh, ext4.py: ext4, by Linux's tools

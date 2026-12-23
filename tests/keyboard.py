@@ -9,11 +9,11 @@ LIMIT = float(os.environ.get("TEST_TIMEOUT", "120"))
 
 
 class Machine:
-    def __init__(self, name, devices, words=""):
+    def __init__(self, name, devices, words="init=keys exit"):
         self.name, self.dir, self.log = name, tempfile.mkdtemp(prefix="keyboard."), b""
         vol, mon = os.path.join(self.dir, "vol.img"), os.path.join(self.dir, "monitor")
         subprocess.run([sys.executable, os.path.join(tools, "mfs.py"), "image", vol, "64"], check=True, stdout=subprocess.DEVNULL)
-        args = ["sh", os.path.join(tools, "qemu.sh"), os.path.join(build, "esp"), self.dir, vol, "-fw_cfg", "name=opt/micros/cmdline,string=init=keys exit " + words,
+        args = ["sh", os.path.join(tools, "qemu.sh"), os.path.join(build, "esp"), self.dir, vol, "-fw_cfg", "name=opt/micros/cmdline,string=" + words,
                 "-monitor", "unix:%s,server,nowait" % mon]
         for d in devices: args += ["-device", d]
         self.end = time.time() + LIMIT
@@ -135,10 +135,10 @@ machines = [("msix", b"MSI-X", "qemu-xhci"), ("msi", b"MSI", "nec-usb-xhci,slots
 bad = []
 
 
-def one(name, kind, controller):
+def one(name, kind, controller, play=play, words="init=keys exit"):
     m = None
     try:
-        m = Machine(name, [controller + ",id=x", "usb-kbd,bus=x.0,port=1,id=k"])
+        m = Machine(name, [controller + ",id=x", "usb-kbd,bus=x.0,port=1,id=k"], words)
         m.kind, m.shot = kind, os.environ.get("SHOT") and os.path.join(os.environ["SHOT"], name + ".ppm")
         play(m)
         print("keyboard: %s: ok" % name)
@@ -153,8 +153,9 @@ def one(name, kind, controller):
         os.rmdir(m.dir)
 
 
-todo = [threading.Thread(target=one, args=a) for a in machines]
-for t in todo: t.start()
-for t in todo: t.join()
-print("FAIL (the logs: %s/keyboard-*.log)" % build if bad else "PASS")
-sys.exit(bool(bad))
+if __name__ == "__main__":
+    todo = [threading.Thread(target=one, args=a) for a in machines]
+    for t in todo: t.start()
+    for t in todo: t.join()
+    print("FAIL (the logs: %s/keyboard-*.log)" % build if bad else "PASS")
+    sys.exit(bool(bad))

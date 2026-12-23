@@ -2,7 +2,7 @@
 # little assembly. clang and lld build them, or with MCC=path/to/mcc our own compiler (then all of it is in build/mcc).
 #   microbuild               build/esp/EFI/BOOT/BOOTX64.EFI: the loader with the kernel inside, the one file a machine boots
 #   SELF=1 microbuild        with mcc and nothing else: micros on micros (needs sh, tar, cp, grep, readelf besides)
-#   microbuild test          the tests that need no more than QEMU: :selftest, :usbtest, :keyboardtest, :vfiotest, :crashtest; :ext4test and :crashtest4, which want e2fsprogs; and tests/BUILD has others
+#   microbuild test          the tests that need no more than QEMU: :selftest, :usbtest, :keyboardtest, :screentest, :vfiotest, :crashtest; :ext4test and :crashtest4, which want e2fsprogs; and tests/BUILD has others
 #   microbuild :usb          build/micros.img, to be written to a USB stick whole (dd of=/dev/sdX bs=1M)
 #   sh tools/run.sh WORDS    builds it and boots it in QEMU, with WORDS for the kernel's command line
 SELF = env("SELF", "")
@@ -125,13 +125,15 @@ gen(
 MACHINE = {"OVMF": env("OVMF", "/usr/share/OVMF"), "SMP": env("SMP", "4"), "MEM": env("MEM", "2G"), "CPU": env("CPU", "max"),
            "TEST_TIMEOUT": env("TEST_TIMEOUT", "300"), "TEST_CMDLINE": env("TEST_CMDLINE", "")}
 B = "build/mcc" if MCC else "build"
-HELP = glob(["tests/*", "tests/root/**", "tools/*"], exclude = ["tests/BUILD"])
+HELP = ["kernel/fbcon.c"] + glob(["tests/*", "tests/root/**", "tools/*"], exclude = ["tests/BUILD"])
 # the kernel's self tests, a restart that has to find the files again, a deliberate fault
 test(name = "selftest", cmd = ["sh", "tests/run.sh", B + "/esp", B], data = [":image"] + HELP, env = MACHINE, cache = False)
 # a start from such a stick, as a machine would, beside a disk of somebody else's
 test(name = "usbtest", cmd = ["sh", "tests/usb.sh", B], data = [":image"] + HELP, env = MACHINE, cache = False)
 # a USB keyboard, directly and behind hubs, on three kinds of controller
 test(name = "keyboardtest", cmd = ["python3", "tests/keyboard.py", B], data = [":image"] + HELP, env = MACHINE, cache = False)
+# the terminals on the screen: typed at, and read from pictures of it
+test(name = "screentest", cmd = ["python3", "tests/screens.py", B], data = [":image"] + HELP, env = MACHINE, cache = False)
 # devices for programs: QEMU's teaching device and others, driven by tests/glibc/vfio.c
 test(name = "vfiotest", cmd = ["sh", "tests/vfio.sh", B], data = [":image"] + HELP, env = MACHINE, cache = False)
 # the power goes, hundreds of times, while a volume is written to

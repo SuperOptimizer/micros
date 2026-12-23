@@ -386,7 +386,7 @@ static void flush_user_here(void *arg)
     URange *r = arg;
     if (this_cpu()->user_root != r->root) return;
     Thread *t = this_thread();
-    if (!t || !t->proc || t->proc->space->root != r->root) return user_root_set(0); /* loaded still, but not in use: nor is it to be told the next time */
+    if (!t || !t->proc || !t->proc->space /* it is only being started, by a thread of the kernel's */ || t->proc->space->root != r->root) return user_root_set(0); /* loaded still, but not in use: nor is it to be told the next time */
     if (r->len > FLUSH_PAGES * PAGE)
         wrcr3(rdcr3());
     else

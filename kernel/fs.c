@@ -659,6 +659,17 @@ static long mounts_read(File *f, uint64_t buf, uint64_t n, uint64_t off)
     if (!off && proc_with(f->node->pid, view_events, &now)) f->priv = (void *)(uint64_t)now;
     return made_read(f, buf, n, off);
 }
+static uint32_t vt_poll(File *f, uint32_t *stamp) /* /sys/class/tty/tty0/active: the same, when another terminal is seen */
+{
+    vt_active(stamp), stamp[1] = 0;
+    return POLLIN | ((uint32_t)(uint64_t)f->priv != stamp[0] ? POLLERR | POLLPRI : 0);
+}
+static long vt_read(File *f, uint64_t buf, uint64_t n, uint64_t off)
+{
+    uint32_t now;
+    if (!off) vt_active(&now), f->priv = (void *)(uint64_t)now;
+    return made_read(f, buf, n, off);
+}
 static long dir_read(File *, uint64_t, uint64_t, uint64_t) { return -EISDIR; }
 static long null_read(File *, uint64_t, uint64_t, uint64_t) { return 0; }
 static long null_write(File *, uint64_t, uint64_t n, uint64_t) { return (long)n; }
@@ -682,7 +693,7 @@ static long pci_read(File *f, uint64_t buf, uint64_t n, uint64_t off) { return s
 static const FileOps pci_ops = {.seek = true, .read = pci_read};
 static const FileOps reg_ops = {.seek = true, .read = reg_read, .write = reg_write}, dir_ops = {.seek = true, .read = dir_read}, made_ops = {.seek = true, .read = made_read, .write = made_write}, path_ops = {0}, pagemap_ops = {.seek = true, .read = pagemap_read},
                      null_ops = {.read = null_read, .write = null_write}, zero_ops = {.read = zero_read, .write = null_write}, full_ops = {.read = zero_read, .write = full_write},
-                     random_ops = {.read = random_read, .write = null_write}, ns_ops = {0}, mounts_ops = {.seek = true, .read = mounts_read, .write = made_write, .poll = mounts_poll};
+                     random_ops = {.read = random_read, .write = null_write}, ns_ops = {0}, mounts_ops = {.seek = true, .read = mounts_read, .write = made_write, .poll = mounts_poll}, vt_ops = {.seek = true, .read = vt_read, .write = made_write, .poll = vt_poll};
 static const struct {
     const char *name;
     uint16_t rdev; /* major << 8 | minor, Linux's numbers */
@@ -1066,11 +1077,11 @@ static long open_place(Proc *p, Place at /* the references are taken */, uint64_
 {
     uint32_t acc = flags & O_ACCMODE;
     Node *n = at.n;
-    const FileOps *ops = TYPE(n) == S_IFREG ? (n->made == NS_FILE ? &ns_ops : n->made == PID_PAGEMAP ? &pagemap_ops : n->made == SYS_BAR ? &vfio_bar_ops : n->made == PROC_KMSG ? &kmsg_text_ops : n->made == SYS_PCI ? &pci_ops : n->made == PID_MOUNTS || n->made == PID_MOUNTINFO || n->made == PROC_SWAPS ? &mounts_ops : n->made ? &made_ops : &reg_ops) : TYPE(n) == S_IFDIR ? &dir_ops : TYPE(n) == S_IFIFO ? &pipe_ops : TYPE(n) == S_IFBLK ? &blk_ops : nullptr;
+    const FileOps *ops = TYPE(n) == S_IFREG ? (n->made == NS_FILE ? &ns_ops : n->made == PID_PAGEMAP ? &pagemap_ops : n->made == SYS_BAR ? &vfio_bar_ops : n->made == PROC_KMSG ? &kmsg_text_ops : n->made == SYS_PCI ? &pci_ops : n->made == SYS_VT ? &vt_ops : n->made == PID_MOUNTS || n->made == PID_MOUNTINFO || n->made == PROC_SWAPS ? &mounts_ops : n->made ? &made_ops : &reg_ops) : TYPE(n) == S_IFDIR ? &dir_ops : TYPE(n) == S_IFIFO ? &pipe_ops : TYPE(n) == S_IFBLK ? &blk_ops : nullptr;
     for (unsigned i = 0; TYPE(n) == S_IFCHR && i < countof(devs); i++)
         if (devs[i].rdev == n->rdev) ops = devs[i].ops;
     if (TYPE(n) == S_IFCHR && n->rdev >> 8 == VFIO_GROUP_MAJOR) ops = &vfio_group_ops;
-    if (TYPE(n) == S_IFCHR && (n->rdev >> 8 & 0xfff) == PTS_MAJOR) ops = &tty_ops;
+    if (TYPE(n) == S_IFCHR && ((n->rdev >> 8 & 0xfff) == PTS_MAJOR || (n->rdev >> 8 == 4 && n->rdev < TTYS0))) ops = &tty_ops;
     if (flags & O_PATH) ops = &path_ops, flags &= O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, acc = 0; /* only the place, to start from or to ask about */
     long r = TYPE(n) == S_IFLNK && ops != &path_ops ? -ELOOP : (flags & O_DIRECTORY) && TYPE(n) != S_IFDIR ? -ENOTDIR : TYPE(n) == S_IFDIR && (acc || (flags & O_CREAT)) ? -EISDIR : TYPE(n) == S_IFSOCK && !ops ? -ENXIO : !ops ? -ENODEV : 0;
     if (!r && !new && ops != &path_ops) r = node_may(n, (acc == O_RDONLY ? 4 : acc == O_WRONLY ? 2 : 6) | (flags & O_TRUNC ? 2 : 0));
@@ -2164,6 +2175,12 @@ static void dev_each(void (*f)(const char *name, uint64_t rdev))
 {
     for (unsigned i = 0; i < countof(devs); i++)
         if (devs[i].rdev != VFIO_RDEV && (devs[i].rdev != TTYS0 || uart_present())) f(devs[i].name, devs[i].rdev);
+    char name[8];
+    for (int i = 0; fbcon_rows() && i <= TTYS; i++) ksnprintf(name, sizeof name, "tty%d", i), f(name, 0x400 | (uint64_t)i);
+}
+static void screen_node(const char *name, uint64_t rdev)
+{
+    if (rdev >> 8 == 4 && rdev < TTYS0) make(dev_root, name, S_IFCHR | 0620)->rdev = rdev;
 }
 static void disk_node(Blk *b, uint64_t rdev, void *) { fs_disk(b, rdev, false); }
 void fs_init(void)
@@ -2204,6 +2221,7 @@ void fs_init(void)
     cgroup_init();
     for (unsigned i = 0; i < countof(devs); i++)
         if (devs[i].rdev != VFIO_RDEV && (devs[i].rdev != TTYS0 || uart_present())) make(dev, devs[i].name, S_IFCHR | (devs[i].ops == &kmsg_ops ? 0644 : 0666))->rdev = devs[i].rdev;
+    dev_each(screen_node);
     if (blks) parts_find();
     parts_each(disk_node, nullptr);
     make(root, "tmp", S_IFDIR | 01777), make(root, "run", S_IFDIR | 0755);

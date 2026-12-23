@@ -320,7 +320,7 @@ char *proc_text(const Node *n, size_t *len) /* the caller's to free; null: no me
     case PID_OOM: say(&x, "%d\n", i.adj); break;
     case PID_LOGINUID: say(&x, "%u", i.loginuid); break;
     case NET_TCP: case NET_UDP: case NET_UNIX: case NET_DEV: case NET_ROUTE: case NET_ARP: case NET_SOCKSTAT: net_text(&x, n->made); break;
-    case SYS_TEXT: case SYS_UEVENT: case SYS_NET: case SYS_SEQNUM: sys_text(&x, n); break;
+    case SYS_TEXT: case SYS_UEVENT: case SYS_NET: case SYS_SEQNUM: case SYS_VT: sys_text(&x, n); break;
     default: cgroup_text(&x, n);
     }
     if (x.bad) return kfree(x.t), nullptr;

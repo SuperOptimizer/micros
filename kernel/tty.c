@@ -1,5 +1,6 @@
 /* Terminals. The console: output goes to the serial port and the screen, and input is whatever is typed at that port or a keyboard, or
-   sent to the network console. And pseudo-terminals: a program (a terminal window, sshd, script) opens /dev/ptmx, and has at that file what a
+   sent to the network console. Virtual terminals, where there is a screen: /dev/tty1 and on, each with a screen of its own (fbcon.c), of which the keys
+   Alt and F1 and on choose the one that is seen and typed at; Alt and F12 have the console again. And pseudo-terminals: a program (a terminal window, sshd, script) opens /dev/ptmx, and has at that file what a
    person has at a terminal: it reads what is written to /dev/pts/N, and what it writes is typed there. Both do what programs expect of a
    Unix terminal: by default a line at a time, echoed, with keys to erase and to end a file; or key by key when a program (an editor,
    a shell with line editing) turns that off through termios. A session has at most one terminal and a terminal one session; the keys ^C, ^\ and ^Z
@@ -11,7 +12,8 @@ enum { ISTRIP = 0x20, INLCR = 0x40, IGNCR = 0x80, ICRNL = 0x100, IXON = 0x400, I
        ISIG = 1, ICANON = 2, ECHO = 8, ECHOE = 0x10, ECHOK = 0x20, ECHONL = 0x40, NOFLSH = 0x80, TOSTOP = 0x100, ECHOCTL = 0x200, ECHOKE = 0x800, IEXTEN = 0x8000, /* lflag */
        VINTR = 0, VQUIT = 1, VERASE = 2, VKILL = 3, VEOF = 4, VTIME = 5, VMIN = 6, VSTART = 8, VSTOP = 9, VSUSP = 10, VEOL = 11, VWERASE = 14, VLNEXT = 15, VEOL2 = 16,
        O_NONBLOCK = 0x800, O_NOCTTY = 0x100, SIGHUP = 1, SIGCONT = 18, SIGTTIN = 21, SIGTTOU = 22, SIGWINCH = 28,
-       OUT = 16384 /* bytes on their way to a master */, ORDER = 2, END = 0x100 /* in `buf`: here a file or a line without \n ends */, NPTS = 1024 };
+       OUT = 16384 /* bytes on their way to a master */, ORDER = 2, END = 0x100 /* in `buf`: here a file or a line without \n ends */, NPTS = 1024,
+       NVT = TTYS };
 typedef struct {
     uint32_t iflag, oflag, cflag, lflag;
     uint8_t line, cc[19];
@@ -19,7 +21,9 @@ typedef struct {
 } Termios;
 struct Tty {
     atomic_int refs;
-    int index; /* /dev/pts/N; -1: the console */
+    int index; /* /dev/pts/N; -1: the console; -1 - N: /dev/ttyN */
+    Screen *screen; /* that one's, once somebody has opened or looked at it */
+    uint32_t gen; /* it was hung up so many times: a file from before that is dead */
     Spin lock;
     WaitQ wait, room; /* for something to read; for room to write in, at either end */
     Termios t;
@@ -43,6 +47,12 @@ struct Tty {
 #define PLAIN {.iflag = ICRNL | IXON, .oflag = OPOST | ONLCR, .cflag = 0xbf /* 8 bits, 38400 */, .lflag = ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN, \
                .cc = {3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0}, .ispeed = 38400, .ospeed = 38400}
 static Tty console = {.refs = 1, .index = -1, .t = PLAIN, .winsz = {24, 80}};
+static Tty vts[NVT + 1]; /* from 1 */
+static atomic_int front; /* which of them is seen; 0: the console */
+static bool chosen; /* by a person, or a program that asked for it */
+static atomic_uint turns; /* so many times */
+static WaitQ turned;
+static Spin turn_lock;
 static Spin ptys_lock;
 static Tty *ptys[NPTS];
 
@@ -59,11 +69,27 @@ void tty_put(Tty *y)
     spin_unlock(&ptys_lock, f);
     page_free(V2P(y->out), ORDER), kfree(y);
 }
+static bool is_vt(const Tty *y) { return y->index < -1; }
+static bool dead(const File *f, const Tty *y) { return y->hung || (is_vt(y) && (uint32_t)f->off != y->gen); } /* (f->off: `gen` when it was opened) */
 static uint32_t oroom(const Tty *y) { return y->hung ? 0 : OUT - y->no; }
+static void ready(Tty *y, uint16_t v)
+{
+    if (y->n < countof(y->buf)) y->buf[(y->head + y->n++) % countof(y->buf)] = v;
+}
+static void told(Tty *y)
+{
+    y->came++;
+    wq_wake(&y->wait, ALL), poll_notify();
+}
 static void out(Tty *y, const char *s, size_t n) /* lock held; to the console, or as much as there is room for */
 {
     if (y->index < 0) {
-        console_write(s, n);
+        char t[32];
+        size_t c = 0;
+        if (!is_vt(y)) console_write(s, n);
+        else if (y->screen) screen_write(y->screen, s, n), c = screen_said(y->screen, t, sizeof t);
+        for (size_t i = 0; i < c; i++) ready(y, (uint8_t)t[i]);
+        if (c) told(y);
         return;
     }
     for (; n && oroom(y); n--) y->out[(y->ohead + y->no++) % OUT] = *s++;
@@ -73,8 +99,8 @@ static void out(Tty *y, const char *s, size_t n) /* lock held; to the console, o
 static size_t cooked(Tty *y, const char *s, size_t n) /* the same with what the terminal makes of it: how much of it there was room for */
 {
     size_t i = 0;
-    if (y->index < 0 || !(y->t.oflag & OPOST)) { /* (the console makes \r\n by itself) */
-        i = y->index < 0 ? n : MIN(n, oroom(y));
+    if (y == &console || !(y->t.oflag & OPOST)) { /* (the console makes \r\n by itself) */
+        i = y == &console ? n : MIN(n, oroom(y));
         out(y, s, i);
         return i;
     }
@@ -98,15 +124,6 @@ static void echo(Tty *y, char c)
     if (!(y->t.lflag & ECHO) && !(c == '\n' && (y->t.lflag & ECHONL) && (y->t.lflag & ICANON))) return;
     if (ctl && (y->t.lflag & ECHOCTL)) out(y, (char[]){'^', (char)(c ^ 64)}, 2);
     else cooked(y, &c, 1);
-}
-static void ready(Tty *y, uint16_t v)
-{
-    if (y->n < countof(y->buf)) y->buf[(y->head + y->n++) % countof(y->buf)] = v;
-}
-static void told(Tty *y)
-{
-    y->came++;
-    wq_wake(&y->wait, ALL), poll_notify();
 }
 static void line_done(Tty *y) /* what is typed is there to be read */
 {
@@ -200,12 +217,118 @@ static int key(Tty *y, char c)
     }
     return 0;
 }
-void tty_input(char c) /* from the serial port's interrupt, a keyboard's, or the network console's */
+static void typed(Tty *y, const char *s, size_t n)
 {
-    uint64_t f = spin_lock(&console.lock);
-    int sig = key(&console, c), pgrp = console.pgrp;
-    spin_unlock(&console.lock, f);
-    if (sig && pgrp) proc_kill(nullptr, -pgrp, 0, sig);
+    for (; n--; s++) {
+        uint64_t f = spin_lock(&y->lock);
+        int sig = key(y, *s), pgrp = y->pgrp;
+        spin_unlock(&y->lock, f);
+        if (sig && pgrp) proc_kill(nullptr, -pgrp, 0, sig);
+    }
+}
+void tty_input(char c) { typed(&console, &c, 1); } /* from the serial port's interrupt, or the network console's */
+void tty_key(const char *s, size_t n) /* what a key of a keyboard stands for */
+{
+    Tty *y = atomic_load(&front) ? &vts[atomic_load(&front)] : &console;
+    char t[8];
+    if (n == 3 && s[0] == 0x1b && s[1] == '[' && s[2] >= 'A' && s[2] <= 'D' && y->screen && screen_arrows(y->screen)) memcpy(t, s, 3), t[1] = 'O', s = t;
+    typed(y, s, n);
+}
+
+/* ---- virtual terminals ---- */
+
+static bool vt_there(int n) /* it has a screen, now at the latest */
+{
+    Tty *y = &vts[n];
+    if (y->screen) return true;
+    Screen *s = screen_new();
+    uint64_t f = spin_lock(&y->lock);
+    if (!y->screen && s) y->screen = s, y->winsz[0] = (uint16_t)fbcon_rows(), y->winsz[1] = (uint16_t)fbcon_cols(); /* (two at once: one is lost) */
+    spin_unlock(&y->lock, f);
+    return y->screen;
+}
+/* Terminal n is seen from now on; 0: the console. Also from a keyboard's interrupt. false: there is none */
+bool vt_turn(int n)
+{
+    if (n < 0 || n > NVT || !fbcon_rows() || (n && !vt_there(n))) return false;
+    uint64_t f = spin_lock(&turn_lock);
+    chosen = true;
+    if (atomic_load(&front) != n) {
+        atomic_store(&front, n), atomic_fetch_add(&turns, 1);
+        screen_show(n ? vts[n].screen : nullptr);
+        wq_wake(&turned, ALL);
+    }
+    spin_unlock(&turn_lock, f);
+    poll_notify();
+    return true;
+}
+static int vt_front(void) { return MAX(atomic_load(&front), 1); } /* as programs are told: the console is not one of them, and before anybody chose it is the first */
+int vt_active(uint32_t *stamp) { return *stamp = atomic_load(&turns), vt_front(); }
+/* Whoever has it open has nothing any more, and it is nobody's: whoever opens it now is alone with it. */
+static void vt_hang(Tty *y)
+{
+    uint64_t f = spin_lock(&y->lock);
+    int pgrp = y->pgrp, sid = y->sid;
+    y->gen++, y->sid = y->pgrp = 0, y->stopped = false, y->t = (Termios)PLAIN;
+    drop_input(y), told(y);
+    spin_unlock(&y->lock, f);
+    if (sid) proc_kill(nullptr, sid, 0, SIGHUP), proc_kill(nullptr, sid, 0, SIGCONT);
+    if (pgrp && pgrp != sid) proc_kill(nullptr, -pgrp, 0, SIGHUP), proc_kill(nullptr, -pgrp, 0, SIGCONT);
+}
+/* What Linux's virtual terminals are asked besides. -ENOTTY: that is not one of these */
+static long vt_ioctl(Tty *y, bool mine, uint64_t cmd, uint64_t arg)
+{
+    enum { TTY_CONFIG = 26 };
+    bool may = mine || can(TTY_CONFIG);
+    int n = 0;
+    switch (cmd) {
+    case 0x4b33: return copy_out(arg, "\2", 1); /* KDGKBTYPE: a PC's */
+    case 0x4b3b: return copy_out(arg, &n, 4);    /* KDGETMODE: text */
+    case 0x4b44: return n = 3, copy_out(arg, &n, 4); /* KDGKBMODE: UTF-8 */
+    case 0x4b31: case 0x4b64: return copy_out(arg, &n, 1); /* KDGETLED, KDGKBLED */
+    case 0x4b3a: return !may ? -EPERM : arg ? -EINVAL : 0;              /* KDSETMODE: there is no way to draw */
+    case 0x4b45: return !may ? -EPERM : arg == 1 || arg == 3 ? 0 : -EINVAL; /* KDSKBMODE: nor to have the keys themselves */
+    case 0x5600: /* VT_OPENQRY */
+        for (n = 1; n <= NVT && vts[n].slaves; n++) {}
+        if (n > NVT) n = -1;
+        return copy_out(arg, &n, 4);
+    case 0x5601: return copy_out(arg, (char[8]){0}, 8); /* VT_GETMODE: nobody is asked before another is seen, */
+    case 0x5602: {                                      /* VT_SETMODE: nor can be */
+        char m[8];
+        return !may ? -EPERM : copy_in(m, arg, 8) ? -EFAULT : m[0] ? -EINVAL : 0;
+    }
+    case 0x5603: { /* VT_GETSTATE */
+        uint16_t s[3] = {(uint16_t)vt_front(), 0, 1};
+        for (n = 1; n <= NVT; n++) s[2] |= (uint16_t)(vts[n].slaves ? 1 << n : 0);
+        return copy_out(arg, s, 6);
+    }
+    case 0x5606: return !may ? -EPERM : !arg || arg > NVT || !vt_turn((int)arg) ? -ENXIO : 0; /* VT_ACTIVATE */
+    case 0x5607: { /* VT_WAITACTIVE */
+        if (!arg || arg > NVT) return -ENXIO;
+        uint64_t f = spin_lock(&turn_lock);
+        while (vt_front() != (int)arg && !n)
+            if (wq_wait(&turned, &turn_lock, 0, ATT_SIG | ATT_KILL) == INTERRUPTED) n = 1;
+        spin_unlock(&turn_lock, f);
+        return n ? -ERESTART : 0;
+    }
+    case 0x5608: /* VT_DISALLOCATE: what is on it goes; its memory is kept for the next */
+        if (arg > NVT) return -ENXIO;
+        for (n = arg ? (int)arg : 1; n <= (arg ? (int)arg : NVT); n++) {
+            uint64_t f = spin_lock(&vts[n].lock);
+            bool busy = vts[n].slaves || vt_front() == n;
+            if (!busy && vts[n].screen) screen_write(vts[n].screen, "\33c", 2);
+            spin_unlock(&vts[n].lock, f);
+            if (busy && arg) return -EBUSY;
+        }
+        return 0;
+    case 0x541c: { /* TIOCLINUX */
+        uint8_t what;
+        if (copy_in(&what, arg, 1)) return -EFAULT;
+        return what == 12 ? vt_front() - 1 : what == 6 ? copy_out(arg, &n, 1) : -EINVAL;
+    }
+    case 0x5437: return !can(CAP_SYS_ADMIN) ? -EPERM : (vt_hang(y), 0); /* TIOCVHANGUP */
+    }
+    return -ENOTTY;
 }
 
 /* ---- sessions ---- */
@@ -218,6 +341,7 @@ static Tty *own_tty(Proc *p) /* its controlling terminal, with a reference; or n
     return y;
 }
 Tty *tty_inherit(Proc *p) { return own_tty(p); }
+static unsigned number_of(const Tty *y) { return is_vt(y) ? 0x400 | (unsigned)(-1 - y->index) : y->index < 0 ? 0x501 : (unsigned)DEV(PTS_MAJOR, (unsigned)y->index); }
 static void own(Proc *p, Tty *y) /* y is p's session's from now on; or, null, nothing is p's */
 {
     if (y) {
@@ -239,8 +363,10 @@ void tty_leave(Proc *p, bool end) /* p has begun a session of its own; or it end
         uint64_t f = spin_lock(&y->lock);
         int pgrp = y->sid == p->sid ? y->pgrp : 0;
         if (y->sid == p->sid) y->sid = 0, y->pgrp = 0;
+        bool vt = y->sid == 0 && pgrp && is_vt(y);
         spin_unlock(&y->lock, f);
-        if (pgrp && y->index >= 0) proc_kill(nullptr, -pgrp, 0, SIGHUP), proc_kill(nullptr, -pgrp, 0, SIGCONT);
+        if (vt) vt_hang(y); /* (and nobody stays who could read what the next one types) */
+        if (pgrp && y->index != -1) proc_kill(nullptr, -pgrp, 0, SIGHUP), proc_kill(nullptr, -pgrp, 0, SIGCONT);
     }
     tty_put(y);
     own(p, nullptr);
@@ -248,7 +374,7 @@ void tty_leave(Proc *p, bool end) /* p has begun a session of its own; or it end
 void tty_info(Proc *p, int *dev, int *pgrp) /* p->sig held */
 {
     Tty *y = p->tty && p->tty->sid == p->sid ? p->tty : nullptr;
-    *dev = !y ? 0 : y->index < 0 ? 0x501 : (int)DEV(PTS_MAJOR, (unsigned)y->index);
+    *dev = !y ? 0 : (int)number_of(y);
     *pgrp = y ? y->pgrp : -1;
 }
 /* What a process of a background group gets for touching its terminal: 0, nothing; or an error, and the group perhaps the signal. */
@@ -281,7 +407,7 @@ static long tty_read(File *f, uint64_t buf, uint64_t n, uint64_t)
     uint32_t min = lines ? 1 : y->t.cc[VMIN], tenths = lines ? 0 : y->t.cc[VTIME], seen = y->n;
     if (!min && tenths) until = now_ns() + tenths * 100000000ull; /* the clock runs from the start; or from the first key */
     min = (uint32_t)MIN(min, n);
-    while (y->n < MAX(min, 1u) && !y->hung) {
+    while (y->n < MAX(min, 1u) && !dead(f, y)) {
         if (f->flags & O_NONBLOCK) {
             if (!y->n) r = -EAGAIN;
             break;
@@ -296,7 +422,7 @@ static long tty_read(File *f, uint64_t buf, uint64_t n, uint64_t)
             break;
         }
     }
-    bool stop = r;
+    bool stop = r || (is_vt(y) && dead(f, y));
     while (!stop && done < n && y->n) {
         uint32_t c = 0;
         while (!stop && c < MIN(n - done, sizeof tmp) && y->n) {
@@ -327,25 +453,26 @@ static long tty_write(File *f, uint64_t buf, uint64_t n, uint64_t)
             r = -EFAULT;
             break;
         }
-        if (y->index < 0 && !y->stopped) { /* (the console has a lock of its own, and is slow) */
+        if (y == &console && !y->stopped) { /* (the console has a lock of its own, and is slow) */
             console_write(b, c), done += c;
             continue;
         }
         uint64_t fl = spin_lock(&y->lock);
-        w = y->hung || y->stopped ? 0 : cooked(y, b, c);
-        if (y->hung) r = -EIO;
+        w = dead(f, y) || y->stopped ? 0 : cooked(y, b, c);
+        if (dead(f, y)) r = -EIO;
         else if (!w && (f->flags & O_NONBLOCK)) r = -EAGAIN;
         else if (!w && wq_wait(&y->room, &y->lock, 0, ATT_SIG | ATT_KILL) == INTERRUPTED) r = -ERESTART;
         spin_unlock(&y->lock, fl);
         done += w;
     }
+    if (is_vt(y) && done && !chosen && !atomic_load(&front)) vt_turn(-1 - y->index); /* somebody has something to say to who sits there: the boot is over */
     return done ? (long)done : r;
 }
 static uint32_t tty_poll(File *f, uint32_t *stamp)
 {
     Tty *y = f->priv;
     uint64_t fl = spin_lock(&y->lock);
-    uint32_t m = (y->index < 0 || oroom(y) >= 256 ? POLLOUT : 0) | (y->n ? POLLIN : 0) | (y->hung ? POLLIN | POLLHUP | POLLERR : 0);
+    uint32_t m = (y->index < 0 || oroom(y) >= 256 ? POLLOUT : 0) | (y->n ? POLLIN : 0) | (dead(f, y) ? POLLIN | POLLHUP | POLLERR : 0);
     if (y->stopped) m &= ~(uint32_t)POLLOUT;
     stamp[0] = y->came, stamp[1] = 0;
     spin_unlock(&y->lock, fl);
@@ -450,6 +577,7 @@ static long tty_ioctl(File *file, uint64_t cmd, uint64_t arg)
     Tty *y = file->priv;
     Proc *p = this_thread()->proc;
     bool master = file->ops == &ptm_ops, mine;
+    if (is_vt(y) && dead(file, y)) return -EIO;
     Termios t;
     uint16_t w[4];
     uint64_t f = spin_lock(&p->sig);
@@ -525,8 +653,9 @@ static long tty_ioctl(File *file, uint64_t cmd, uint64_t arg)
         if (copy_in(&v, arg, 4)) return -EFAULT;
         y->packets = v;
         return 0;
-    case 0x80045432: return copy_out(arg, &(uint32_t){y->index < 0 ? 0x501 : (uint32_t)DEV(PTS_MAJOR, (unsigned)y->index)}, 4); /* TIOCGDEV */
+    case 0x80045432: return copy_out(arg, &(uint32_t){number_of(y)}, 4); /* TIOCGDEV */
     }
+    if (is_vt(y)) return vt_ioctl(y, mine, cmd, arg);
     if (!master) return -ENOTTY;
     switch (cmd) {
     case 0x80045430: return copy_out(arg, &y->index, 4); /* TIOCGPTN */
@@ -577,6 +706,10 @@ long tty_open(File *f)
     if (f->ops == &ptm_ops) return ptm_open(f);
     if (rdev == 0x500) y = p ? own_tty(p) : nullptr;
     else if (rdev == 0x501 || rdev == TTYS0) y = tty_ref(&console);
+    else if (rdev >> 8 == 4) { /* tty0: the one that is seen */
+        int n = index ? (int)index : vt_front();
+        y = n <= NVT && vt_there(n) ? tty_ref(&vts[n]) : nullptr;
+    }
     else {
         fl = spin_lock(&ptys_lock), y = index < NPTS ? ptys[index] : nullptr;
         for (int n; y;) { /* one that is just going does not come back */
@@ -588,8 +721,8 @@ long tty_open(File *f)
     }
     if (!y) return -ENXIO;
     fl = spin_lock(&y->lock);
-    y->slaves++, y->gone = false;
-    bool take = p && !(f->flags & O_NOCTTY) && y->index >= 0 && !y->sid && p->sid == p->pid;
+    y->slaves++, y->gone = false, f->off = y->gen;
+    bool take = p && !(f->flags & O_NOCTTY) && y->index != -1 && rdev != 0x400 && !y->sid && p->sid == p->pid;
     spin_unlock(&y->lock, fl);
     f->priv = y;
     if (take) { /* a session without a terminal that opens one that is nobody's has it */
@@ -600,7 +733,18 @@ long tty_open(File *f)
     return 0;
 }
 
-void tty_init(void) { uart_listen(tty_input); }
+long tty_hangup(Proc *p) /* vhangup: the caller's own terminal. (A getty at the serial port opens that anew anyway) */
+{
+    Tty *y = own_tty(p);
+    if (y && is_vt(y)) vt_hang(y);
+    tty_put(y);
+    return 0;
+}
+void tty_init(void)
+{
+    for (int n = 1; n <= NVT; n++) vts[n].refs = 1, vts[n].index = -1 - n, vts[n].t = (Termios)PLAIN, vts[n].t.iflag |= IUTF8;
+    uart_listen(tty_input);
+}
 void tty_screen(void)
 {
     if (!uart_present() && fbcon_rows()) set_size(&console, (uint16_t[4]){(uint16_t)fbcon_rows(), (uint16_t)fbcon_cols()});

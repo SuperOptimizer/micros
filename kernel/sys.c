@@ -657,7 +657,7 @@ static void call(Frame *f)
     case 146: case 147: r = a == 1 || a == 2 ? (nr == 146 ? 99 : 1) : a <= 5 ? 0 : -EINVAL; break; /* sched_get_priority_max, _min */
     case 103: r = sys_syslog((int)a, b, (int)c); break;
     case 157: r = proc_prctl(p, a, b, c, d, arg[4]); break;
-    case 153: r = 0; break;                                                    /* vhangup: getty then opens it anew anyway */
+    case 153: r = can(26) ? tty_hangup(p) : -EPERM; break;                     /* vhangup */
     case 170: case 171: r = sys_setname(nr == 171, a, b); break; /* sethostname, setdomainname */
     case 247: r = proc_waitid(p, (int)a, (int)b, c, d, arg[4]); break;         /* waitid */
     case 251: case 252: r = 0; break;                                          /* ioprio_set, ioprio_get: none */

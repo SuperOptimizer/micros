@@ -395,6 +395,7 @@ void sys_text(Text *x, const Node *n)
     NetIf i;
     Dev *d;
     if (n->made == SYS_TEXT) say(x, "%s", n->link ? n->link : "");
+    else if (n->made == SYS_VT) say(x, "tty%d\n", vt_active(&(uint32_t){0}));
     else if (n->made == SYS_SEQNUM) say(x, "%lu\n", atomic_load(&seqnum));
     else if (n->made == SYS_UEVENT) {
         mutex_lock(&listed);
@@ -460,8 +461,12 @@ static void sys_small(const char *name, uint64_t rdev)
     char path[WHERE];
     unsigned major = (unsigned)(rdev >> 8);
     const char *sub = major == 1 ? "mem" : major == 4 || major == 5 ? "tty" : "misc";
-    ksnprintf(path, sizeof path, major == 4 ? "/devices/platform/serial8250/%s/%s" : "/devices/virtual/%s/%s", sub, name);
+    ksnprintf(path, sizeof path, major == 4 && rdev >= TTYS0 ? "/devices/platform/serial8250/%s/%s" : "/devices/virtual/%s/%s", sub, name);
     Node *d = device(path, sub, rdev, false, "%s", major == 1 && strcmp(name, "kmsg") ? "DEVMODE=0666\n" : !strcmp(name, "tty") || !strcmp(name, "ptmx") ? "DEVMODE=0666\n" : "");
-    if (rdev == 0x501) text(d, "active", uart_present() ? "ttyS0\n" : "\n");
-    if (major == 4) textf(d, "type", "4\n");
+    if (rdev == 0x501) text(d, "active", uart_present() ? fbcon_rows() ? "tty0 ttyS0\n" : "ttyS0\n" : fbcon_rows() ? "tty0\n" : "\n");
+    if (rdev == 0x400) {
+        Node *n = put(d, "active", S_IFREG | 0444);
+        if (n) n->made = SYS_VT, n->size = PAGE;
+    }
+    if (rdev == TTYS0) textf(d, "type", "4\n");
 }
