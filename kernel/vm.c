@@ -206,6 +206,16 @@ static void let_go(uint64_t e, unsigned order) /* what an entry that is no more 
     }
     spin_unlock(&holders_lock, f);
 }
+void page_put(uint64_t pa) { let_go(pa | PTE_COMMON, 0); }
+int uvm_common_map(uint64_t root, uint64_t va, uint64_t pa, uint64_t flags)
+{
+    if (pmm_free_bytes() < RESERVE || !hold(pa, 0)) return -1;
+    uint64_t f = spin_lock(&lock), *d = entry(P2V(root), va, 0, true);
+    if (d) *d = pa | flags | PTE_P | PTE_COMMON;
+    spin_unlock(&lock, f);
+    if (!d) page_put(pa);
+    return d ? 0 : -1;
+}
 uint64_t uvm_common(uint64_t root, uint64_t va)
 {
     int level;

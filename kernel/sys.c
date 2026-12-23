@@ -87,8 +87,8 @@ static uint64_t prot_flags(uint64_t prot) /* PROT_READ 1, WRITE 2, EXEC 4; none:
 {
     return (prot & 7 ? PTE_U : 0) | (prot & 2 ? PTE_W : 0) | (prot & 4 ? 0 : PTE_NX);
 }
-/* A file can be mapped privately, or shared if it will only be read: either way the mapping is the file's contents
-   copied, now, into memory of the process's own. What is written to such memory never reaches the file. Memory without a
+/* A file in memory can be mapped shared: that is the file itself (fs.c). Any file can be mapped privately, and one on a disk shared if it will only
+   be read: then the mapping is the file's contents copied, now, into memory of the process's own. What is written to such memory never reaches the file. Memory without a
    file can be shared, with the children that a process makes: it is there from the start, whatever may be done with it at first. */
 static void give_back(Space *s, uint64_t addr, uint64_t len) /* memory, but not from under a disk that is writing to it (cache.c) */
 {
@@ -104,6 +104,7 @@ static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64
     File *file = nullptr;
     DevMap *dm = nullptr;
     uint64_t pa = 0;
+    bool shares = false;
     if (!len || len > USER_END || (addr & (PAGE - 1))) return -EINVAL;
     len = UP(len, PAGE);
     if (!(flags & ANON)) {
@@ -113,14 +114,19 @@ static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64
             long e = (flags & 3) != SHARED || (prot & 4) || !(prot & 3) ? -EINVAL : file->ops->map(file, off, len, prot & 2, &pa);
             if (!e && !(dm = kmalloc(sizeof *dm))) e = -ENOMEM;
             if (e) return file_put(file), e;
-        } else if (!file->ops->seek || !file->ops->write || ((flags & 3) == SHARED && (prot & 2))) {
+        } else if ((flags & SHARED) && (prot & 2) && (file->flags & 3) != 2) {
+            file_put(file);
+            return -EACCES;
+        } else if ((flags & SHARED) && node_shares(file, prot & 2)) {
+            shares = true;
+        } else if (!file->ops->seek || !file->ops->write || ((flags & SHARED) && (prot & 2))) {
             file_put(file);
             return -ENODEV;
         }
     }
     long r = 0;
     uint64_t common = (flags & (ANON | SHARED)) == (ANON | SHARED) ? PTE_COMMON : 0;
-    bool mem = !dm && (file || common || (prot & 7));
+    bool mem = !dm && !shares && (file || common || (prot & 7));
     mutex_lock(&s->lock);
     if (mem && len > pmm_free_bytes())
         r = -ENOMEM;
@@ -143,6 +149,7 @@ static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64
         if (uvm_device(s->root, addr, pa, len, prot_flags(prot) | (dm->f->ops->combine ? PTE_WC : PTE_UC))) give_back(s, addr, len), vma_remove(s, addr, addr + len), r = -ENOMEM;
     } else
         kfree(dm);
+    if (!r && shares && (r = node_map(file, s->root, addr, len, off, prot_flags(prot)))) give_back(s, addr, len), vma_remove(s, addr, addr + len);
     if (!r && mem) {
         if (uvm_alloc(s->root, addr, len, prot_flags(file ? prot | 3 : prot) | common) || (file && file->ops->read(file, addr, len, off) < 0)) {
             give_back(s, addr, len);
@@ -243,6 +250,22 @@ static long sys_mremap(Space *s, uint64_t addr, uint64_t old, uint64_t len, uint
 out:
     mutex_unlock(&s->lock);
     return r;
+}
+static long sys_mincore(Space *s, uint64_t addr, uint64_t len, uint64_t uvec) /* which pages are there: all that can be touched */
+{
+    if (addr & (PAGE - 1)) return -EINVAL;
+    if (!urange(addr, len)) return -ENOMEM;
+    for (uint64_t va = addr, end = UP(addr + len, PAGE); va < end; va += PAGE, uvec++) {
+        uint8_t in = uvm_flags(s->root, va) & PTE_U ? 1 : 0;
+        if (!in) {
+            mutex_lock(&s->lock);
+            bool ours = vma_covers(s, va, va + PAGE);
+            mutex_unlock(&s->lock);
+            if (!ours) return -ENOMEM;
+        }
+        if (copy_out(uvec, &in, 1)) return -EFAULT;
+    }
+    return 0;
 }
 static long sys_brk(Space *s, uint64_t addr)
 {
@@ -397,6 +420,7 @@ static void call(Frame *f)
         if ((uint32_t)a == 0xfee1dead && (uint32_t)c == 0x01234567) reboot();
         break;
     case 25: r = sys_mremap(s, a, b, c, d, arg[4]); break;
+    case 27: r = sys_mincore(s, a, b, c); break;
     case 28:                                                                   /* madvise: 4, "don't need", promises zeroes (and a program's code again) */
         r = (a & (PAGE - 1)) || !urange(a, b) ? -EINVAL : 0;
         if (!r && c == 4) uvm_zero(s->root, a, UP(b, PAGE));

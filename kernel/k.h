@@ -202,6 +202,8 @@ uint64_t uvm_resolve(uint64_t root, uint64_t va);
 int uvm_move(uint64_t root, uint64_t from, uint64_t to, uint64_t len); /* pages to addresses where there are none; 0, or -1 and nothing moved */
 uint32_t uvm_pages(uint64_t root, uint64_t va, uint32_t n, bool into, uint64_t *pa); /* where up to n pages from va on are, as far as they are the program's own and it may read them (into: write to them): how many */
 uint64_t uvm_common(uint64_t root, uint64_t va);                        /* where va is, if that is memory shared with other processes; or 0 */
+int uvm_common_map(uint64_t root, uint64_t va, uint64_t pa, uint64_t flags); /* the page at pa, which the caller has, at va, where there is nothing yet: it is shared from now on. 0 or -1 */
+void page_put(uint64_t pa);                                             /* the caller has that page no more: it is free once nobody has it mapped, either */
 uint64_t uvm_flags(uint64_t root, uint64_t va);                         /* what the page at va may be used for, or 0: there is none */
 int uvm_device(uint64_t root, uint64_t va, uint64_t pa, uint64_t len, uint64_t flags); /* a device's memory, where there is nothing yet; 0 or -1 */
 int uvm_share(uint64_t to, uint64_t from); /* an image's pages, mapped in `to` as well, shared; 0 or -1 */
@@ -592,6 +594,8 @@ void files_put(Files *fs);
 void files_exec(Files *fs);      /* exec: those marked close-on-exec go */
 File *fd_get(Proc *p, uint64_t fd); /* with a reference, for file_put; or null */
 void file_put(File *f);
+bool node_shares(File *f, bool write); /* does mmap with MAP_SHARED give the file itself? */
+long node_map(File *f, uint64_t root, uint64_t va, uint64_t len, uint64_t off, uint64_t flags); /* then: so */
 File *file_new(const FileOps *ops, uint32_t flags, Node *n); /* an open file that is not of the tree, with one reference */
 long fd_install(Proc *p, File *f, bool cloexec);             /* ... under the lowest free number, or an error */
 bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r); /* false: not a call about files */

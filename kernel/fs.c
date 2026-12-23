@@ -45,7 +45,7 @@ void node_put(Node *n)
     image_stale(n);
     if (n->vol) vol_node_gone(n);
     for (uint64_t i = 0; i < n->npages; i++)
-        if (n->pages[i]) page_free(n->pages[i], 0);
+        if (n->pages[i]) page_put(n->pages[i]);
     kfree(n->pages), kfree(n->link), kfree(n->hash), kfree(n);
 }
 Node *fs_root(void) { return node_ref(root); }
@@ -343,7 +343,7 @@ static long node_truncate(Node *n, uint64_t size)
         err = own(n);
     if (!err) {
         for (uint64_t i = UP(size, PAGE) / PAGE; i < n->npages; i++)
-            if (n->pages[i]) page_free(n->pages[i], 0), n->pages[i] = 0;
+            if (n->pages[i]) page_put(n->pages[i]), n->pages[i] = 0;
         if (size % PAGE && size / PAGE < n->npages && n->pages[size / PAGE]) /* what is cut off must not come back if the file grows again */
             memset((char *)P2V(n->pages[size / PAGE]) + size % PAGE, 0, PAGE - size % PAGE);
         n->size = size, n->mtime = wall_ns();
@@ -445,6 +445,26 @@ static const struct {
     const FileOps *ops;
 } devs[] = {{"null", 0x103, &null_ops},     {"zero", 0x105, &zero_ops}, {"random", 0x108, &random_ops}, {"urandom", 0x109, &random_ops},
             {"tty", 0x500, &tty_ops},       {"console", 0x501, &tty_ops},  {"vfio/vfio", VFIO_RDEV, &vfio_ops}};
+
+/* mmap with MAP_SHARED: the file's own pages at va, where there is nothing yet, all of them from now on; there is nothing behind its
+   end. Only a file in memory has such pages. What fails leaves some, for the caller to take away. */
+bool node_shares(File *f, bool write) { return f->ops == &reg_ops && !f->node->vol && (write || !f->node->ro); }
+long node_map(File *f, uint64_t root, uint64_t va, uint64_t len, uint64_t off, uint64_t flags)
+{
+    Node *n = f->node;
+    rw_lock(&n->lock, true);
+    uint64_t end = off < n->size ? MIN(off + len, UP(n->size, PAGE)) : off;
+    long err = own(n);
+    if (!err) err = grow(n, UP(n->size, PAGE) / PAGE);
+    for (uint64_t at = off; !err && at < end; at += PAGE) {
+        uint64_t *pg = &n->pages[at / PAGE];
+        if ((!*pg && !(*pg = fresh_page())) || uvm_common_map(root, va + (at - off), *pg, flags)) err = -ENOMEM;
+    }
+    if (!err) atomic_store(&n->mapped, true);
+    rw_unlock(&n->lock);
+    if (!err) image_stale(n);
+    return err;
+}
 
 typedef struct Pipe {
     Spin lock;
@@ -769,6 +789,16 @@ static long sys_open(Proc *p, uint64_t dirfd, uint64_t upath, uint64_t flags, ui
     } else if (!(flags & O_CREAT))
         n = resolve(p, dirfd, upath, !(flags & O_NOFOLLOW), nullptr, &err);
     return n ? open_node(p, n, flags) : err;
+}
+
+static long sys_memfd(Proc *p, uint64_t uname, uint64_t flags) /* memfd_create: a file in memory, without a name in the tree */
+{
+    enum { CLOEXEC = 1, SEALING = 2 /* (there are no seals: fcntl says so) */, EXEC = 16 };
+    char name[250];
+    long r = copy_str(name, uname, sizeof name);
+    if (r < 0 || (flags & ~(uint64_t)(CLOEXEC | SEALING | EXEC))) return r == -EFAULT ? r : -EINVAL;
+    Node *n = node_new(S_IFREG | 0777, nullptr);
+    return n ? open_node(p, n, 2 | (flags & CLOEXEC ? O_CLOEXEC : 0)) : -ENOMEM;
 }
 
 static long rw(Proc *p, uint64_t fd, uint64_t buf, uint64_t n, bool write, const uint64_t *at /* pread, pwrite: where */)
@@ -1472,6 +1502,7 @@ bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
     case 292: *r = sys_dup(p, a[0], a[1], a[2], true); break;
     case 293: *r = sys_pipe(p, a[0], a[1]); break;
     case 316: *r = sys_rename(p, a[0], a[1], a[2], a[3], a[4]); break;
+    case 319: *r = sys_memfd(p, a[0], a[1]); break;
     case 332: *r = sys_statx(p, a[0], a[1], a[2], a[4]); break;
     default: return false;
     }

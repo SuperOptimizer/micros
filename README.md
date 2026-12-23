@@ -124,7 +124,7 @@ real machine" is how to try, and what it will and will not do to the machine.
 - **Files in memory:** a tree filled from the initrd (a tar archive inside the loader, read in place until a file is
   written): directories, symbolic and hard links, rename, truncate, stat, the `*at` calls; descriptors with dup, fcntl
   and close-on-exec; pipes; `/dev/null`, `zero`, `random`, `tty`; poll, select and epoll (level, edge, one-shot), eventfd. Mapping a file gives a private copy
-  of it.
+  of it, or with `MAP_SHARED` its own pages, to write to as well; `memfd_create` makes a file without a name. (A file on a volume cannot be mapped shared and writable.)
 - **`/proc`, as much as our tools ask for:** `cpuinfo` (with the features under Linux's names, which is how
   `-march=native` finds them), `meminfo`, `self/exe`. Processes and threads know the processor time they took, their
   own and the kernel's for them: `time`, `times`, `getrusage`, `wait4`, the CPU clocks.
@@ -202,8 +202,8 @@ though firmware wants one of those: the loader is linked like any other program,
 Not there yet: stopping and continuing a process (^Z does nothing), moving a thread to another processor
 (`sched_setaffinity` is accepted and ignored), an epoll inside an epoll,
 IPv6, sockets within the machine (`AF_UNIX`), the rest of `/proc` (so `ps`
-has nothing to show), `flock`, executables that need a dynamic linker, a keyboard; shared mappings of
-files, locks on them, devices on a volume, a volume mounted on a directory of another or only for reading, changing the partitions
+has nothing to show), `flock`, executables that need a dynamic linker, a keyboard; writable shared mappings of
+files on a volume, locks on files, devices on a volume, a volume mounted on a directory of another or only for reading, changing the partitions
 of a disk that has a volume mounted. What is not under a volume's name is gone at reboot.
 System calls return through `iretq`; the `sysretq` fast path is not written.
 
@@ -263,7 +263,8 @@ status 1 if a card answered. The host's I/O MMU lets the card reach the virtual 
 The rest is a program's. nvrm (github.com/SuperOptimizer/nvrm) starts the card's own processor (GSP) itself where there is no NVIDIA driver, and hands out
 its memory and channels, so CUDA programs that microc builds need nothing more of micros than the card and the firmware's files: `NVRM_FW` is the directory they are in, on
 a volume for example (`sh scripts/firmware.sh fw` in nvrm gets them, `tools/mfs.py put` copies them there). One process at a time has the card. In a virtual
-machine such a program has run here with nvrm's made-up card in it; no real card has been started this way yet.
+machine such a program has run here with nvrm's made-up card in it, and with one that runs any kernel (microcuda's `tests/gsp/card.c`: on the
+processor, by the PTX) all of microcuda's CUDA tests and three of nwc's, a training among them; no real card has been started this way yet.
 
 What there is not: an I/O MMU of our own (`iommu.c` turns it off), so on a machine without a host around it, a device that a program has reaches all
 memory; legacy interrupts (INTx); I/O port BARs.

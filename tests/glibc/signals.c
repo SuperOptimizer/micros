@@ -5,6 +5,7 @@
    "signals: ok" and exits with 0, or says which check failed. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <pthread.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <setjmp.h>
@@ -72,6 +73,15 @@ static void recover(int, siginfo_t *si, void *)
 {
     last_addr = si->si_addr;
     siglongjmp(back, 1);
+}
+
+static volatile int whose_tid;
+static void whose(int sig, siginfo_t *si, void *uc) { (void)sig, (void)si, (void)uc, whose_tid = (int)syscall(SYS_gettid); }
+static void *reads(void *fd)
+{
+    char c;
+    while (read(*(int *)fd, &c, 1) != 1) {}
+    return NULL;
 }
 
 int main(int argc, char **argv)
@@ -228,6 +238,18 @@ int main(int argc, char **argv)
     hits = 0, catch(SIGPIPE, handler, 0);
     CHECK(write(p[1], "x", 1) == -1 && errno == EPIPE && hits == 1 && last_sig == SIGPIPE && !close(p[1]));
     signal(SIGPIPE, SIG_DFL);
+
+    /* one for the whole process is for its first thread, if that takes it: before kill returns, when it was that thread's call */
+    pthread_t others[3];
+    int bad = 0;
+    CHECK(!pipe(p));
+    for (int i = 0; i < 3; i++) bad |= pthread_create(&others[i], NULL, reads, &p[0]);
+    catch(SIGUSR2, whose, 0);
+    for (int i = 0; i < 200; i++) whose_tid = 0, kill(getpid(), SIGUSR2), bad |= whose_tid != getpid();
+    CHECK(!bad && write(p[1], "abc", 3) == 3);
+    for (int i = 0; i < 3; i++) CHECK(!pthread_join(others[i], NULL));
+    CHECK(!close(p[0]) && !close(p[1]));
+    signal(SIGUSR2, SIG_DFL);
 
     /* ^C at the terminal ends whoever is reading it, unless they have said otherwise: we have, our child has not */
     if (argc > 1 && !strcmp(argv[1], "tty")) {

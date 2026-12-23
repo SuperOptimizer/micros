@@ -28,7 +28,8 @@ struct Node {
     atomic_ulong changes;   /* times its contents have changed */
     /* a file in memory */
     const uint8_t *ro;       /* contents that are not ours to change (the initrd's), until the first write */
-    uint64_t *pages, npages; /* ours otherwise: a physical page each, 0 where nothing has been written */
+    uint64_t *pages, npages; /* ours otherwise: a physical page each, 0 where nothing has been written. Programs may have them mapped, too (node_map) */
+    atomic_bool mapped;      /* some have had them so: its contents may be others at any time */
     char *link;              /* a symbolic link: where it points, `size` bytes */
     uint8_t made;            /* PROC_*: made up when it is asked for */
     struct Pipe *pipe;       /* a pipe with a name: what flows through it, while somebody has it open */

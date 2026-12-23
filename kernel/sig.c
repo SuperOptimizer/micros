@@ -59,7 +59,10 @@ long sig_send(Proc *p, int tid, int sig, const SigInfo *info)
     else if (tid) {
         if (!ignored(p, sig) || (t->sigmask & bit)) t->sigpending |= bit, recalc(p, t); /* what is blocked may be wanted by the time it is not */
     } else {
-        while (t && (t->sigmask & bit)) t = t->pnext; /* someone to take it now */
+        /* someone to take it now: the first thread, if it can, as on Linux (abort counts on it: kill has returned only after the handler); it is the last here */
+        Thread *all = t;
+        for (t = nullptr; all; all = all->pnext)
+            if (!(all->sigmask & bit)) t = all;
         if (!t || !ignored(p, sig)) {
             p->sigpending |= bit, p->info[sig - 1] = info ? *info : (SigInfo){0};
             if (t) recalc(p, t);

@@ -1,7 +1,8 @@
 /* mremap: a mapping made shorter and longer, where it is and elsewhere, with small and large pages, and what is refused; and realloc,
-   which uses it. Then memory that is shared with children, and locks and semaphores in it. Says "memory: ok" and exits with 0, or says what failed. */
+   which uses it. Then memory that is shared with children, and locks and semaphores in it; and files in memory, mapped. Says "memory: ok" and exits with 0, or says what failed. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <signal.h>
@@ -158,6 +159,49 @@ static void shared(void)
     CHECK(s->count == (long)KIDS * TIMES && !munmap(s, P));
 }
 
+/* A file in memory, mapped shared: the file itself, for whoever has it mapped, reads it or writes it. */
+static void files(void)
+{
+    enum { RW = PROT_READ | PROT_WRITE, N = 3 * M };
+    int fd = (int)syscall(319, "ours", 1l /* closed by exec */), ro = -1;
+    char *a, *b, *c, t[P];
+    CHECK(fd >= 0 && fcntl(fd, F_GETFD) == FD_CLOEXEC && !ftruncate(fd, N + 9));
+    a = mmap(NULL, N + 2 * P, RW, MAP_SHARED, fd, 0);
+    CHECK(a != MAP_FAILED && zero(a, N));
+    fill(a, 0, N);
+    a[N + 8] = 5;
+    CHECK(pread(fd, t, P, 7 * P) == P && is(t, P, 7 * P) && pread(fd, t, P, N) == 9 && t[8] == 5);
+    CHECK(pwrite(fd, "abc", 3, 5 * P + 100) == 3 && !memcmp(a + 5 * P + 100, "abc", 3));
+    /* part of it, elsewhere, and only to be read; a copy; a child, which has it all */
+    CHECK((b = mmap(NULL, 2 * P, PROT_READ, MAP_SHARED, fd, 5 * P)) != MAP_FAILED && !memcmp(b + 100, "abc", 3));
+    CHECK((c = mmap(NULL, 2 * P, RW, MAP_PRIVATE, fd, 5 * P)) != MAP_FAILED && !memcmp(c + 100, "abc", 3));
+    c[100] = 'x';
+    pid_t pid = fork();
+    if (!pid) {
+        a[5 * P + 101] = 'B';
+        _exit(b[101] != 'B' || c[101] != 'b' || pwrite(fd, "C", 1, 5 * P + 102) != 1);
+    }
+    CHECK(ended(pid) && !memcmp(b + 100, "aBC", 3) && !memcmp(c + 100, "xbc", 3));
+    /* it stays while somebody has it mapped; what is cut off comes back as zeroes, and not to those who have the old pages */
+    CHECK(!munmap(a, N + 2 * P) && !memcmp(b + 100, "aBC", 3) && pread(fd, t, 3, 5 * P + 100) == 3 && !memcmp(t, "aBC", 3));
+    CHECK(!ftruncate(fd, P) && !ftruncate(fd, N) && (a = mmap(NULL, N, RW, MAP_SHARED, fd, 0)) != MAP_FAILED && zero(a + P, N - P) && !munmap(a, N));
+    CHECK((a = map(NULL, 4 * P, PROT_NONE, 0)) && !munmap(a, 4 * P));
+    CHECK(mmap(a, P, RW, MAP_SHARED | 0x100000 /* and nowhere else */, fd, 2 * P) == a && mmap(a, P, RW, MAP_SHARED | 0x100000, fd, 0) == MAP_FAILED && errno == EEXIST);
+    CHECK(!close(fd) && zero(a, P) && (a[3] = 1) && !munmap(a, P) && !munmap(b, 2 * P) && !munmap(c, 2 * P));
+    CHECK((int)syscall(319, "ours", 1l << 20) == -1 && errno == EINVAL && (int)syscall(319, 0l, 0l) == -1 && errno == EFAULT);
+    /* what is there, says mincore (27) */
+    unsigned char in[3] = {9, 9, 9};
+    CHECK((a = map(NULL, 3 * P, RW, 0)) && memset(a, 1, 3 * P) && !syscall(27, a, 3 * P, in) && (in[0] & in[1] & in[2] & 1));
+    CHECK(!munmap(a + P, P) && syscall(27, a, 3 * P, in) == -1 && errno == ENOMEM && !syscall(27, a + 2 * P, 1l, in) && syscall(27, a + 1, P, in) == -1 && errno == EINVAL);
+    CHECK(syscall(27, a, P, 0l) == -1 && errno == EFAULT && !munmap(a, 3 * P));
+    /* one with a name; to write to it, it has to be open for that */
+    CHECK((fd = open("/tmp-shared", O_CREAT | O_RDWR, 0600)) >= 0 && write(fd, "0123456789", 10) == 10 && (ro = open("/tmp-shared", O_RDONLY)) >= 0);
+    CHECK(mmap(NULL, P, RW, MAP_SHARED, ro, 0) == MAP_FAILED && errno == EACCES);
+    CHECK((a = mmap(NULL, P, PROT_READ, MAP_SHARED, ro, 0)) != MAP_FAILED && (b = mmap(NULL, P, RW, MAP_SHARED, fd, 0)) != MAP_FAILED);
+    CHECK((b[3] = 'x') && !memcmp(a, "012x456789", 11) && !unlink("/tmp-shared") && !close(fd) && !close(ro) && (b[4] = 'y') && a[4] == 'y');
+    CHECK(!munmap(a, P) && !munmap(b, P));
+}
+
 int main(void)
 {
     enum { RW = PROT_READ | PROT_WRITE };
@@ -230,6 +274,7 @@ int main(void)
 
     alarm(60); /* (whoever waits for ever has failed) */
     shared();
+    files();
 
     if (!failed) printf("memory: ok\n");
     return failed ? 1 : 0;

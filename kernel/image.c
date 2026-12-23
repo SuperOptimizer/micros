@@ -138,6 +138,7 @@ bool image_load(Space *s, Node *n, uint64_t *entry, uint64_t *phdr, uint64_t *ph
 {
     Ehdr eh;
     Phdr ph[32];
+    if (atomic_load(&n->mapped)) image_stale(n); /* (nobody tells of what is written to it) */
     uint64_t changes = atomic_load(&n->changes); /* before anything is read */
     if (node_read(n, &eh, sizeof eh, 0) != sizeof eh || memcmp(eh.ident, "\177ELF\2\1", 6) || eh.machine != 62 || (eh.type != 2 && eh.type != 3) ||
         eh.phentsize != sizeof(Phdr) || eh.phnum > countof(ph) || node_read(n, ph, eh.phnum * sizeof *ph, eh.phoff) != (long)(eh.phnum * sizeof *ph))
