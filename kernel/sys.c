@@ -87,6 +87,14 @@ static uint64_t prot_flags(uint64_t prot) /* PROT_READ 1, WRITE 2, EXEC 4; none:
 {
     return (prot & 7 ? PTE_U : 0) | (prot & 2 ? PTE_W : 0) | (prot & 4 ? 0 : PTE_NX);
 }
+/* More than this cannot be: of what is promised, more than the machine has; of what is there at once, more than is free. */
+static bool too_much(uint64_t len, bool now) { return len > (now ? pmm_free_bytes() : pmm_total_bytes()); }
+/* Memory where there is nothing: promised, or there at once if others are to have it as well or the process wants all its memory so. */
+static int memory(Space *s, uint64_t addr, uint64_t len, uint64_t flags)
+{
+    if (flags & PTE_COMMON) return uvm_alloc(s->root, addr, len, flags);
+    return uvm_promise(s->root, addr, len, flags) || (s->upfront && uvm_populate(s->root, addr, len)) ? -1 : 0;
+}
 /* A file in memory can be mapped shared: that is the file itself (fs.c). Any file can be mapped privately, and one on a disk shared if it will only
    be read: then the mapping is the file's contents copied, now, into memory of the process's own. What is written to such memory never reaches the file. Memory without a
    file can be shared, with the children that a process makes: it is there from the start, whatever may be done with it at first. */
@@ -103,7 +111,7 @@ static bool forget(Space *s, uint64_t start, uint64_t end) /* nothing is mapped 
 }
 static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64_t flags, uint64_t fd, uint64_t off)
 {
-    enum { SHARED = 1, FIXED = 0x10, ANON = 0x20, NOREPLACE = 0x100000 };
+    enum { SHARED = 1, FIXED = 0x10, ANON = 0x20, LOCKED = 0x2000, NORESERVE = 0x4000, POPULATE = 0x8000, NOREPLACE = 0x100000 };
     Space *s = p->space;
     File *file = nullptr;
     DevMap *dm = nullptr;
@@ -132,7 +140,7 @@ static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64
     uint64_t common = (flags & (ANON | SHARED)) == (ANON | SHARED) ? PTE_COMMON : 0;
     bool mem = !dm && !shares && (file || common || (prot & 7));
     mutex_lock(&s->lock);
-    if (mem && len > pmm_free_bytes())
+    if (mem && !((flags & NORESERVE) && !file && !common) && too_much(len, file || common))
         r = -ENOMEM;
     else if (flags & (FIXED | NOREPLACE)) {
         if (addr < USER_MIN || !urange(addr, len))
@@ -155,12 +163,13 @@ static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64
         kfree(dm);
     if (!r && shares && (r = node_map(file, s->root, addr, len, off, prot_flags(prot)))) give_back(s, addr, len), forget(s, addr, addr + len);
     if (!r && mem) {
-        if (uvm_alloc(s->root, addr, len, prot_flags(file ? prot | 3 : prot) | common) || (file && file->ops->read(file, addr, len, off) < 0)) {
+        if ((file ? uvm_alloc(s->root, addr, len, prot_flags(prot | 3)) : memory(s, addr, len, prot_flags(prot) | common)) || (file && file->ops->read(file, addr, len, off) < 0)) {
             give_back(s, addr, len);
             forget(s, addr, addr + len); /* if even that fails, the range stays reserved and empty */
             r = -ENOMEM;
         } else if (file && (prot & 3) != 3)
             uvm_protect(s->root, addr, len, prot_flags(prot));
+        if (!r && (flags & (LOCKED | POPULATE))) uvm_populate(s->root, addr, len); /* (as much as there is) */
     }
     mutex_unlock(&s->lock);
     if (file) file_put(file);
@@ -187,7 +196,7 @@ static long sys_mprotect(Space *s, uint64_t addr, uint64_t len, uint64_t prot)
     if (prot & 7) /* what mmap reserved without access gets its memory now that it can be touched */
         for (Vma *v = s->vmas; v && v->end > addr && !r; v = v->next) {
             uint64_t a = MAX(v->start, addr), b = MIN(v->end, addr + len);
-            if (a < b && uvm_alloc(s->root, a, b - a, prot_flags(prot))) r = -ENOMEM;
+            if (a < b && memory(s, a, b - a, prot_flags(prot))) r = -ENOMEM;
         }
     if (!r && uvm_protect(s->root, addr, len, prot_flags(prot))) r = -ENOMEM;
     mutex_unlock(&s->lock);
@@ -225,7 +234,7 @@ static long sys_mremap(Space *s, uint64_t addr, uint64_t old, uint64_t len, uint
         goto out;
     }
     prot = uvm_flags(s->root, addr + old - PAGE);
-    if (len > old && prot && len - old > pmm_free_bytes()) {
+    if (len > old && prot && too_much(len - old, prot & PTE_COMMON)) {
         r = -ENOMEM;
         goto out;
     }
@@ -246,7 +255,7 @@ static long sys_mremap(Space *s, uint64_t addr, uint64_t old, uint64_t len, uint
         goto out;
     }
     if ((unforked && (to != addr ? !vma_add(&s->unforked, to, to + len) : len > old && !vma_add(&s->unforked, addr + old, addr + len))) ||
-        (len > old && prot && uvm_alloc(s->root, to + old, len - old, prot)) || (to != addr && uvm_move(s->root, addr, to, keep))) {
+        (len > old && prot && memory(s, to + old, len - old, prot)) || (to != addr && uvm_move(s->root, addr, to, keep))) {
         if (len > old) give_back(s, to + old, len - old);
         forget(s, to != addr ? to : addr + old, to + len);
         r = -ENOMEM;
@@ -262,13 +271,13 @@ out:
     mutex_unlock(&s->lock);
     return r;
 }
-static long sys_mincore(Space *s, uint64_t addr, uint64_t len, uint64_t uvec) /* which pages are there: all that can be touched */
+static long sys_mincore(Space *s, uint64_t addr, uint64_t len, uint64_t uvec) /* which pages are there */
 {
     if (addr & (PAGE - 1)) return -EINVAL;
     if (!urange(addr, len)) return -ENOMEM;
     for (uint64_t va = addr, end = UP(addr + len, PAGE); va < end; va += PAGE, uvec++) {
-        uint8_t in = uvm_flags(s->root, va) & PTE_U ? 1 : 0;
-        if (!in) {
+        uint8_t in = uvm_resolve(s->root, va) ? 1 : 0;
+        if (!in && !uvm_flags(s->root, va)) {
             mutex_lock(&s->lock);
             bool ours = vma_covers(s->vmas, va, va + PAGE);
             mutex_unlock(&s->lock);
@@ -324,13 +333,51 @@ static long set_unforked(Space *s, uint64_t addr, uint64_t end, bool on)
     mutex_unlock(&s->lock);
     return r;
 }
+/* mlock: nothing is ever taken from a process, so what is there stays. All that is left to do is to have it there. */
+static long lock_range(Space *s, uint64_t addr, uint64_t len)
+{
+    uint64_t end = UP(addr + len, PAGE);
+    addr = DOWN(addr, PAGE);
+    if (!urange(addr, end - addr)) return -ENOMEM;
+    mutex_lock(&s->lock);
+    long r = mapped(s, addr, end) == end && !uvm_populate(s->root, addr, end - addr) ? 0 : -ENOMEM;
+    mutex_unlock(&s->lock);
+    return r;
+}
+static long sys_mlockall(Space *s, uint64_t how)
+{
+    enum { CURRENT = 1, FUTURE = 2, ONFAULT = 4 };
+    if (!(how & (CURRENT | FUTURE)) || (how & ~7ull)) return -EINVAL;
+    if (how & ONFAULT) return 0;
+    mutex_lock(&s->lock);
+    s->upfront = how & FUTURE;
+    long r = (how & CURRENT) && uvm_populate(s->root, 0, USER_END) ? -ENOMEM : 0;
+    mutex_unlock(&s->lock);
+    return r;
+}
+static long madvise(Space *s, uint64_t addr, uint64_t len, uint64_t how)
+{
+    enum { DONTNEED = 4, DONTFORK = 10, DOFORK = 11, POPULATE_READ = 22, POPULATE_WRITE = 23 };
+    if ((addr & (PAGE - 1)) || !urange(addr, len)) return -EINVAL;
+    len = UP(len, PAGE);
+    if (how == DONTFORK || how == DOFORK) return set_unforked(s, addr, addr + len, how == DONTFORK);
+    if (how == POPULATE_READ || how == POPULATE_WRITE) return lock_range(s, addr, len);
+    if (how == DONTNEED) { /* zeroes from now on (and a program's code again); but no disk is writing to what is given back */
+        mutex_lock(&s->lock);
+        rw_lock(&s->lent, true);
+        uvm_forget(s->root, addr, len);
+        rw_unlock(&s->lent);
+        mutex_unlock(&s->lock);
+    }
+    return 0;
+}
 static long sys_brk(Space *s, uint64_t addr)
 {
     mutex_lock(&s->lock);
     uint64_t old = UP(s->brk, PAGE), new = UP(addr, PAGE);
     if (addr < s->brk0 || addr > MMAP_BASE)
         addr = s->brk;
-    else if (new > old && uvm_alloc(s->root, old, new - old, PTE_U | PTE_W | PTE_NX))
+    else if (new > old && (too_much(new - old, false) || memory(s, old, new - old, PTE_U | PTE_W | PTE_NX)))
         give_back(s, old, new - old), addr = s->brk;
     else if (new < old)
         vma_remove(&s->unforked, new, old) /* (its end, so nothing is cut in two) */, give_back(s, new, old - new);
@@ -479,11 +526,12 @@ static void call(Frame *f)
     case 25: r = sys_mremap(s, a, b, c, d, arg[4]); break;
     case 26: r = sys_msync(s, a, b, c); break;
     case 27: r = sys_mincore(s, a, b, c); break;
-    case 28:                                                                   /* madvise: 4, "don't need", promises zeroes (and a program's code again) */
-        r = (a & (PAGE - 1)) || !urange(a, b) ? -EINVAL : 0;
-        if (!r && c == 4) uvm_zero(s->root, a, UP(b, PAGE));
-        if (!r && (c == 10 || c == 11)) r = set_unforked(s, a, a + UP(b, PAGE), c == 10);
-        break;
+    case 28: r = madvise(s, a, b, c); break;
+    case 149: r = lock_range(s, a, b); break;                                   /* mlock */
+    case 325: r = c > 1 ? -EINVAL : c ? 0 : lock_range(s, a, b); break;         /* mlock2 (1: as it is touched) */
+    case 150: r = 0; break;                                                    /* munlock */
+    case 151: r = sys_mlockall(s, a); break;
+    case 152: s->upfront = false, r = 0; break;                                /* munlockall */
     case 35: r = sys_sleep(a, b, false, 0); break;                                /* nanosleep */
     case 39: r = p->pid; break;                                                /* getpid */
     case 140: r = proc_nice(p, (int)a, (int)b, nullptr); break;                /* getpriority */

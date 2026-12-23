@@ -69,7 +69,7 @@ static Space *space_clone(Space *from) /* the caller's own, copied: fork */
     if (!s) return nullptr;
     for (int i = 0; i < 2; i++)
         if (from->image[i]) s->image[i] = image_ref(from->image[i]);
-    s->brk0 = from->brk0, s->brk = from->brk, s->stack_lo = from->stack_lo;
+    s->brk0 = from->brk0, s->brk = from->brk;
     for (Vma *v = from->vmas; v && (c = kmalloc(sizeof *c)); v = v->next, pp = &c->next) *c = (Vma){v->start, v->end, nullptr}, *pp = c;
     bool ok = c || !from->vmas;
     for (const Vma *v = from->unforked; ok && v; v = v->next) ok = vma_remove(&s->vmas, v->start, v->end);
@@ -361,21 +361,28 @@ bool proc_trap(Frame *f)
     uint64_t addr = f->vec == 14 ? rdcr2() : 0;
     if (f->vec == 14 && p) {
         Space *s = p->space;
-        uint64_t lo = atomic_load(&s->stack_lo), want = DOWN(addr, STACK_STEP);
-        if (!(f->err & 1) && addr < lo && addr >= STACK_TOP - STACK_MAX && /* nothing there, just below its stack: more stack */
-            !uvm_alloc(s->root, want, lo - want, PTE_U | PTE_W | PTE_NX)) {
-            while (want < lo && !atomic_compare_exchange_weak(&s->stack_lo, &lo, want)) {}
-            return true;
+        bool copying = !(f->cs & 3) && (f->rip == (uint64_t)ucopy_fault || f->rip == (uint64_t)ucopy_faultq); /* the kernel, for it */
+        int there = 0;
+        if (!(f->err & 1) && addr < USER_END && ((f->cs & 3) || copying)) { /* nothing there: is something promised? */
+            if (f->rflags & 0x200) irq_on(); /* (off if the kernel copies with a lock held) */
+            there = uvm_touch(s->root, addr, f->err & 2 ? PTE_W : 0, f->err & 16);
+            irq_off();
+            if (there > 0) return true;
+            if (there < 0 && (f->rflags & 0x200)) { /* (a copy with a lock held just fails) */
+                kprintf("proc %d (%s): out of memory at %lx: killed\n", p->pid, p->name, addr);
+                SigInfo info = {.code = 0x80};
+                sig_send(p, 0, 9, &info);
+                if (f->cs & 3) return true; /* it ends on its way back */
+            }
         }
-        if (!(f->err & 1) && uvm_resolve(s->root, addr)) return true; /* another of its threads put memory there meanwhile */
-        if (!(f->cs & 3) && (f->rip == (uint64_t)ucopy_fault || f->rip == (uint64_t)ucopy_faultq)) { /* the kernel, copying for it: the system call fails instead */
+        if (copying) { /* the system call fails instead */
             f->rip = (uint64_t)ucopy_fixup;
             return true;
         }
     }
     if (!(f->cs & 3)) return false;
     int sig = sigs[f->vec] ? sigs[f->vec] : 11;
-    if (sig_fault(sig, f->vec == 14 ? (f->err & 1 ? 2 : 1) : 0x80 /* SI_KERNEL */, addr)) return true; /* its own handler's to deal with */
+    if (sig_fault(sig, f->vec == 14 ? (f->err & 1 || uvm_flags(p->space->root, addr) ? 2 : 1) : 0x80 /* SI_KERNEL */, addr)) return true; /* its own handler's to deal with */
     kprintf("proc %d (%s): %s at %lx", p->pid, p->name, what[f->vec] ? what[f->vec] : "exception", f->rip);
     if (f->vec == 14) kprintf(", address %lx", addr);
     kprintf(": killed, signal %d\n", sig);
@@ -403,7 +410,7 @@ static uint64_t stack_build(Space *s, const char *path, const Args *a, const Loa
                          {14, 0},   {16, id[3]},       {17, 100},  {23, 0},   {25, 0},   {26, id7[1] & 1 ? 2 : 0 /* fs and gs bases can be set in user mode */},
                          {15, 0},   {31, 0},           {0, 0}};
     uint64_t nvec = 1 + (uint64_t)a->argc + 1 + (uint64_t)a->envc + 1 + 2 * countof(aux), total = strings + UP(nvec, 2) * 8;
-    uint64_t size = UP(total + STACK_INIT, STACK_STEP), base = STACK_TOP - total, at = base + total - strings;
+    uint64_t base = STACK_TOP - total, at = base + total - strings;
     char *img = total <= STACK_MAX / 2 ? kzalloc(total) : nullptr, *str = a->buf;
     if (!img) return 0;
     uint64_t *w = (uint64_t *)img;
@@ -421,8 +428,7 @@ static uint64_t stack_build(Space *s, const char *path, const Args *a, const Loa
         if (src) memcpy(img + (at - base), src, n), aux[i][1] = at, at += n;
     }
     memcpy(w, aux, sizeof aux);
-    s->stack_lo = STACK_TOP - size;
-    bool ok = !uvm_alloc(s->root, STACK_TOP - size, size, PTE_U | PTE_W | PTE_NX) && !uvm_write(s->root, base, img, total);
+    bool ok = !uvm_promise(s->root, STACK_TOP - STACK_MAX, STACK_MAX, PTE_U | PTE_W | PTE_NX) && !uvm_write(s->root, base, img, total);
     kfree(img);
     return ok ? base : 0; /* 16-aligned, as a program expects at its start */
 }

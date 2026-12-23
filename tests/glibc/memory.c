@@ -267,9 +267,123 @@ static void synced(void)
     CHECK(madvise(a + 1, P, NO) == -1 && errno == EINVAL && !madvise(a, 0, NO) && !munmap(b, 10 * M) && !munmap(c, 3 * P));
 }
 
-int main(void)
+static size_t resident(char *p, size_t n) /* pages */
+{
+    static unsigned char in[256 * 64];
+    size_t k = 0;
+    if (syscall(27, p, n, in)) return ~0ul;
+    for (size_t i = 0; i < n / P; i++) k += in[i] & 1;
+    return k;
+}
+static long unused(void) /* KiB */
+{
+    long all, left = 0;
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f || fscanf(f, "MemTotal: %ld kB MemFree: %ld kB", &all, &left) != 2) left = 0;
+    if (f) fclose(f);
+    return left;
+}
+static char *arena;
+static pthread_barrier_t gate;
+static void *toucher(void *arg) /* all of them the same pages at the same time, each its own word */
+{
+    long me = (long)arg;
+    for (int round = 0; round < 20; round++) {
+        pthread_barrier_wait(&gate);
+        for (size_t i = 0; i < 4 * M; i += P) ((volatile long *)(arena + (me % 2 ? 4 * M - P - i : i)))[me] += me + 1;
+        pthread_barrier_wait(&gate);
+        pthread_barrier_wait(&gate);
+    }
+    return NULL;
+}
+/* Memory is there when it is touched, by the program or by the system for it, and not before. */
+static void promised(void)
 {
     enum { RW = PROT_READ | PROT_WRITE };
+    char *a = map(NULL, 64 * M, RW, 0), *b, t[64];
+    int fd[2], st;
+    CHECK(a && !resident(a, 64 * M) && !a[33 * M] && resident(a, 64 * M) > 0 && resident(a, 64 * M) <= 16);
+    fill(a, 0, 8 * M);
+    CHECK(resident(a, 8 * M) == 8 * M / P && resident(a + 8 * M, 24 * M) <= 512 && is(a, 8 * M, 0) && zero(a + 8 * M, M));
+    for (size_t i = 0; i < 4 * M; i += P) *(uint64_t *)(a + 48 * M - P - i) = i; /* downwards, as a stack does */
+    CHECK(resident(a + 44 * M, 4 * M) == 4 * M / P && *(uint64_t *)(a + 44 * M) == 4 * M - P);
+
+    /* given back: part of a large page, small ones, all; there is as much memory as before */
+    long before = unused();
+    CHECK(!madvise(a + M, 3 * P, MADV_DONTNEED) && zero(a + M, 3 * P) && is(a, M, 0) && is(a + M + 3 * P, 7 * M - 3 * P, M + 3 * P));
+    CHECK(!madvise(a, 64 * M, MADV_DONTNEED) && !resident(a, 64 * M) && unused() >= before + 11 * 1024 && zero(a, 3 * M));
+    CHECK(!munmap(a, 64 * M));
+
+    /* far more than there is; parts of it change what they may be used for, move, and go */
+    CHECK(mmap(NULL, 1ul << 45, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED && errno == ENOMEM);
+    size_t big = 1ul << 40;
+    before = unused();
+    CHECK((a = map(NULL, big, RW, MAP_NORESERVE)) && (a[0] = 1) && (a[big - 1] = 2) && (a[big / 2 + 5 * P] = 3) && unused() > before - 1024);
+    CHECK(!mprotect(a + big / 4, P, PROT_READ) && !a[big / 4] && gone(a + big / 4) == 0 && !mprotect(a + big / 4 + P, P, PROT_NONE) && gone(a + big / 4 + P));
+    pid_t pid = fork();
+    if (!pid) a[big / 4] = 1, _exit(0);
+    CHECK(waitpid(pid, &st, 0) == pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV);
+    CHECK((b = mremap(a + big / 2 + P, 3 * M, 5 * M, MREMAP_MAYMOVE)) != MAP_FAILED && b[4 * P] == 3 && zero(b + 5 * P, 4 * M) && gone(a + big / 2 + P) && !gone(a + big / 2));
+    pid = fork();
+    if (!pid) _exit(a[0] != 1 || a[big - 1] != 2 || b[4 * P] != 3 || a[big / 8] || !(a[big / 8] = 7) || munmap(a, big));
+    CHECK(ended(pid) && !a[big / 8] && !munmap(a, big) && gone(a) && gone(a + big - 1) && b[4 * P] == 3 && !munmap(b, 5 * M));
+
+    /* the system touches it first: reads into it, writes from it, waits on it */
+    CHECK((a = map(NULL, 4 * M, RW, 0)) && !pipe(fd) && write(fd[1], a + M, 64) == 64 && write(fd[1], "abcd", 4) == 4);
+    CHECK(read(fd[0], t, 64) == 64 && zero(t, 64) && read(fd[0], a + 2 * M - 2, 4) == 4 && !memcmp(a + 2 * M - 2, "abcd", 4));
+    struct timespec soon = {0, 1000000};
+    CHECK(syscall(SYS_futex, a + 3 * M, 0, 1, &soon, NULL, 0) == -1 && errno == EAGAIN && syscall(SYS_futex, a + 3 * M + P, 0, 0, &soon, NULL, 0) == -1 && errno == ETIMEDOUT);
+    CHECK(!mprotect(a, M, PROT_READ) && write(fd[1], "x", 1) == 1 && read(fd[0], a + 9 * P, 1) == -1 && errno == EFAULT && !a[9 * P] && !munmap(a, 4 * M) && !close(fd[0]) && !close(fd[1]));
+
+    /* at once, for who wants it so (149 to 152: mlock, munlock, mlockall, munlockall) */
+    CHECK((a = map(NULL, 3 * M, RW, MAP_POPULATE)) && resident(a, 3 * M) == 3 * M / P && !munmap(a, 3 * M));
+    CHECK((a = map(NULL, 3 * M, RW, 0)) && !syscall(149, a + P + 1, M) && resident(a, 3 * M) == M / P + 1 && !syscall(150, a + P, M) && !madvise(a, 3 * M, 23 /* POPULATE_WRITE */) && resident(a, 3 * M) == 3 * M / P);
+    CHECK(!munmap(a + M, P) && syscall(149, a, 2 * M) == -1 && errno == ENOMEM && !munmap(a, 3 * M));
+    CHECK(!syscall(151, 2 /* what is to come */) && (a = map(NULL, 3 * M, RW, 0)) && resident(a, 3 * M) == 3 * M / P && !syscall(152) && !munmap(a, 3 * M));
+
+    /* threads that touch the same at the same time, while it is given back, moved about and copied by fork */
+    enum { N = 4 };
+    pthread_t th[N];
+    char *room = map(NULL, 12 * M, PROT_NONE, 0), *to = (char *)(((uintptr_t)room + 2 * M - 1) & ~(2 * M - 1));
+    CHECK((arena = map(NULL, 4 * M, RW, 0)) && !pthread_barrier_init(&gate, NULL, N + 1));
+    for (long i = 0; i < N; i++) pthread_create(&th[i], NULL, toucher, (void *)i);
+    for (int round = 0, bad = 0; round < 20; round++) {
+        pthread_barrier_wait(&gate);
+        pid = round % 4 ? 0 : fork(); /* (while they are at it) */
+        if (!pid && !(round % 4)) {
+            for (size_t i = 0; i < 4 * M; i += P)
+                for (long k = 0; k < N; k++) bad |= ((long *)(arena + i))[k] != 0 && ((long *)(arena + i))[k] != k + 1;
+            _exit(bad);
+        }
+        pthread_barrier_wait(&gate);
+        for (size_t i = 0; i < 4 * M; i += P)
+            for (long k = 0; k < N; k++) bad |= ((long *)(arena + i))[k] != k + 1;
+        CHECK(!bad && (!pid || ended(pid)));
+        if (round % 3 == 1) {
+            char *next = to + (round % 2 ? 0 : 4 * M + P);
+            if (next != arena) CHECK((arena = mremap(arena, 4 * M, 4 * M, MREMAP_MAYMOVE | MREMAP_FIXED, next)) == next);
+        }
+        CHECK(!madvise(arena, 4 * M, MADV_DONTNEED) && !resident(arena, 4 * M));
+        pthread_barrier_wait(&gate);
+    }
+    for (int i = 0; i < N; i++) pthread_join(th[i], NULL);
+    CHECK(!munmap(room, 12 * M));
+    munmap(arena, 4 * M);
+}
+
+int main(int argc, char **argv)
+{
+    enum { RW = PROT_READ | PROT_WRITE };
+    if (argc > 1 && !strcmp(argv[1], "hog")) { /* more than there is: this process ends, no other */
+        int st;
+        pid_t pid = fork();
+        if (!pid)
+            for (char *p; (p = map(NULL, 1024 * M, RW, MAP_NORESERVE));) memset(p, 1, 1024 * M);
+        CHECK(waitpid(pid, &st, 0) == pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL && unused() > 64 * 1024);
+        printf("memory: hog %s\n", failed ? "FAILED" : "ok");
+        return failed;
+    }
+    promised();
     synced(); /* (first: where small pages have been, there are no large ones) */
     /* room of our own, in which everything is where we say */
     char *room = map(NULL, 64 * M, PROT_NONE, MAP_NORESERVE), *big = (char *)(((uintptr_t)room + 2 * M - 1) & ~(2 * M - 1)), *a, *b;

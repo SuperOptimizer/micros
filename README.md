@@ -203,8 +203,8 @@ Ubuntu 24.04's base system on a volume and links to it in `/`, its bash, coreuti
 miss first: extended attributes, `/dev/fd`, `/proc` by process, pseudo-terminals, `chroot`, users other than root.
 
 `bench` (`tests/glibc/bench.c`, in the initrd) says what the kernel's everyday work costs, and runs on Linux as well. Under the same QEMU without KVM, against
-Linux 6.8, files, fork, exec, touching new memory and loopback TCP take a tenth to a half of its time. `mmap` takes seven times as long, `mprotect` over four, waking
-a thread or a process across a pipe 1.3 to 2 times, and 64 MiB asked for and not used 300 times: memory is there at once, here. An emulator's times are not a processor's.
+Linux 6.8, mapping and touching memory, `mprotect`, threads, files, exec and loopback TCP take a tenth to a half of its time, fork about half, a wake across a pipe
+three quarters, and a plain system call a fifth more. An emulator's times are not a processor's.
 
 **micros builds micros.** `SELF=1 microbuild`, there, makes the whole image that a machine starts from in 3.6 s, in QEMU without
 KVM and on four processors: the kernel, the first files with their test programs, and the loader, all by mcc with the `sh` and
@@ -398,10 +398,13 @@ requeue is written and not tested: the C library the tests are linked against do
 - **Huge pages first.** All of physical memory is mapped once with 1 GiB pages; the page allocator hands out 2 MiB and
   1 GiB blocks as readily as 4 KiB ones. A volume or a tensor is contiguous memory with a known physical address, which
   is also exactly what a device wants for DMA.
-- **Memory up front.** What a process maps is there when mmap or brk returns, zeroed, in 2 MiB pages wherever the
-  request allows: a training loop takes no page faults and few TLB misses. Reserving addresses without access
-  (`PROT_NONE`) costs nothing; the stack alone grows on demand. The price: a program that maps far more than it touches
-  and counts on never paying for it gets `ENOMEM` here, and fork copies all that the parent can write there and then, but for `MADV_DONTFORK`'s. A
+- **Memory when it is touched.** mmap and brk promise zeroed memory: one entry in the page tables for each 2 MiB or 1 GiB of it, however much is asked for. The
+  first touch, by the program or by a system call for it, gets 16 KiB, and as much again as there is beside it already, up to 2 MiB pages: who goes
+  through memory from one end to the other soon takes a page fault only every 2 MiB, and who needs a little here and there pays for little. Keeping a promise
+  interrupts no other processor. `MADV_DONTNEED` gives memory back and promises it anew. Who wants memory at once, for a training loop without page faults,
+  says so: `MAP_POPULATE`, `MADV_POPULATE_WRITE`, `mlock`, or `mlockall(MCL_FUTURE)` for all that is to come. What is shared with other processes or comes from a file is
+  still there at once. More may be promised than there is: only one request for more than the whole machine has gets `ENOMEM` (not with `MAP_NORESERVE`), and a
+  process that touches memory when none is left is killed. fork copies all that the parent has and can write there and then, but for `MADV_DONTFORK`'s. A
   big process starts others with vfork or `posix_spawn`, which copy nothing.
 - **A volume is a log.** All a volume holds besides the files' data is one log of small changes, each with a checksum:
   read once at boot, in memory from then on, so that opening a file or finding a block never waits for the disk. Data

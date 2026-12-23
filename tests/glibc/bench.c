@@ -30,7 +30,7 @@ static uint64_t now(void)
     return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
 }
 
-static void call(void) { syscall(SYS_getppid); }
+static void call(void) { syscall(110 /* getppid */); }
 static void clock_(void) { now(); }
 static void read1(void) { MUST(pread(file, buf, 1, 0) == 1); }
 static void read4k(void) { MUST(pread(file, buf, PAGE, 0) == PAGE); }

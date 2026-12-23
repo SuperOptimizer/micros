@@ -45,7 +45,7 @@ static uint64_t came(int ev, int ms)
 }
 static unsigned char *page(size_t n)
 {
-    unsigned char *p = mmap(0, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    unsigned char *p = mmap(0, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | 0x8000 /* MAP_POPULATE: there at once, for the device */, -1, 0);
     CHECK(p != MAP_FAILED);
     return p;
 }
@@ -212,7 +212,9 @@ static void orphan(const char *at)
     int pm = open("/proc/self/pagemap", O_RDONLY);
     CHECK(read(fds[0], &was, 8) == 8 && waitpid(c, &st, 0) == c && WTERMSIG(st) == SIGKILL);
     for (int i = 0; i < 512 && !m; i++) {
-        unsigned char *a = page(1 << 20);
+        unsigned char *a = mmap(0, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(a != MAP_FAILED);
+        for (int k = 0; k < 256; k++) syscall(149 /* mlock */, a + 4096 * k, 4096l); /* a page at a time: it may lie by itself */
         CHECK(pread(pm, map, sizeof map, (off_t)((uintptr_t)a / 4096 * 8)) == sizeof map);
         for (int k = 0; k < 256; k++)
             if ((map[k] & ((1ull << 55) - 1)) == was / 4096) m = a + 4096 * k;

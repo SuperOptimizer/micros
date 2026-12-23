@@ -84,7 +84,7 @@ static inline int vfio_master(int dev) /* it may reach memory */
     uint32_t v;
     return vfio_config(dev, 4, 2, &v, 0) || (v |= 6, vfio_config(dev, 4, 2, &v, 1));
 }
-static inline uint64_t vfio_phys(const void *p) /* where a page that is there is, for the device; 0: nowhere */
+static inline uint64_t vfio_phys(const void *p) /* where a page that is there (touched, or mlock) is, for the device; 0: nowhere */
 {
     uint64_t v = 0;
     int fd = open("/proc/self/pagemap", O_RDONLY);

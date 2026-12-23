@@ -401,6 +401,7 @@ static void test_user(void)
         before = now;
     }
     CHECK(settled);
+    CHECK(run("memory", "hog") == 0); /* one that touches more memory than there is */
     kprintf("test: user ok (%d processes and their children; %u kinds of fault ended only their process; no memory kept after %d rounds)\n", nprocs,
             (unsigned)countof(faults), rounds);
 }

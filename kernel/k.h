@@ -185,6 +185,7 @@ uint64_t pmm_top(void); /* all of it is below */
 #define PTE_SHARED 0x200ull        /* a process's page that is not its own: an image's (image.c), never written, never freed with the process */
 #define PTE_COMMON 0x400ull        /* memory that processes share, to write to as well (MAP_SHARED): fork maps it again, and the last to have it frees it */
 #define PTE_DEVICE 0x800ull        /* a device's registers or memory (always with PTE_SHARED): a child does not get it */
+#define PTE_PROMISE (1ull << 52)   /* not present: memory that is there as soon as it is touched, with the entry's U, W and NX */
 #define PTE_NX   (1ull << 63)
 #define PTE_ADDR 0x000ffffffffff000ull
 #define PTE_WC   PTE_PWT           /* PAT entry 1, write-combining (cpu.c) */
@@ -199,14 +200,17 @@ void vm_free_stack(void *base, uint64_t size);
 void *phys_ptr(uint64_t pa, uint64_t len); /* firmware data: through the direct map when it reaches, else mapped */
 void vm_drop_low(void);                    /* the lower half (the loader's identity mapping) out of the kernel's tables */
 extern uint64_t kernel_cr3;
-/* A process's address space is the physical address of its top-level table. Its memory is there from the moment it is
-   mapped: nothing is filled in by page faults. */
+/* A process's address space is the physical address of its top-level table. Its memory is promised when it is mapped,
+   and there when it is touched; what it shares with others, or comes from a file, is there at once. */
 uint64_t space_new(void);                                               /* or 0 */
 void space_free(uint64_t root);                                         /* and all its memory; not while a processor uses it */
 int uvm_alloc(uint64_t root, uint64_t va, uint64_t len, uint64_t flags); /* zeroed memory where there is none yet; 0 or -1 */
+int uvm_promise(uint64_t root, uint64_t va, uint64_t len, uint64_t flags); /* the same, but only when it is touched; 0, or -1: no memory for the tables */
+int uvm_touch(uint64_t root, uint64_t va, uint64_t want, bool run); /* what is promised at va, now, if the page may be used for `want`: 1; 0: no such promise; -1: no memory */
+int uvm_populate(uint64_t root, uint64_t va, uint64_t len); /* all that is promised in there; 0 or -1 */
 void uvm_free(uint64_t root, uint64_t va, uint64_t len);
 int uvm_protect(uint64_t root, uint64_t va, uint64_t len, uint64_t flags); /* shared pages that are to be written become the process's own: 0, or -1 without memory for that */
-void uvm_zero(uint64_t root, uint64_t va, uint64_t len);
+void uvm_forget(uint64_t root, uint64_t va, uint64_t len); /* the process's own pages are given back, and zeroes promised in their place */
 int uvm_write(uint64_t root, uint64_t va, const void *src, uint64_t n); /* into a space that need not be the current one */
 uint64_t uvm_resolve(uint64_t root, uint64_t va);
 int uvm_move(uint64_t root, uint64_t from, uint64_t to, uint64_t len); /* pages to addresses where there are none; 0, or -1 and nothing moved */
@@ -660,7 +664,7 @@ typedef struct Space_ { /* an address space and what is where in it: shared by a
     DevMap *devs;       /* of them, those that are a device's */
     Image *image[2];    /* the pages it shares with others that run the same program, and the same dynamic linker, or null */
     RwLock lent;        /* held for reading while a disk writes straight into its pages or reads from them: none is given back meanwhile (after `lock`, and after a file's) */
-    _Atomic uint64_t stack_lo; /* the lowest address of the stack that has memory */
+    bool upfront; /* memory is there when it is mapped (mlockall) */
 } Space;
 typedef struct { /* what a process does about a signal: sigaction(2)'s structure, as the kernel gets it */
     uint64_t handler, flags, restorer, mask;
@@ -703,8 +707,6 @@ struct Proc {
 #define MMAP_TOP   0x00007f0000000000ull
 #define STACK_TOP  0x00007fffffe00000ull
 #define STACK_MAX  (8 * MiB)
-#define STACK_INIT (128 * KiB)
-#define STACK_STEP (64 * KiB)
 void proc_init(void);
 Proc *proc_spawn(const char *path, const char *const argv[], int cpu); /* a program of the tree, with the console; or null */
 int proc_wait(Proc *p);       /* its end, as wait(2) tells it: exit code << 8, or the signal that killed it; frees p */

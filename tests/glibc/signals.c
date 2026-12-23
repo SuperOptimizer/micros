@@ -135,18 +135,22 @@ int main(int argc, char **argv)
         for (;;) pause();
     usleep(5000);
     CHECK(!kill(pid, 0) && !kill(pid, SIGTERM) && waitpid(pid, &st, 0) == pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM);
+    int ready[2]; /* (it says when it is) */
+    CHECK(!pipe(ready));
     if (!(pid = fork())) {
         sigfillset(&set), sigprocmask(SIG_SETMASK, &set, NULL);
+        CHECK(write(ready[1], "", 1) == 1);
         for (volatile unsigned long i = 0;; i++) {}
     }
-    usleep(5000);
+    CHECK(read(ready[0], &c, 1) == 1);
     CHECK(!kill(pid, SIGTERM) && !kill(pid, SIGKILL) && waitpid(pid, &st, 0) == pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
     CHECK(kill(pid, 0) == -1 && errno == ESRCH);
     if (!(pid = fork())) { /* a handler that ends the process properly */
         signal(SIGTERM, exit);
+        CHECK(write(ready[1], "", 1) == 1);
         for (;;) pause();
     }
-    usleep(5000);
+    CHECK(read(ready[0], &c, 1) == 1 && !close(ready[0]) && !close(ready[1]));
     CHECK(!kill(pid, SIGTERM) && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == SIGTERM);
     if (!(pid = fork())) { /* a parent that will not wait leaves no zombies */
         signal(SIGCHLD, SIG_IGN);

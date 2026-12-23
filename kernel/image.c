@@ -86,8 +86,8 @@ void image_stale(Node *n)
 
 static bool fill(uint64_t root, Node *n, const Phdr *p, uint64_t va, uint64_t flags)
 {
-    uint64_t lo = DOWN(va, PAGE), hi = UP(va + p->memsz, PAGE);
-    if (uvm_alloc(root, lo, hi - lo, flags)) return false;
+    uint64_t lo = DOWN(va, PAGE), hi = UP(va + p->memsz, PAGE), mid = flags & PTE_W ? UP(va + p->filesz, PAGE) : hi; /* above: zeroes, when they are touched */
+    if (uvm_alloc(root, lo, mid - lo, flags) || uvm_promise(root, mid, hi - mid, flags)) return false;
     for (uint64_t done = 0, c; done < p->filesz; done += c) { /* straight from the file into the pages it will run from */
         c = MIN(p->filesz - done, PAGE - ((va + done) & (PAGE - 1)));
         if (node_read(n, P2V(uvm_resolve(root, va + done)), c, p->offset + done) != (long)c) return false;
