@@ -82,6 +82,7 @@ void image_stale(Node *n)
 {
     atomic_fetch_add(&n->changes, 1);
     if (atomic_load(&n->image)) forget(n);
+    if (atomic_load(&n->library)) library_stale(n);
 }
 
 static bool fill(uint64_t root, Node *n, const Phdr *p, uint64_t va, uint64_t flags)

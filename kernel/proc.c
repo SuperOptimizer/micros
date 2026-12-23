@@ -66,7 +66,7 @@ void space_put(Space *s) /* not the one this processor is on, if it is the last 
 {
     if (atomic_fetch_sub(&s->refs, 1) != 1) return;
     vfio_gone(s);
-    space_free(s->root);
+    space_free(s->root), library_trim();
     for (DevMap *m = s->devs, *n; m; m = n) n = m->next, file_put(m->f), kfree(m);
     for (int i = 0; i < 2; i++)
         if (s->image[i]) image_put(s->image[i]);

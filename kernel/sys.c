@@ -165,6 +165,11 @@ static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64
     bool look = shares && (file->flags & 3) != 2;
     if (look) s->looks = true;
     if (!r && shares && (r = node_map(file, s->root, addr, len, off, prot_flags(prot) | (look ? PTE_LOOK : 0)))) give_back(s, addr, len), forget(s, addr, addr + len);
+    enum { SMALL = 256 * KiB };
+    Node *lib = !r && mem && file && (!(prot & 2) || len > SMALL) ? node_private(file) : nullptr; /* (most of a library's few variables are written to at once: a copy to begin with is cheaper) */
+    if (lib && library_map(lib, s->root, addr, len, off, prot_flags(prot))) mem = false;
+    else if (lib) give_back(s, addr, len);
+    if (!r && (flags & (LOCKED | POPULATE)) && lib) uvm_populate(s->root, addr, len);
     if (!r && mem) {
         if ((file ? uvm_alloc(s->root, addr, len, prot_flags(prot | 3)) : memory(s, addr, len, prot_flags(prot) | common)) || (file && file->ops->read(file, addr, len, off) < 0)) {
             give_back(s, addr, len);
@@ -187,6 +192,7 @@ static long sys_munmap(Space *s, uint64_t addr, uint64_t len)
     bool ok = forget(s, addr, addr + len);
     if (ok) give_back(s, addr, len);
     mutex_unlock(&s->lock);
+    library_trim();
     return ok ? 0 : -ENOMEM;
 }
 static long sys_mprotect(Space *s, uint64_t addr, uint64_t len, uint64_t prot)

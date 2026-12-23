@@ -227,6 +227,8 @@ int uvm_common_map(uint64_t root, uint64_t va, uint64_t pa, uint64_t flags); /* 
 void page_put(uint64_t pa);                                             /* the caller has that page no more: it is free once nobody has it mapped, either */
 uint64_t uvm_flags(uint64_t root, uint64_t va);                         /* what the page at va may be used for, or 0: there is none */
 int uvm_device(uint64_t root, uint64_t va, uint64_t pa, uint64_t len, uint64_t flags); /* a device's memory, where there is nothing yet; 0 or -1 */
+int uvm_lend(uint64_t root, uint64_t va, uint64_t from, uint64_t at, uint64_t len, uint64_t flags); /* pages that are all there at `at` in `from`, with PTE_FORK, also at va in `root`, where there is nothing: as if left by a fork; 0 or -1 */
+bool uvm_alone(uint64_t root); /* nobody else has any of its pages */
 int uvm_share(uint64_t to, uint64_t from); /* an image's pages, mapped in `to` as well, shared; 0 or -1 */
 struct Vma;
 int uvm_copy(uint64_t to, uint64_t from, const struct Vma *but); /* everything in the caller's space `from`, but for those ranges, again in the empty `to`; 0 or -1 */
@@ -637,6 +639,7 @@ void files_exec(Files *fs);      /* exec: those marked close-on-exec go */
 File *fd_get(Proc *p, uint64_t fd); /* with a reference, for file_put; or null */
 void file_put(File *f);
 bool node_shares(File *f, bool write); /* does mmap with MAP_SHARED give the file itself? */
+struct Node *node_private(File *f); /* the file whose contents mmap may share out copies of (library.c), or null */
 long node_map(File *f, uint64_t root, uint64_t va, uint64_t len, uint64_t off, uint64_t flags); /* then: so */
 File *file_new(const FileOps *ops, uint32_t flags, Node *n); /* an open file that is not of the tree, with one reference */
 long fd_install(Proc *p, File *f, bool cloexec);             /* ... under the lowest free number, or an error */
@@ -826,6 +829,11 @@ long proc_kill(Proc *from /* or null: the kernel */, long pid, int tid, int sig)
 Node *proc_cwd(Proc *p);      /* a reference to its working directory */
 void space_put(Space *s);
 bool vma_remove(Vma **list, uint64_t start, uint64_t end); /* (sys.c) false: no memory to cut a range in two */
+
+/* library.c: files that processes map privately */
+bool library_map(struct Node *n, uint64_t root, uint64_t va, uint64_t len, uint64_t off, uint64_t flags); /* the file from `off` on, at va, where there is nothing yet: each
+   page is copied when it is written to. false: it is to be read in instead; there may be something there already */
+void library_trim(void); /* after a process may have given some back */
 
 /* image.c: executables */
 #define PHDR_SIZE 56 /* a program header's, as a program is told */

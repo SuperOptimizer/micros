@@ -501,6 +501,7 @@ static void split(void)
     atomic_store(&forking, 0);
     CHECK(!pthread_join(t, NULL) && !close(fd) && !close(out) && !unlink("split"));
 }
+#include "library.h"
 /* O_DIRECT, writing: from the program's memory to the disk, among writes and reads that go by way of the cache, over what is there, into holes, past
    the end; `shadow` is what the file should be. */
 static void direct_write(void)
@@ -784,7 +785,7 @@ int main(int argc, char **argv)
         double t1 = now();
         big_check();
         double t2 = now();
-        direct(), split(), taken(), direct_write(), overs(), given(), crowd();
+        direct(), split(), library("library"), taken(), direct_write(), overs(), given(), crowd();
         sparse(0), mess_check(mess(-1)), small_check(1);
         for (int i = 0; i < WRITERS; i++) {
             char name[32];

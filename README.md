@@ -374,7 +374,8 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/net.c         Ethernet, ARP, IPv4, ICMP, UDP, DHCP and the console over UDP; rtl8126.c, virtio.c: the cards
     kernel/tcp.c         TCP; sock.c: sockets, as Linux's calls see it and UDP
     kernel/local.c       sockets within the machine
-    kernel/proc.c        processes and their threads: clone, exec, exit and wait; image.c: executables, and what of them is shared;
+    kernel/proc.c        processes and their threads: clone, exec, exit and wait; image.c: executables, and what of them is shared; library.c: files that
+                         programs map, and the same;
                          sys.c: system calls, and memory's; procfs.c: what is in /proc
     kernel/cred.c        users, groups and capabilities: who may do what
     kernel/sig.c         signals and alarms; futex.c: what the C library's locks sleep on
@@ -412,6 +413,9 @@ requeue is written and not tested: the C library the tests are linked against do
   time the more it writes in a row (up to 256 KiB), or the page itself if nobody else has it any more. A copy is not written to before every processor has
   dropped the old page, so threads see each other's writes in order. A disk that is writing straight into the process's memory finishes first.
   Memory whose place a device knows (`vfio_phys`) has to be `MADV_DONTFORK`, as on Linux.
+- **A library is in memory once.** What programs map of a file for themselves (`MAP_PRIVATE`: a dynamic linker's libraries) is read the first time, and from then
+  on every process gets the same pages and copies those it writes to, as after a fork. A mapping of up to 256 KiB to write to is a copy from the start: most of a library's
+  variables are written to at once. When the file changes, the next to map it gets what is in it then. Libraries that nobody uses stay, up to a 32nd of the memory for all.
 - **A volume is a log.** All a volume holds besides the files' data is one log of small changes, each with a checksum:
   read once at boot, in memory from then on, so that opening a file or finding a block never waits for the disk. Data
   goes to the disk before the records that name it, and freed blocks are used again only once that is on record. When the log

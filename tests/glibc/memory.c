@@ -437,6 +437,7 @@ static long unused(void) /* KiB */
     if (f) fclose(f);
     return left;
 }
+#include "library.h"
 static char *arena;
 static pthread_barrier_t gate;
 static void *toucher(void *arg) /* all of them the same pages at the same time, each its own word */
@@ -607,7 +608,7 @@ int main(int argc, char **argv)
     free(r), free(other);
 
     alarm(60); /* (whoever waits for ever has failed) */
-    forked(), shared();
+    forked(), library("/library"), shared();
     files();
 
     if (!failed) printf("memory: ok\n");

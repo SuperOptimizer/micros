@@ -422,6 +422,46 @@ int uvm_share(uint64_t to, uint64_t from)
     return copy_table(&c, P2V(from), 3, 0, 256);
 }
 
+int uvm_lend(uint64_t root, uint64_t va, uint64_t from, uint64_t at, uint64_t len, uint64_t flags)
+{
+    int r = 0, level;
+    flags = (flags & ~PTE_W) | PTE_P | PTE_FORK | (flags & PTE_W ? PTE_COW : 0);
+    uint64_t f = spin_lock(&lock);
+    spin_acquire(&holders_lock);
+    for (uint64_t done = 0, n = 1; done < len && !r; done += SIZE(level), n++) {
+        uint64_t *e = leaf(P2V(from), at + done, &level), *d = nullptr;
+        if (!e || !(*e & PTE_FORK) || pmm_free_bytes() < RESERVE) {
+            r = -1;
+            break;
+        }
+        uint64_t pa = (*e & PTE_ADDR & ~(SIZE(level) - 1)) | ((at + done) & (SIZE(level) - 1));
+        if (level == 1 && !((at + done) & (SIZE(1) - 1)) && !((va + done) & (SIZE(1) - 1)) && len - done >= SIZE(1)) d = entry(P2V(root), va + done, 1, true);
+        if (!d || (*d & PTE_P)) d = entry(P2V(root), va + done, level = 0, true); /* (a table from before may be there) */
+        if (!d || !hold(pa, level)) r = -1;
+        else *d = pa | flags | (level ? PTE_PS : 0);
+        if (level || !(n % 512)) { /* a moment for interrupts; nobody else changes either of the two */
+            spin_release(&holders_lock), spin_unlock(&lock, f);
+            f = spin_lock(&lock), spin_acquire(&holders_lock);
+        }
+    }
+    spin_release(&holders_lock), spin_unlock(&lock, f);
+    return r;
+}
+static bool table_alone(const uint64_t *t, int level, int n)
+{
+    for (int i = 0; i < n; i++)
+        if (!(t[i] & PTE_P)) continue;
+        else if (level && !(t[i] & PTE_PS) ? !table_alone(P2V(t[i] & PTE_ADDR), level - 1, 512) : !alone(t[i] & PTE_ADDR & ~(SIZE(level) - 1), SIZE(level) / PAGE)) return false;
+    return true;
+}
+bool uvm_alone(uint64_t root) /* nobody maps or unmaps anything in it meanwhile */
+{
+    uint64_t f = spin_lock(&holders_lock);
+    bool yes = table_alone(P2V(root), 3, 256);
+    spin_unlock(&holders_lock, f);
+    return yes;
+}
+
 uint64_t uvm_flags(uint64_t root, uint64_t va)
 {
     int level;

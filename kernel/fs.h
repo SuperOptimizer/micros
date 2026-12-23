@@ -26,6 +26,7 @@ struct Node {
     atomic_int refs; /* names in the tree, open files, working directories */
     RwLock lock;     /* a file's contents and size */
     _Atomic(Image *) image; /* image.c: what programs started from it share, or null */
+    _Atomic(struct Library *) library; /* library.c: what processes that map it share, or null */
     atomic_ulong changes;   /* times its contents have changed */
     /* a file in memory */
     const uint8_t *ro;       /* contents that are not ours to change (the initrd's), until the first write */
@@ -108,8 +109,10 @@ long local_pair(Proc *p, uint64_t type, uint64_t ufds);
 long local_call(Proc *p, File *f, uint64_t nr, const uint64_t a[6]);
 void vfio_given(File *f); /* vfio.c: the program that has this file sends it to another */
 
-/* image.c */
+/* image.c, library.c */
+typedef struct Library Library;
 void image_stale(Node *n); /* its contents have just changed, or it is going */
+void library_stale(Node *n); /* (image_stale calls it) */
 
 /* cache.c: files on volumes. The first three: n->lock held for writing. */
 bool cache_init(void); /* false: no memory for it */
