@@ -154,6 +154,7 @@ void space_put(Space *s) /* not the one this processor is on, if it is the last 
         if (s->image[i]) image_put(s->image[i]);
     for (Vma *v = s->vmas, *n; v; v = n) n = v->next, kfree(v);
     for (Vma *v = s->unforked, *n; v; v = n) n = v->next, kfree(v);
+    for (Vma *v = s->wiped, *n; v; v = n) n = v->next, kfree(v);
     kfree(s);
 }
 static Space *space_clone(Space *from) /* the caller's own, copied: fork */
@@ -172,6 +173,8 @@ static Space *space_clone(Space *from) /* the caller's own, copied: fork */
         ok = !uvm_copy(s->root, from->root, from->unforked);
         rw_unlock(&from->lent);
     }
+    for (const Vma *v = from->wiped; ok && v; v = v->next) ok = vma_add(&s->wiped, v->start, v->end) && !uvm_forget(s->root, v->start, v->end - v->start);
+    for (const Vma *v = from->unforked; ok && v; v = v->next) ok = vma_remove(&s->wiped, v->start, v->end);
     ok = ok && share_copy(s, from, from->unforked);
     if (!ok) space_put(s), s = nullptr;
     return s;
@@ -796,6 +799,25 @@ long proc_nice(Proc *self, int which, int who, const int *set) /* which: 0 a thr
     spin_unlock(&procs, f);
     return !best ? -ESRCH : set ? bad : best;
 }
+long proc_affinity(int tid, bool set, uint64_t mask[MAX_CPUS / 64]) /* the processors that a thread may run on; 0: the caller's */
+{
+    const Cred *me = &this_thread()->proc->cred;
+    long r = -ESRCH;
+    if (!tid) tid = this_thread()->tid;
+    uint64_t f = spin_lock(&procs);
+    for (Proc *p = all; p && r == -ESRCH; p = p->next) {
+        spin_acquire(&p->sig);
+        for (Thread *t = p->threads; t; t = t->pnext) {
+            if (t->tid != tid) continue;
+            if (set) r = me->euid != p->cred.uid && me->euid != p->cred.euid && !can_in(p->cred.user, CAP_SYS_NICE) ? -EPERM : thread_bind(t, mask) ? 0 : -EINVAL;
+            else thread_may(t, mask), r = 0;
+        }
+        spin_release(&p->sig);
+    }
+    spin_unlock(&procs, f);
+    if (set && !r) thread_yield(); /* (if it is about the caller, he goes there now) */
+    return r;
+}
 int proc_ppid(Proc *p)
 {
     uint64_t f = spin_lock(&procs);
@@ -1175,6 +1197,7 @@ long proc_clone(Frame *f, const Clone *a)
     }
     int id = num_in(c ? c->pids : p->pids, n->nr, p->pids), its = n->nr[c ? c->pids->level : p->pids->level];
     n->tid = n->nr[0], n->tid_addr = flags & CHILD_CLEARTID ? a->ctid : 0;
+    thread_as(n, t);
     n->sigmask = t->sigmask, n->nice = t->nice, n->rules = rules_ref(t->rules);
     if (!(flags & VM) || (flags & VFORK)) n->alt_sp = t->alt_sp, n->alt_size = t->alt_size, n->alt_flags = t->alt_flags;
     n->fsbase = flags & SETTLS ? a->tls : rdmsr(MSR_FS_BASE), n->gsbase = rdmsr(MSR_KERNEL_GS_BASE);

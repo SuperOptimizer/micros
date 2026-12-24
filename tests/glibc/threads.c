@@ -225,6 +225,80 @@ static void *read_on(void *fd)
     return read(*(int *)fd, &c, 1) == 1 ? fd : NULL;
 }
 #endif
+/* Which processors a thread may run on: it is there when the call returns, or soon, if it is about another; what it makes is, too. */
+static long only(int tid, unsigned long mask) { return syscall(203, tid, sizeof mask, &mask); }
+static unsigned on(void)
+{
+    unsigned c = 0;
+    syscall(309, &c, 0, 0); /* getcpu */
+    return c;
+}
+static atomic_int its_tid, its_cpu, enough;
+static void *going(void *how) /* 0: it never sleeps; 1: it always does, by the clock */
+{
+    its_tid = (int)syscall(186);
+    while (!enough) {
+        its_cpu = (int)on();
+        if (how) usleep(500);
+    }
+    return NULL;
+}
+static void *there(void *cpu) /* it began where who made it may be, and stays */
+{
+    for (int i = 0; i < 2000; i++) {
+        if (on() != (unsigned)(long)cpu) return (void *)1;
+        if (i % 100 == 0) usleep(100);
+        if (i % 50 == 0) sched_yield();
+    }
+    return NULL;
+}
+static void bound(void)
+{
+    unsigned long all[16] = {0}, now[16] = {0};
+    long n = syscall(204, 0, sizeof all, all);
+    CHECK(n >= 8 && n % 8 == 0 && all[0] && syscall(204, 0, 4, now) == -1 && errno == EINVAL && syscall(204, 0, 9, now) == -1 && errno == EINVAL);
+    CHECK(only(0, 0) == -1 && errno == EINVAL && only(0x7ffffff0, all[0]) == -1 && errno == ESRCH);
+    pthread_t t[8];
+    void *r;
+    for (int i = 0; i < 64; i++) {
+        if (!(all[0] >> i & 1)) continue;
+        CHECK(!only(0, 1ul << i) && on() == (unsigned)i && syscall(204, 0, sizeof now, now) == n && now[0] == 1ul << i);
+        for (int k = 0; k < 4; k++) CHECK(!pthread_create(&t[k], NULL, there, (void *)(long)i));
+        for (int k = 0; k < 4; k++) CHECK(!pthread_join(t[k], &r) && !r);
+        int st;
+        pid_t p = fork();
+        if (!p) _exit(on() != (unsigned)i || there((void *)(long)i) != NULL);
+        CHECK(waitpid(p, &st, 0) == p && st == 0);
+    }
+    CHECK(!only(0, all[0]) && syscall(204, 0, sizeof now, now) == n && now[0] == all[0]);
+    /* another, that runs or that sleeps, is sent about */
+    for (long how = 0; how < 2; how++) {
+        its_tid = 0, enough = 0;
+        CHECK(!pthread_create(&t[0], NULL, going, (void *)how));
+        while (!its_tid) usleep(100);
+        for (int i = 0; i < 200; i++) {
+            int c = i % 64;
+            if (!(all[0] >> c & 1)) continue;
+            CHECK(!only(its_tid, 1ul << c));
+            int tries = 0;
+            do usleep(1000);
+            while (its_cpu != c && ++tries < 2000);
+            CHECK(its_cpu == c);
+        }
+        enough = 1;
+        CHECK(!pthread_join(t[0], NULL));
+    }
+    /* more that want to run than the two they may be on, and one of them is given back in the middle of it */
+    unsigned long two = all[0] & -all[0];
+    two |= (all[0] & ~two) & -(all[0] & ~two);
+    enough = 0;
+    for (int k = 0; k < 8; k++) CHECK(!only(0, two) && !pthread_create(&t[k], NULL, going, (void *)(long)(k & 1)));
+    for (int i = 0; i < 100; i++) CHECK(two >> on() & 1), usleep(200);
+    CHECK(!only(0, two & -two)), usleep(1000), CHECK(!only(0, all[0]));
+    enough = 1;
+    for (int k = 0; k < 8; k++) CHECK(!pthread_join(t[k], NULL));
+}
+
 int main(void)
 {
     pthread_t t[N], a, b;
@@ -301,6 +375,8 @@ int main(void)
     CHECK(!pthread_cancel(a) && !pthread_join(a, &ret) && ret == PTHREAD_CANCELED);
     close(never[0]), close(never[1]);
 #endif
+
+    bound();
 
     /* a process ends with all its threads, whatever they are doing; and an exec by one of them replaces them all */
     if (!(pid = fork())) {

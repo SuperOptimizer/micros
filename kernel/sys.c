@@ -11,7 +11,7 @@ static bool vma_overlap(const Vma *v, uint64_t start, uint64_t end)
     return false;
 }
 /* [start, end), which overlaps none of the list, is in it. False: no memory to note it. */
-static bool vma_add(Vma **list, uint64_t start, uint64_t end)
+bool vma_add(Vma **list, uint64_t start, uint64_t end)
 {
     Vma **pa = nullptr, **pp = list; /* pa: the link to the range just above the new one; pp: to the one below */
     while (*pp && (*pp)->start > start) pa = pp, pp = &(*pp)->next;
@@ -107,7 +107,7 @@ static void give_back(Space *s, uint64_t addr, uint64_t len) /* memory, but not 
 }
 static bool forget(Space *s, uint64_t start, uint64_t end) /* nothing is mapped there any more, say the lists. False: no memory to say that, and all of it still is */
 {
-    return share_split(s, start) && share_split(s, end) && vma_remove(&s->unforked, start, end) && vma_remove(&s->vmas, start, end);
+    return share_split(s, start) && share_split(s, end) && vma_remove(&s->unforked, start, end) && vma_remove(&s->wiped, start, end) && vma_remove(&s->vmas, start, end);
 }
 static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64_t flags, uint64_t fd, uint64_t off)
 {
@@ -230,7 +230,8 @@ static long sys_mremap(Space *s, uint64_t addr, uint64_t old, uint64_t len, uint
     long r = 0;
     mutex_lock(&s->lock);
     uint64_t keep = MIN(old, len), prot;
-    bool unforked, ours, any; /* unforked: that goes with it, and is so for what is new; ours: it is a file's on a disk */
+    Vma **const kinds[2] = {&s->unforked, &s->wiped};
+    bool is[2], ours, any; /* is: of that kind; that goes with it, and is so for what is new; ours: it is a file's on a disk */
     if (devs_in(s, addr, addr + old, false) || ((flags & FIXED) && devs_in(s, to, to + len, true))) {
         r = -EINVAL;
         goto out;
@@ -240,10 +241,12 @@ static long sys_mremap(Space *s, uint64_t addr, uint64_t old, uint64_t len, uint
         r = -EFAULT;
         goto out;
     }
-    unforked = vma_overlap(s->unforked, addr, addr + old);
-    if (unforked && !vma_covers(s->unforked, addr, addr + old)) { /* (two mappings, for Linux) */
-        r = -EFAULT;
-        goto out;
+    for (int i = 0; i < 2; i++) {
+        is[i] = vma_overlap(*kinds[i], addr, addr + old);
+        if (is[i] && !vma_covers(*kinds[i], addr, addr + old)) { /* (two mappings, for Linux) */
+            r = -EFAULT;
+            goto out;
+        }
     }
     prot = uvm_flags(s->root, addr + old - PAGE);
     if (len > old && prot && !ours && too_much(len - old, prot & PTE_COMMON)) {
@@ -266,7 +269,9 @@ static long sys_mremap(Space *s, uint64_t addr, uint64_t old, uint64_t len, uint
         r = -ENOMEM;
         goto out;
     }
-    if ((unforked && (to != addr ? !vma_add(&s->unforked, to, to + len) : len > old && !vma_add(&s->unforked, addr + old, addr + len))) ||
+    any = false;
+    for (int i = 0; i < 2; i++) any |= is[i] && (to != addr ? !vma_add(kinds[i], to, to + len) : len > old && !vma_add(kinds[i], addr + old, addr + len));
+    if (any ||
         (ours ? share_move(s, addr, old, to, len, prot) != 0 : (len > old && prot && memory(s, to + old, len - old, prot)) || (to != addr && uvm_move(s->root, addr, to, keep)))) {
         if (len > old) give_back(s, to + old, len - old);
         forget(s, to != addr ? to : addr + old, to + len);
@@ -324,16 +329,27 @@ static long sys_msync(Space *s, uint64_t addr, uint64_t len, uint64_t flags)
     for (File *f; !r && (flags & SYNC) && addr < end && (f = share_file(s, &addr, end));) r = file_sync(f), file_put(f);
     return r;
 }
-/* madvise's DONTFORK and DOFORK: a child does not have the range, as if it had never been mapped, or has it again. Holes are an error, said when the rest is done. */
-static long set_unforked(Space *s, uint64_t addr, uint64_t end, bool on)
+/* madvise's DONTFORK and DOFORK: a child does not have the range, as if it had never been mapped, or has it again; WIPEONFORK and KEEPONFORK: it has it, with zeroes in it.
+   Holes are an error, said when the rest is done. */
+static long set_forked(Space *s, Vma **kind, uint64_t addr, uint64_t end, bool on)
 {
     long r = 0;
     mutex_lock(&s->lock);
-    if (!on && devs_in(s, addr, end, false)) r = -EINVAL; /* (never a child's) */
+    if (!on && kind == &s->unforked && devs_in(s, addr, end, false)) r = -EINVAL; /* (never a child's) */
+    if (on && kind == &s->wiped) { /* only what is the process's own */
+        bool any;
+        share_covers(s, addr, end, &any);
+        if (any || devs_in(s, addr, end, false)) r = -EINVAL;
+        for (uint64_t va = addr; !r && (va = uvm_next(s->root, va, end, true)) < end;) {
+            UvmRun u = uvm_run(s->root, va);
+            if (u.flags & (PTE_COMMON | PTE_FILE)) r = -EINVAL;
+            va = u.end;
+        }
+    }
     while (addr < end && (!r || r == -ENOMEM)) {
         uint64_t to = mapped(s, addr, end);
         if (to > addr) {
-            if (!vma_remove(&s->unforked, addr, to) || (on && !vma_add(&s->unforked, addr, to))) r = -EAGAIN;
+            if (!vma_remove(kind, addr, to) || (on && !vma_add(kind, addr, to))) r = -EAGAIN;
             addr = to;
             continue;
         }
@@ -369,10 +385,11 @@ static long sys_mlockall(Space *s, uint64_t how)
 }
 static long madvise(Space *s, uint64_t addr, uint64_t len, uint64_t how)
 {
-    enum { DONTNEED = 4, DONTFORK = 10, DOFORK = 11, POPULATE_READ = 22, POPULATE_WRITE = 23 };
+    enum { DONTNEED = 4, DONTFORK = 10, DOFORK = 11, WIPEONFORK = 18, KEEPONFORK = 19, POPULATE_READ = 22, POPULATE_WRITE = 23 };
     if ((addr & (PAGE - 1)) || !urange(addr, len)) return -EINVAL;
     len = UP(len, PAGE);
-    if (how == DONTFORK || how == DOFORK) return set_unforked(s, addr, addr + len, how == DONTFORK);
+    if (how == DONTFORK || how == DOFORK) return set_forked(s, &s->unforked, addr, addr + len, how == DONTFORK);
+    if (how == WIPEONFORK || how == KEEPONFORK) return set_forked(s, &s->wiped, addr, addr + len, how == WIPEONFORK);
     if (how == POPULATE_READ || how == POPULATE_WRITE) return lock_range(s, addr, len);
     if (how == DONTNEED) { /* zeroes from now on (and a program's code again); but no disk is writing to what is given back */
         mutex_lock(&s->lock);
@@ -393,7 +410,7 @@ static long sys_brk(Space *s, uint64_t addr)
     else if (new > old && (too_much(new - old, false) || memory(s, old, new - old, PTE_U | PTE_W | PTE_NX)))
         give_back(s, old, new - old), addr = s->brk;
     else if (new < old)
-        vma_remove(&s->unforked, new, old) /* (its end, so nothing is cut in two) */, give_back(s, new, old - new);
+        vma_remove(&s->unforked, new, old), vma_remove(&s->wiped, new, old) /* (its end, so nothing is cut in two) */, give_back(s, new, old - new);
     s->brk = addr;
     mutex_unlock(&s->lock);
     return (long)addr;
@@ -527,12 +544,13 @@ static long sys_sysinfo(uint64_t buf)
     } s = {.uptime = now_ns() / 1000000000, .totalram = pmm_total_bytes(), .freeram = pmm_free_bytes(), .procs = (uint16_t)MIN(proc_pids(this_thread()->proc->pids, nullptr, 0), 65535), .unit = 1};
     return copy_out(buf, &s, sizeof s);
 }
-static long sys_affinity(uint64_t len, uint64_t umask)
+static long sys_affinity(int tid, uint64_t len, uint64_t umask, bool set)
 {
-    uint64_t mask[MAX_CPUS / 64] = {0}, n = MIN(len, sizeof mask) & ~7ull;
-    for (int i = 0; i < ncpu; i++)
-        if (atomic_load(&cpus[i]->online)) mask[i / 64] |= 1ull << i % 64;
-    return !n ? -EINVAL : copy_out(umask, mask, n) ? -EFAULT : (long)n;
+    uint64_t mask[MAX_CPUS / 64] = {0}, all = UP((uint64_t)ncpu, 64) / 8;
+    if (set && copy_in(mask, umask, MIN(len, sizeof mask))) return -EFAULT;
+    if (!set && ((len & 7) || len < all)) return -EINVAL;
+    long r = proc_affinity(tid, set, mask);
+    return r || set ? r : copy_out(umask, mask, all) ? -EFAULT : (long)all;
 }
 
 static uint64_t cpu_ns(Thread *t, Proc *p, bool one) /* CLOCK_THREAD_CPUTIME_ID, or the whole process's */
@@ -702,8 +720,8 @@ static void call(Frame *f)
         if (a && copy_out(a, &r, 8)) r = -EFAULT;
         break;
     case 202: r = futex(t, a, b, c, d, arg[4], arg[5]); break;
-    case 203: r = 0; break;                                                    /* sched_setaffinity: a thread stays where it started */
-    case 204: r = sys_affinity(b, c); break;                                   /* sched_getaffinity: how many processors there are */
+    case 203: r = sys_affinity((int)a, b, c, true); break;                     /* sched_setaffinity */
+    case 204: r = sys_affinity((int)a, b, c, false); break;                    /* sched_getaffinity */
     case 218: t->tid_addr = a, r = t->nr[p->pids->level]; break;                              /* set_tid_address */
     case 164: r = a ? sys_settime(a, 1000000) : 0; break; /* settimeofday (the time zone is the programs' own affair) */
     case 159: r = sys_adjtime(a); break;

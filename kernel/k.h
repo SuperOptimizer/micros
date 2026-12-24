@@ -138,7 +138,8 @@ struct Cpu {
     /* sched.c: this processor's run queue; `lock` guards all of it and the state of every thread that lives here */
     Spin lock;
     Thread *rq_head, *rq_tail, *sleepers /* by wake time */, *prev /* who ran before cur, until the switch is finished */;
-    atomic_uint spare;  /* how many on the run queue another processor may take: processes' threads */
+    atomic_uint spare;  /* how many on the run queue any other processor may take: processes' threads */
+    atomic_uint bound;  /* how many on others' may be taken by this one and not by all */
     atomic_bool poked;  /* somebody has told it, idle, that there are some */
     uint64_t timer_ns; /* when the timer is set for; 0: not set */
     uint64_t switches, irqs, taken /* threads, from others' queues */;
@@ -395,6 +396,8 @@ struct Thread {
     bool in_kernel;               /* for a system call: whose time it is */
     int tid;
     int nice; /* -20 to 19: how long its turns are */
+    bool bound; /* only to run on these processors (cpu->lock): */
+    uint64_t may[MAX_CPUS / 64];
     atomic_uint attention; /* ATT_ bits: something to see to before it goes back to its program, or sleeps on */
     Thread *pnext;         /* the process's threads (proc->sig) */
     int nr[PID_DEEP];      /* tid, and what it is in the namespaces below, down to its own */
@@ -434,6 +437,9 @@ Thread *thread_spawn(void (*fn)(void *), void *arg, const char *name, int cpu); 
 Thread *thread_create(void (*fn)(void *), void *arg, const char *name, int cpu, Proc *p); /* not running until thread_start;
                                                                                              p: the process it is the thread of */
 void thread_start(Thread *t);
+bool thread_bind(Thread *t, const uint64_t mask[MAX_CPUS / 64]); /* it runs on these from now on; false: there is none of them */
+void thread_may(Thread *t, uint64_t mask[MAX_CPUS / 64]);         /* on which it does */
+void thread_as(Thread *new, Thread *t);                           /* on the same as t; not started yet */
 void thread_drop(Thread *t); /* one that thread_create made and nobody started */
 void mutex_lock(Mutex *m);
 void mutex_unlock(Mutex *m);
@@ -934,6 +940,7 @@ typedef struct Space_ { /* an address space and what is where in it: shared by a
     uint64_t args[3];   /* on its stack: where the arguments begin, where they end and the environment begins, and where that ends */
     Vma *vmas;          /* the ranges mmap gave out, highest first, neighbours merged */
     Vma *unforked;      /* the ranges, of all that is mapped, that a child is not to have (MADV_DONTFORK), in the same order */
+    Vma *wiped;         /* and those that a child has without their contents (MADV_WIPEONFORK) */
     DevMap *devs;       /* of them, those that are a device's */
     Image *image[2];    /* the pages it shares with others that run the same program, and the same dynamic linker, or null */
     RwLock lent;        /* held for reading while a disk writes straight into its pages or reads from them: none is given back meanwhile (after `lock`, and after a file's) */
@@ -1099,6 +1106,7 @@ long proc_setsid(Proc *p);
 long proc_getsid(Proc *p, int pid);
 long proc_group_in(int pgid, int sid); /* 0: there is such a group in that session */
 bool proc_orphans(int pgid); /* nobody in the group has a parent who could continue it: outside of it, in the same session */ /* getpgid, or with set >= 0 setpgid, of p itself (pid 0) or one of its children */
+long proc_affinity(int tid, bool set, uint64_t mask[MAX_CPUS / 64]);
 int proc_ppid(Proc *p);
 /* cred.c */
 #define ALL_CAPS ((1ul << 41) - 1)
@@ -1171,6 +1179,7 @@ Place proc_cwd(Proc *p);      /* its working directory, with references */
 bool proc_place(int pid, bool root, Place *at); /* or another's, or its root */
 void procs_new_root(View *ns, Place was, Place is); /* whoever has that for its root or its working directory in that view has the other now */
 void space_put(Space *s);
+bool vma_add(Vma **list, uint64_t start, uint64_t end);    /* (sys.c) the same */
 bool vma_remove(Vma **list, uint64_t start, uint64_t end); /* (sys.c) false: no memory to cut a range in two */
 
 /* library.c: files that processes map privately */

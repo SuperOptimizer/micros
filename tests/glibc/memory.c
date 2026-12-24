@@ -356,6 +356,30 @@ static void files(void)
     CHECK(!munmap(a, P) && !munmap(b, P));
 }
 
+/* Memory that a child has without what is in it (MADV_WIPEONFORK, 18; 19: with it again), and its own children as well. */
+static void wiped(void)
+{
+    enum { RW = PROT_READ | PROT_WRITE, WIPE = 18, KEEP = 19 };
+    char *a = map(NULL, 8 * P, RW, 0), *b, *c;
+    int st;
+    CHECK(a && (b = mmap(NULL, 2 * P, RW, MAP_SHARED | MAP_ANONYMOUS, -1, 0)) != MAP_FAILED && madvise(b, P, WIPE) == -1 && errno == EINVAL && !madvise(b, P, KEEP));
+    for (int i = 0; i < 8; i++) a[i * P] = 1, a[i * P + P - 1] = 2;
+    CHECK(!madvise(a + P, 4 * P, WIPE) && !madvise(a + 2 * P, P, KEEP) && !madvise(a + 6 * P, P, WIPE));
+    CHECK(!munmap(a + 4 * P, P) && map(a + 4 * P, P, RW, MAP_FIXED) == a + 4 * P); /* (what comes in its place is not) */
+    a[4 * P] = 1;
+    CHECK((c = mremap(a + 6 * P, P, 2 * P, MREMAP_MAYMOVE)) != MAP_FAILED); /* it goes along */
+    c[0] = c[P] = 5;
+    pid_t p = fork();
+    if (!p) {
+        int bad = a[0] != 1 || a[P] || a[2 * P - 1] || a[2 * P] != 1 || a[3 * P] || a[4 * P] != 1 || a[5 * P] != 1 || c[0] || c[P];
+        a[P] = 7, a[2 * P] = 7;
+        if (!(p = fork())) _exit(a[P] || a[2 * P] != 7);
+        waitpid(p, &st, 0);
+        _exit(bad | st);
+    }
+    CHECK(waitpid(p, &st, 0) == p && st == 0 && a[P] == 1 && a[2 * P - 1] == 2 && c[0] == 5 && c[P] == 5);
+    munmap(a, 6 * P), munmap(c, 2 * P), munmap(b, 2 * P);
+}
 static char *heap_end(char *to) { return (char *)syscall(12, to); } /* brk: the new end, or the old one (0: asks) */
 static int unmapped(const char *p) { return msync((void *)p, P, MS_ASYNC) == -1 && errno == ENOMEM; }
 /* What msync says of what is there and what is not; and memory that a child is not to have (MADV_DONTFORK, 10; 11: again to have). */
@@ -539,7 +563,8 @@ int main(int argc, char **argv)
         return failed;
     }
     promised();
-    synced(); /* (first: where small pages have been, there are no large ones) */
+    synced();
+    wiped(); /* (first: where small pages have been, there are no large ones) */
     /* room of our own, in which everything is where we say */
     char *room = map(NULL, 64 * M, PROT_NONE, MAP_NORESERVE), *big = (char *)(((uintptr_t)room + 2 * M - 1) & ~(2 * M - 1)), *a, *b;
     CHECK(room);

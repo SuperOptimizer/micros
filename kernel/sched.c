@@ -33,6 +33,8 @@ static void stack_put(void *s)
 void ctx_switch(uint64_t *save_sp, uint64_t sp);
 void thread_entry(void);
 
+static bool allowed(const Thread *t, const Cpu *c) { return !t->bound || (t->may[c->id / 64] >> c->id % 64 & 1); }
+
 /* t's processor, locked, with interrupts off already. It may have moved between our look and the lock: whoever moves a
    thread holds both processors' locks, so once we have the right one it stays. */
 static Cpu *home(Thread *t)
@@ -53,9 +55,20 @@ static uint64_t slice(const Thread *t)
     return MIN(ns, SLICE_MAX);
 }
 
+/* A processor that has nothing to do has to know whether there is something for it before it looks for that. */
+static void offer(Cpu *c, const Thread *t, bool on)
+{
+    if (!t->proc) return;
+    if (!t->bound) {
+        on ? atomic_fetch_add_explicit(&c->spare, 1, memory_order_relaxed) : atomic_fetch_sub_explicit(&c->spare, 1, memory_order_relaxed);
+        return;
+    }
+    for (int i = 0; i < ncpu; i++)
+        if (cpus[i] != c && allowed(t, cpus[i])) on ? atomic_fetch_add_explicit(&cpus[i]->bound, 1, memory_order_relaxed) : atomic_fetch_sub_explicit(&cpus[i]->bound, 1, memory_order_relaxed);
+}
 static void rq_push(Cpu *c, Thread *t)
 {
-    if (t->proc) atomic_fetch_add_explicit(&c->spare, 1, memory_order_relaxed);
+    offer(c, t, true);
     t->next = nullptr;
     if (c->rq_tail)
         c->rq_tail->next = t;
@@ -63,25 +76,25 @@ static void rq_push(Cpu *c, Thread *t)
         c->rq_head = t;
     c->rq_tail = t;
 }
-static Thread *rq_pop(Cpu *c, bool any) /* the first, or the first that another processor may have */
+static Thread *rq_pop(Cpu *c, const Cpu *to, const Thread *one) /* the first that is for `to`; `one`: that one, if it is there */
 {
     Thread **p = &c->rq_head, *t, *before = nullptr;
-    while ((t = *p) && !any && !t->proc) before = t, p = &t->next;
+    while ((t = *p) && (one ? t != one : to != c && (!t->proc || !allowed(t, to)))) before = t, p = &t->next;
     if (!t) return nullptr;
     *p = t->next;
     if (c->rq_tail == t) c->rq_tail = before;
-    if (t->proc) atomic_fetch_sub_explicit(&c->spare, 1, memory_order_relaxed);
+    offer(c, t, false);
     return t;
 }
 /* c has more to run than it can: another that has nothing to do is told, and will come and take one (steal). An idle
    processor says so first and looks at the queues after that (idle_loop), and we queue first and look for the idle after
    that: one of the two sees the other. */
-static void poke(Cpu *c)
+static void poke(Cpu *c, const Thread *t /* that one may have; null: any */)
 {
     atomic_thread_fence(memory_order_seq_cst);
     for (int i = 1; i < ncpu; i++) {
         Cpu *d = cpus[(c->id + (unsigned)i) % (unsigned)ncpu];
-        if (*(Thread *volatile *)&d->cur != d->idle || !atomic_load(&d->online) || atomic_exchange(&d->poked, true)) continue;
+        if (*(Thread *volatile *)&d->cur != d->idle || (t && !allowed(t, d)) || !atomic_load(&d->online) || atomic_exchange(&d->poked, true)) continue;
         lapic_ipi(d->apic_id, VEC_RESCHED);
         return;
     }
@@ -89,6 +102,7 @@ static void poke(Cpu *c)
 static bool spare(Cpu *c) /* does another processor have a thread to give away? */
 {
     atomic_thread_fence(memory_order_seq_cst);
+    if (atomic_load_explicit(&c->bound, memory_order_relaxed)) return true;
     for (int i = 0; i < ncpu; i++)
         if (cpus[i] != c && atomic_load_explicit(&cpus[i]->spare, memory_order_relaxed)) return true;
     return false;
@@ -97,10 +111,11 @@ static bool spare(Cpu *c) /* does another processor have a thread to give away? 
    trying for ours; if that was all that stopped us, the idle loop is back here at once. */
 static Thread *steal(Cpu *c)
 {
+    const bool bound = atomic_load_explicit(&c->bound, memory_order_relaxed);
     for (int i = 1; i < ncpu; i++) {
         Cpu *v = cpus[(c->id + (unsigned)i) % (unsigned)ncpu];
-        if (!atomic_load_explicit(&v->spare, memory_order_relaxed) || !spin_try(&v->lock)) continue;
-        Thread *t = rq_pop(v, false);
+        if ((!bound && !atomic_load_explicit(&v->spare, memory_order_relaxed)) || !spin_try(&v->lock)) continue;
+        Thread *t = rq_pop(v, c, nullptr);
         if (t) {
             if (v->fpu == t) v->fpu = nullptr; /* its registers there are old once it has run here */
             atomic_store(&t->cpu, c);
@@ -108,7 +123,7 @@ static Thread *steal(Cpu *c)
         }
         spin_release(&v->lock);
         if (!t) continue;
-        if (atomic_load_explicit(&v->spare, memory_order_relaxed)) poke(c); /* and there is more */
+        if (atomic_load_explicit(&v->spare, memory_order_relaxed)) poke(c, nullptr); /* and there is more */
         return t;
     }
     return nullptr;
@@ -123,7 +138,7 @@ static void enqueue(Cpu *c, Thread *t)
 {
     t->state = RUNNABLE;
     rq_push(c, t);
-    if (c->cur != c->idle && t->proc) poke(c);
+    if (c->cur != c->idle && t->proc) poke(c, t);
     if (c != this_cpu())
         lapic_ipi(c->apic_id, VEC_RESCHED);
     else if (c->cur == c->idle)
@@ -132,15 +147,66 @@ static void enqueue(Cpu *c, Thread *t)
         timer_set(c, now_ns() + slice(c->cur));
 }
 
+static void sleepers_add(Cpu *c, Thread *t, uint64_t wake_ns);
+static void sleepers_del(Cpu *c, Thread *t);
+static Cpu *some_cpu(const Thread *t) /* one that it may run on: that has nothing to do, if there is such; else each in turn */
+{
+    static atomic_uint rr;
+    Cpu *r = nullptr;
+    unsigned from = atomic_fetch_add(&rr, 1);
+    for (int i = 0; i < ncpu; i++) {
+        Cpu *d = cpus[(from + (unsigned)i) % (unsigned)ncpu];
+        if (!atomic_load(&d->online) || !allowed(t, d)) continue;
+        if (*(Thread *volatile *)&d->cur == d->idle && !*(Thread *volatile *)&d->rq_head) return d;
+        if (!r) r = d;
+    }
+    return r;
+}
+/* t, which may not be on c any more, goes to another processor, unless that has changed. left: c has just switched away from it, and nobody else touches it.
+   Whoever holds two processors' locks took that with the lower number first, or only tried for the second. */
+static void move(Cpu *c, Thread *t, bool left)
+{
+    for (bool again = true; again;) {
+        Cpu *d = some_cpu(t);
+        if (!d) d = c; /* (it is being changed) */
+        Cpu *a = c->id < d->id ? c : d, *b = a == c ? d : c;
+        spin_acquire(&a->lock);
+        if (b != a) spin_acquire(&b->lock);
+        again = false;
+        if (atomic_load(&t->cpu) != c || (!left && t->on_cpu)) {} /* it has gone, or will when it stops */
+        else if (allowed(t, c)) {
+            if (left) t->on_cpu = false;
+            if (left && t->state == RUNNABLE) enqueue(c, t);
+        } else if (d == c || !allowed(t, d))
+            again = true;
+        else {
+            const bool queued = !left && t->state == RUNNABLE && rq_pop(c, c, t), timed = t->timed;
+            const uint64_t until = t->wake_ns;
+            if (c->fpu == t) c->fpu = nullptr;
+            if (timed) sleepers_del(c, t);
+            atomic_store(&t->cpu, d);
+            t->on_cpu = false;
+            if (queued || t->state == RUNNABLE) enqueue(d, t);
+            else if (timed) {
+                sleepers_add(d, t, until);
+                if (d != this_cpu()) lapic_ipi(d->apic_id, VEC_RESCHED); /* (it sets its timer) */
+                else d->need_resched = true;
+            }
+        }
+        spin_release(&a->lock);
+        if (b != a) spin_release(&b->lock);
+    }
+}
 /* What the thread that has just been switched to owes the one before it: the lock sched() took, and its burial. */
 static void switched(void)
 {
     Cpu *c = this_cpu();
     Thread *p = c->prev;
     c->prev = nullptr;
-    p->on_cpu = false;
-    bool dead = p->state == DEAD;
+    bool dead = p->state == DEAD, away = !dead && p != c->idle && !allowed(p, c);
+    if (!away) p->on_cpu = false;
     spin_release(&c->lock);
+    if (away) move(c, p, true);
     if (atomic_load_explicit(&kmsg_news, memory_order_relaxed) && atomic_exchange(&kmsg_news, false)) poll_notify();
     if (dead) {
         stack_put(p->stack);
@@ -236,8 +302,8 @@ void sched(void)
         t->state = RUNNABLE, t->timed = false, t->why = TIMEDOUT;
         if (t != prev) rq_push(c, t); /* prev, whose time came before it had even left, is queued just below */
     }
-    if (prev->state == RUNNABLE && prev != c->idle) rq_push(c, prev);
-    Thread *next = rq_pop(c, true);
+    if (prev->state == RUNNABLE && prev != c->idle && allowed(prev, c)) rq_push(c, prev); /* (or it goes elsewhere: switched) */
+    Thread *next = rq_pop(c, c, nullptr);
     if (!next) next = steal(c);
     if (!next) next = c->idle;
     /* The timer: the next sleeper's wake-up, or sooner the end of this slice if another thread is waiting to run. */
@@ -248,7 +314,7 @@ void sched(void)
         spin_release(&c->lock);
         return;
     }
-    if (atomic_load_explicit(&c->spare, memory_order_relaxed)) poke(c);
+    if (atomic_load_explicit(&c->spare, memory_order_relaxed)) poke(c, nullptr);
     c->switches++;
     if (prev->xsave) thread_charge(prev, now); /* a process's, even if it has just left it */
     if (next->xsave) atomic_store_explicit(&next->since, now, memory_order_relaxed);
@@ -292,6 +358,41 @@ Thread *thread_create(void (*fn)(void *), void *arg, const char *name, int cpu, 
     sp[3] = (uint64_t)t, sp[6] = (uint64_t)thread_entry;
     t->sp = (uint64_t)sp;
     return t;
+}
+void thread_may(Thread *t, uint64_t mask[MAX_CPUS / 64])
+{
+    memset(mask, 0, MAX_CPUS / 8);
+    for (int i = 0; i < ncpu; i++)
+        if (atomic_load(&cpus[i]->online) && allowed(t, cpus[i])) mask[i / 64] |= 1ull << i % 64;
+}
+bool thread_bind(Thread *t, const uint64_t mask[MAX_CPUS / 64]) /* (whoever has t's process holds its lock: t is not gone) */
+{
+    bool some = false, all = true;
+    for (int i = 0; i < ncpu; i++) {
+        bool on = atomic_load(&cpus[i]->online), in = mask[i / 64] >> i % 64 & 1;
+        some |= on && in, all &= !on || in;
+    }
+    if (!some) return false;
+    uint64_t f = irq_save();
+    Cpu *c = home(t);
+    bool queued = !t->on_cpu && t->state == RUNNABLE && rq_pop(c, c, t); /* (what it is offered to is another matter now) */
+    t->bound = !all, memcpy(t->may, mask, sizeof t->may);
+    if (queued) rq_push(c, t);
+    bool away = !allowed(t, c), runs = t->on_cpu;
+    if (away && runs && c != this_cpu()) lapic_ipi(c->apic_id, VEC_RESCHED);
+    spin_release(&c->lock);
+    if (away && !runs) move(c, t, false);
+    irq_restore(f);
+    return true;
+}
+void thread_as(Thread *new, Thread *t)
+{
+    uint64_t f = irq_save();
+    Cpu *c = home(t);
+    new->bound = t->bound, memcpy(new->may, t->may, sizeof t->may);
+    spin_release(&c->lock);
+    if (!allowed(new, new->cpu)) atomic_store(&new->cpu, some_cpu(new));
+    irq_restore(f);
 }
 void thread_drop(Thread *t)
 {

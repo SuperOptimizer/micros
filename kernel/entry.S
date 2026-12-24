@@ -75,8 +75,9 @@ isr_return:
     iretq
 
 /* A process's `syscall`: rcx = where it goes on, r11 = its flags, interrupts off (FMASK), everything else still its own.
-   We build the same Frame an interrupt leaves, on the thread's kernel stack, and return the same way: iretq, which takes
-   any register values a process can ask for. (sysretq is quicker and does not: a fast path for later.) */
+   We build the same Frame an interrupt leaves, on the thread's kernel stack. If the process goes on just where it was, with rcx and r11 as `syscall` left
+   them, sysretq takes it back, which is quicker. Else (a signal, a new program, a debugger's flag) the way out is an interrupt's: iretq takes any values
+   there are. sysretq to an address that is none would fault in here with the process's stack (Intel's do): such a one goes the other way as well. */
     .globl syscall_entry
 syscall_entry:
     swapgs
@@ -108,7 +109,39 @@ syscall_entry:
     xor %ebp, %ebp
     call syscall                /* 22 words below a 16-aligned top */
     cli
-    jmp isr_return
+    mov 16(%rsp), %rcx
+    mov 80(%rsp), %r11
+    cmp %rcx, 136(%rsp)         /* rip */
+    jne isr_return
+    cmp %r11, 152(%rsp)         /* rflags */
+    jne isr_return
+    cmpq $0x23, 144(%rsp)       /* cs */
+    jne isr_return
+    cmpq $0x1b, 168(%rsp)       /* ss */
+    jne isr_return
+    mov %rcx, %rax
+    shr $47, %rax
+    jnz isr_return
+    test $0x10100, %r11d        /* RF, TF */
+    jnz isr_return
+    pop %rax
+    pop %rbx
+    pop %rcx
+    pop %rdx
+    pop %rsi
+    pop %rdi
+    pop %rbp
+    pop %r8
+    pop %r9
+    pop %r10
+    pop %r11
+    pop %r12
+    pop %r13
+    pop %r14
+    pop %r15
+    mov 40(%rsp), %rsp          /* (an NMI or a machine check that comes now has a stack of its own) */
+    swapgs
+    sysretq
 
 /* void user_enter(Frame *f): into a process for the first time, as if returning to it. Interrupts off. */
     .globl user_enter
