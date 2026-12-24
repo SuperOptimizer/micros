@@ -7,15 +7,6 @@
 
 enum { AF_INET = 2, AF_INET6 = 10, AF_PACKET = 17, O_NONBLOCK = 0x800, O_CLOEXEC = 0x80000, MSG_PEEK = 2, MSG_CTRUNC = 8, MSG_DONTWAIT = 0x40, MSG_ERRQUEUE = 0x2000, FRAMES = 1, RAW, ECHO, ICMP = 1, ICMP6 = 58, EVERY = 3 /* any protocol */, OPS = 4096, HEAD = 14 };
 typedef struct {
-    uint16_t code;
-    uint8_t yes, no;
-    uint32_t k;
-} Op;
-typedef struct {
-    int n;
-    Op op[];
-} Filter;
-typedef struct {
     uint16_t family, proto; /* (as on the wire) */
     int32_t card;
     uint16_t kind;
@@ -53,93 +44,6 @@ static uint16_t swap16(uint16_t v) { return (uint16_t)(v << 8 | v >> 8); }
 
 /* ---- filters ---- */
 
-enum { LD, LDX, ST, STX, ALU, JMP, RET, MISC };
-static bool sound(const Filter *f)
-{
-    for (int i = 0; i < f->n; i++) {
-        const Op *o = &f->op[i];
-        int left = f->n - i - 1, how = o->code & 0xe0, what = o->code & 0xf0, size = o->code & 0x18;
-        if (o->code > 0xff) return false;
-        switch (o->code & 7) {
-        case LD: case LDX:
-            if (how > 0xa0 || size == 0x18 || (how == 0x60 && o->k > 15)) return false;
-            if ((o->code & 7) == LDX && (how == 0x20 || how == 0x40)) return false;
-            if (how == 0xa0 && o->code != 0xb1) return false;
-            break;
-        case ST: case STX:
-            if (o->k > 15) return false;
-            break;
-        case ALU:
-            if (what > 0xa0 || ((what == 0x30 || what == 0x90) && !(o->code & 8) && !o->k)) return false;
-            break;
-        case JMP:
-            if (what > 0x40 || (!what ? o->k >= (uint32_t)left : o->yes >= left || o->no >= left)) return false;
-            break;
-        case RET: case MISC: break;
-        }
-    }
-    return f->n && (f->op[f->n - 1].code & 7) == RET;
-}
-typedef struct {
-    const uint8_t *p;
-    size_t len;
-    uint16_t proto;
-    int card;
-    uint8_t whose;
-} Seen;
-static uint32_t run(const Filter *f, const Seen *s) /* so much of it is wanted; 0: none */
-{
-    uint32_t a = 0, x = 0, mem[16] = {0};
-    for (int i = 0; i < f->n; i++) {
-        const Op *o = &f->op[i];
-        uint32_t v = o->k;
-        int kind = o->code & 7;
-        if (kind == LD || kind == LDX) {
-            int how = o->code & 0xe0, size = o->code & 0x18;
-            if (how == 0x20 || how == 0x40) { /* from the frame, there or x further on */
-                uint64_t at = (uint64_t)v + (how == 0x40 ? x : 0);
-                size_t n = size == 0 ? 4 : size == 8 ? 2 : 1;
-                if (how == 0x20 && v >= 0xfffff000) { /* what is not in it */
-                    v -= 0xfffff000;
-                    v = v == 0 ? s->proto : v == 4 ? s->whose : v == 8 ? (uint32_t)s->card : v == 28 ? (s->card == 1 ? 772 : 1) : 0;
-                } else if (at + n > s->len) return 0;
-                else v = n == 4 ? get32(s->p + at) : n == 2 ? get16(s->p + at) : s->p[at];
-            } else if (how == 0x60) v = mem[v];
-            else if (how == 0x80) v = (uint32_t)s->len;
-            else if (how == 0xa0) { /* four times the low half of a byte: the length of an IP head */
-                if (v >= s->len) return 0;
-                v = (s->p[v] & 15) * 4u;
-            }
-            kind == LD ? (a = v) : (x = v);
-        } else if (kind == ST) mem[v] = a;
-        else if (kind == STX) mem[v] = x;
-        else if (kind == ALU) {
-            if (o->code & 8) v = x;
-            switch (o->code >> 4) {
-            case 0: a += v; break;
-            case 1: a -= v; break;
-            case 2: a *= v; break;
-            case 3: case 9:
-                if (!v) return 0;
-                a = o->code >> 4 == 3 ? a / v : a % v;
-                break;
-            case 4: a |= v; break;
-            case 5: a &= v; break;
-            case 6: a = v < 32 ? a << v : 0; break;
-            case 7: a = v < 32 ? a >> v : 0; break;
-            case 8: a = -a; break;
-            case 10: a ^= v; break;
-            }
-        } else if (kind == JMP) {
-            if (o->code & 8) v = x;
-            int how = o->code >> 4;
-            i += !how ? (int)o->k : (how == 1 ? a == v : how == 2 ? a > v : how == 3 ? a >= v : (a & v) != 0) ? o->yes : o->no;
-        } else if (kind == RET) return (o->code & 0x18) == 0x10 ? a : v;
-        else if (o->code & 0x80) a = x;
-        else x = a;
-    }
-    return 0;
-}
 static void filter_put(Sock *s, Filter *f) /* another, or none */
 {
     uint64_t fl = spin_lock(&socks);
@@ -157,10 +61,10 @@ static long filter_in(Sock *s, uint64_t at, uint64_t len)
     if (len < sizeof h) return -EINVAL;
     if (copy_in(&h, at, sizeof h)) return -EFAULT;
     if (!h.n || h.n > OPS) return -EINVAL;
-    Filter *f = kmalloc(sizeof *f + h.n * sizeof(Op));
+    Filter *f = kmalloc(sizeof *f + h.n * sizeof(BpfOp));
     if (!f) return -ENOMEM;
     f->n = h.n;
-    long r = copy_in(f->op, h.p, h.n * sizeof(Op)) ? -EFAULT : sound(f) ? 0 : -EINVAL;
+    long r = copy_in(f->op, h.p, h.n * sizeof(BpfOp)) ? -EFAULT : bpf_sound(f) ? 0 : -EINVAL;
     return r ? kfree(f), r : (filter_put(s, f), 0);
 }
 
@@ -169,7 +73,7 @@ static long filter_in(Sock *s, uint64_t at, uint64_t len)
 /* p, len: what it gets; from: whose address goes with it. A lot's who[] says the rest: how long it was, what is known of its checksum and how far it could still go, whom it was for. */
 static void give(Sock *s, const Seen *n, const void *from, uint32_t fromlen, uint32_t state, Ip dst)
 {
-    uint32_t want = s->filter ? run(s->filter, n) : ~0u;
+    uint32_t want = s->filter ? bpf_run(s->filter, n) : ~0u;
     if (!want) return;
     uint32_t len = (uint32_t)MIN(want, n->len);
     Lot *q = lot_new(len, from, fromlen);
@@ -186,7 +90,7 @@ static void frame(int card, const uint8_t *f, size_t len, bool good, uint8_t who
     for (Sock *s = all; s; s = s->next) {
         if (s->kind != FRAMES || (s->card && s->card != card) || (whose == 4 ? s->proto != EVERY : s->proto != EVERY && s->proto != proto)) continue;
         size_t skip = s->bare ? HEAD : 0;
-        give(s, &(Seen){f + skip, len - skip, proto, card, whose}, &from, sizeof from, 1 | (good ? 8 : 0) /* USER; CSUMNOTREADY: not to be looked at */, 0);
+        give(s, &(Seen){f + skip, len - skip, proto, card, whose, false}, &from, sizeof from, 1 | (good ? 8 : 0) /* USER; CSUMNOTREADY: not to be looked at */, 0);
     }
     spin_unlock(&socks, fl);
 }
@@ -214,7 +118,7 @@ void packet_ip(Ip src, Ip dst, uint8_t proto, uint8_t ttl, const uint8_t *ip, si
         if (echo && (len < hl + 8 || ip[hl] != (six ? 129 : 0) || get16(ip + hl + 4) != s->id)) continue;
         if (six && proto == ICMP6 && (s->deaf[ip[hl] >> 5] >> (ip[hl] & 31) & 1)) continue;
         size_t skip = echo || six ? hl : 0;
-        give(s, &(Seen){ip + skip, len - skip, six ? 0x86dd : 0x800, 0, 0}, &from, sizeof from, ttl, dst);
+        give(s, &(Seen){ip + skip, len - skip, six ? 0x86dd : 0x800, 0, 0, false}, &from, sizeof from, ttl, dst);
     }
     spin_unlock(&socks, fl);
 }

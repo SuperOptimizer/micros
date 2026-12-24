@@ -241,7 +241,7 @@ static void pid_status(Text *x, const ProcInfo *i)
     if (i->state != 'Z') say(x, "VmPeak:\t%8lu kB\nVmSize:\t%8lu kB\nVmLck:\t%8u kB\nVmHWM:\t%8lu kB\nVmRSS:\t%8lu kB\nVmSwap:\t%8u kB\n", all, all, 0, there, there, 0);
     say(x, "Threads:\t%d\nSigQ:\t0/0\nSigPnd:\t%016lx\nShdPnd:\t%016lx\nSigBlk:\t%016lx\nSigIgn:\t%016lx\nSigCgt:\t%016lx\n", i->nthreads, i->mine, i->pending, i->blocked, i->ignored, i->caught);
     say(x, "CapInh:\t%016lx\nCapPrm:\t%016lx\nCapEff:\t%016lx\nCapBnd:\t%016lx\nCapAmb:\t%016lx\n", c.inh, c.perm, c.eff, c.bound, c.amb);
-    say(x, "NoNewPrivs:\t%d\nSeccomp:\t0\nCpus_allowed:\t%lx\nCpus_allowed_list:\t0-%d\n", c.no_new, ncpu < 64 ? (1ul << ncpu) - 1 : ~0ul, ncpu - 1);
+    say(x, "NoNewPrivs:\t%d\nSeccomp:\t%d\nSeccomp_filters:\t%d\nCpus_allowed:\t%lx\nCpus_allowed_list:\t0-%d\n", c.no_new, i->rules ? 2 : 0, i->rules, ncpu < 64 ? (1ul << ncpu) - 1 : ~0ul, ncpu - 1);
     cred_put(&c);
 }
 static void limits(Text *x, int pid)

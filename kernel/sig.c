@@ -14,7 +14,7 @@ enum { SIGILL = 4, SIGTRAP = 5, SIGBUS = 7, SIGFPE = 8, SIGKILL = 9, SIGSEGV = 1
        SIGTSTP = 20, SIGTTIN = 21, SIGTTOU = 22, SIGURG = 23, SIGWINCH = 28 };
 #define BIT(sig)    (1ull << ((sig) - 1))
 #define UNBLOCKABLE (BIT(SIGKILL) | BIT(SIGSTOP))
-#define FAULTS      (BIT(SIGILL) | BIT(SIGTRAP) | BIT(SIGBUS) | BIT(SIGFPE) | BIT(SIGSEGV))
+#define FAULTS      (BIT(SIGILL) | BIT(SIGTRAP) | BIT(SIGBUS) | BIT(SIGFPE) | BIT(SIGSEGV) | BIT(31) /* SIGSYS */)
 /* what does nothing unless the program says otherwise */
 #define DFL_IGNORE  (BIT(SIGCHLD) | BIT(SIGURG) | BIT(SIGWINCH) | BIT(SIGCONT) | BIT(SIGSTOP) | BIT(SIGTSTP) | BIT(SIGTTIN) | BIT(SIGTTOU))
 
@@ -126,14 +126,15 @@ bool sig_child(Proc *parent, Proc *child)
         sig_send(parent, 0, SIGCHLD, &(SigInfo){.code = killed ? 2 : 1, .pid = child->pid, .uid = (int32_t)child->cred.uid, .val = (uint64_t)(killed ? child->status & 0x7f : child->status >> 8)});
     return a.handler == SIG_IGN || (a.flags & SA_NOCLDWAIT);
 }
-bool sig_fault(int sig, int code, uint64_t addr)
+bool sig_fault(int sig, int code, uint64_t addr) { return sig_fault_with(sig, (SigInfo){.code = code, .val = addr}); }
+bool sig_fault_with(int sig, SigInfo with)
 {
     Thread *t = this_thread();
     Proc *p = t->proc;
     uint64_t f = spin_lock(&p->sig);
     bool caught = p->act[sig - 1].handler > SIG_IGN && !(t->sigmask & BIT(sig)); /* blocked or not caught: the fault is the end */
     if (caught) {
-        t->sigpending |= BIT(sig), t->fault = (SigInfo){.code = code, .val = addr};
+        t->sigpending |= BIT(sig), t->fault = with;
         atomic_fetch_or(&t->attention, ATT_SIG); /* seen on the way out of this very exception */
     }
     spin_unlock(&p->sig, f);
@@ -203,12 +204,14 @@ static bool frame_push(Thread *t, Frame *f, int sig, const SigInfo *info, const 
         .mc = {f->r8, f->r9, f->r10, f->r11, f->r12, f->r13, f->r14, f->r15, f->rdi, f->rsi, f->rbp, f->rbx, f->rdx, f->rax, f->rcx, f->rsp, f->rip,
                f->rflags, (uint16_t)f->cs, 0, 0, (uint16_t)f->ss, fault ? f->err : 0, fault ? f->vec : 0, mask, fault ? info->val : 0, fp, {0}},
         .mask = mask,
-        .info = {sig, 0, info->code},
+        .info = {sig, info->err, info->code},
     };
     if (sig == SIGCHLD)
         fr.info[4] = info->pid, fr.info[6] = (int32_t)info->val;
-    else if (fault)
+    else if (fault) {
         memcpy(&fr.info[4], &info->val, 8);
+        if (sig == 31) fr.info[6] = info->pid, fr.info[7] = info->uid;
+    }
     else
         fr.info[4] = info->pid, fr.info[5] = info->uid, memcpy(&fr.info[6], &info->val, 8);
     fl = irq_save();

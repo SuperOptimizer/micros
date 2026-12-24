@@ -234,7 +234,8 @@ Ubuntu 24.04's base system on a volume and links to it in `/`, its bash, coreuti
 `useradd`, `su`, `dpkg -i` and `apt install` from a local archive say what they say on Linux. A process has user and group ids, capabilities and
 securebits; files have owners, on volumes too (`tools/mfs.py put --owners` keeps those of the files it puts there); programs with the setuid bit run as
 their owner. Files have attributes with names (`setfattr`; `kernel/attr.c`), on our volumes, on ext4 as Linux has them there, and in memory; so also access lists (`setfacl`,
-with what a directory gives to new files) and programs with capabilities of their own (`setcap`). All of a file's have to fit into 4 KiB on ext4, as on Linux. What is missing: namespaces other than of mounts.
+with what a directory gives to new files) and programs with capabilities of their own (`setcap`). All of a file's have to fit into 4 KiB on ext4, as on Linux. A process can give up system calls for good, by a filter of its own
+(`seccomp`; `kernel/seccomp.c`), and all it starts has given them up too. What is missing: namespaces other than of mounts.
 
 **Ubuntu itself starts, too:** with a whole Ubuntu 24.04 on a volume, and `root=LABEL=ubuntu init=/sbin/init` on the command line, its own systemd takes over: journald, udevd, resolved, logind, D-Bus,
 rsyslog and cron run, no unit fails, and one can log in on the screen, where Alt and F2 have a second login, and on the serial console. udev finds the disks (`/dev/disk/by-id`) and names the card (`enp0s4`), systemd-networkd gets it an address by DHCP and tells
@@ -415,6 +416,7 @@ requeue is written and not tested: the C library the tests are linked against do
                          programs map, and the same;
                          sys.c: system calls, and memory's; procfs.c: what is in /proc
     kernel/cred.c        users, groups and capabilities: who may do what; attr.c: attributes with names, access lists, the capabilities of programs
+    kernel/seccomp.c     which system calls a thread may still make; bpf.c: the programs that say so, and which packets a socket gets
     kernel/sig.c         signals and alarms; futex.c: what the C library's locks sleep on
     kernel/fs.c          the file tree, descriptors, pipes and the file system calls; initrd.c: the archive it starts as;
                          mount.c: what is mounted where, and for whom; inotify.c: who hears of what happens to files; kmsg.c: what the kernel has said

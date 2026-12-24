@@ -594,6 +594,11 @@ static void call(Frame *f)
     uint64_t nr = f->rax;
     long r;
     irq_on();
+    if (t->rules && rules_stop(f, &r)) {
+        f->rax = (uint64_t)r;
+        if (atomic_load(&t->attention)) sig_deliver(f, -1);
+        return;
+    }
     switch (nr) {
     case 9: r = sys_mmap(p, a, b, c, d, arg[4], arg[5]); break;
     case 10: r = sys_mprotect(s, a, b, c); break;
@@ -693,6 +698,7 @@ static void call(Frame *f)
     case 309:                                                                  /* getcpu: where this thread runs, and stays */
         r = (a && copy_out(a, &this_cpu()->id, 4)) || (b && copy_out(b, zero, 4)) ? -EFAULT : 0;
         break;
+    case 317: r = rules_set(a, b, c); break;                                   /* seccomp */
     case 318: r = sys_getrandom(a, b); break;
     case 434: r = pidfd_open(p, a, b); break;
     case 312: { /* kcmp: whether two processes' files are the same open one */

@@ -334,10 +334,36 @@ void smp_call(void (*fn)(void *), void *arg); /* fn on every other running proce
 typedef struct {
     Thread *head, *tail; /* guarded by the lock of whatever is being waited for */
 } WaitQ;
-typedef struct { /* what comes with a signal: siginfo's si_code, the sender or the child, and a status or an address */
+typedef struct { /* what comes with a signal: siginfo's si_code, the sender or the child, and a status or an address. SIGSYS: pid the call's number, uid what kind of processor */
     int32_t code, pid, uid;
     uint64_t val;
+    int32_t err;
 } SigInfo;
+typedef struct { /* bpf.c */
+    uint16_t code;
+    uint8_t yes, no;
+    uint32_t k;
+} BpfOp;
+typedef struct {
+    int n;
+    BpfOp op[];
+} Filter;
+typedef struct { /* what it looks at */
+    const uint8_t *p;
+    size_t len;
+    uint16_t proto;
+    int card;
+    uint8_t whose;
+    bool native; /* numbers are as the processor has them, not as on the wire */
+} Seen;
+bool bpf_sound(const Filter *f);
+uint32_t bpf_run(const Filter *f, const Seen *s); /* so much of it is wanted; 0: none */
+typedef struct Rules Rules; /* seccomp.c: which calls a thread may make, and what becomes of the others */
+bool rules_stop(Frame *f, long *r); /* the running thread, which has some: true: the call is not made, and r is what it returns */
+long rules_set(uint64_t op, uint64_t flags, uint64_t args);
+Rules *rules_ref(Rules *r);
+void rules_put(Rules *r);
+uint32_t rules_count(const Rules *r);
 struct Thread {
     uint64_t sp; /* its stack pointer while it is not running (entry.S, ctx_switch) */
     void *stack;
@@ -380,6 +406,7 @@ struct Thread {
     int still;         /* it has a file locked: a fault may not wait for one (share.c) */
     bool as_real;      /* access: what the real user may is asked for */
     uint32_t walk_how; /* openat2: what the way to the file may not be (fs.c, walk) */
+    Rules *rules;  /* (its own to read; proc->sig) or null: it may make any call */
     SigInfo fault; /* what goes with the signal an instruction of its own raised */
     uint64_t alt_sp, alt_size; /* sigaltstack */
     uint32_t alt_flags;
@@ -1012,7 +1039,7 @@ bool proc_cred(int pid, Cred *c); /* cred_of another; false: it is no more */
 bool proc_sees(int pid); /* the running thread may look into it */
 void proc_owner(int pid, bool always, uint32_t *uid, uint32_t *gid); /* whose its files in /proc are; always: hidden or not */
 typedef struct { /* what /proc tells of one, or of its thread `tid` */
-    int pid, tid, ppid, pgid, sid, nthreads, nice, adj, tty, fg;
+    int pid, tid, ppid, pgid, sid, nthreads, nice, adj, tty, fg, rules;
     char state, name[16];
     uint32_t umask, cpu;
     uint64_t born, spent[2], kids[2], blocked, mine, pending, ignored, caught; /* signals; mine: sent to the thread */
@@ -1079,6 +1106,7 @@ int sig_halt(Proc *p, int sig, bool orphans); /* p->sig held: such a one has com
 bool sig_go(Proc *p); /* p->sig held: SIGCONT has come; true: p had been standing still */
 void sig_news(Proc *parent, Proc *child, int code, int status); /* SIGCHLD for that */
 bool sig_child(Proc *parent, Proc *child); /* SIGCHLD for a child's end; true: the parent wants no zombie of it */
+bool sig_fault_with(int sig, SigInfo with);
 bool sig_fault(int sig, int code, uint64_t addr); /* the running thread's own fault: true if a handler of its will take it */
 void sig_retarget(Proc *p);                /* p->sig held: the process's pending signals offered to its threads again */
 void sig_exec(Proc *p, Thread *t);         /* handlers do not survive an exec */

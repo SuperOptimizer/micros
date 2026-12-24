@@ -376,7 +376,7 @@ bool proc_info(int pid, int tid, ProcInfo *i)
             if (tid && t->tid != tid) continue;
             thread_times(t, i->spent);
             if (i->state != 'R') i->state = thread_waits(t) ? 'S' : 'R';
-            i->nice = t->nice, i->cpu = atomic_load(&t->cpu)->id, i->blocked = t->sigmask, i->mine = t->sigpending;
+            i->rules = (int)rules_count(t->rules), i->nice = t->nice, i->cpu = atomic_load(&t->cpu)->id, i->blocked = t->sigmask, i->mine = t->sigpending;
             if (tid) memcpy(i->name, t->name, sizeof i->name);
         }
         if (p->stopped && i->state != 'Z') i->state = 'T';
@@ -534,7 +534,7 @@ long proc_rename(int pid, int tid, const char *name)
 }
 long proc_prctl(Proc *p, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e)
 {
-    enum { SET_PDEATHSIG = 1, GET_PDEATHSIG, GET_DUMPABLE, SET_DUMPABLE, SET_NAME = 15, GET_NAME, SET_TIMERSLACK = 29, GET_TIMERSLACK, SET_SUBREAPER = 36, GET_SUBREAPER,
+    enum { SET_PDEATHSIG = 1, GET_PDEATHSIG, GET_DUMPABLE, SET_DUMPABLE, SET_NAME = 15, GET_NAME, GET_SECCOMP = 21, SET_SECCOMP, SET_TIMERSLACK = 29, GET_TIMERSLACK, SET_SUBREAPER = 36, GET_SUBREAPER,
            SET_THP = 41, GET_THP };
     Thread *t = me();
     char name[16] = "";
@@ -552,6 +552,8 @@ long proc_prctl(Proc *p, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_
         return 0;
     case GET_NAME: return copy_out(b, t->name, sizeof t->name);
     case SET_TIMERSLACK: case SET_THP: return 0;
+    case GET_SECCOMP: return t->rules ? 2 : 0; /* (who may make but four calls does not get here) */
+    case SET_SECCOMP: return b == 1 ? rules_set(0, 0, 0) : b == 2 ? rules_set(1, 0, c) : -EINVAL;
     case GET_TIMERSLACK: return 1;
     case GET_THP: return 0;
     case SET_SUBREAPER: return p->heir = b != 0, 0;
@@ -1015,7 +1017,7 @@ long proc_clone(Frame *f, uint64_t flags, uint64_t stack, uint64_t ptid, uint64_
         spin_unlock(&p->sig, fl);
     }
     n->tid = id, n->tid_addr = flags & CHILD_CLEARTID ? ctid : 0;
-    n->sigmask = t->sigmask, n->nice = t->nice;
+    n->sigmask = t->sigmask, n->nice = t->nice, n->rules = rules_ref(t->rules);
     if (!(flags & VM)) n->alt_sp = t->alt_sp, n->alt_size = t->alt_size, n->alt_flags = t->alt_flags;
     n->fsbase = flags & SETTLS ? tls : rdmsr(MSR_FS_BASE), n->gsbase = rdmsr(MSR_KERNEL_GS_BASE);
     fl = irq_save();
@@ -1027,6 +1029,8 @@ long proc_clone(Frame *f, uint64_t flags, uint64_t stack, uint64_t ptid, uint64_
         fl = spin_lock(&p->sig);
         bool dying = p->exiting;
         if (p->stopped) atomic_fetch_or(&n->attention, ATT_STOP);
+        Rules *was = n->rules;
+        n->rules = rules_ref(t->rules), rules_put(was); /* (another may have given all threads more of them meanwhile) */
         if (!dying) n->pnext = p->threads, p->threads = n, p->nthreads++;
         spin_unlock(&p->sig, fl);
         if (dying) { /* the process is ending under us: no new thread, and we are about to find out why */
