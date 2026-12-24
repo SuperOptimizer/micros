@@ -474,7 +474,7 @@ static long name(Sock *s, uint32_t port)
     else if (port) r = taken(s->protocol, port) ? -EADDRINUSE : (s->port = port, 0);
     else {
         static uint32_t next = 0xffffefff;
-        for (port = (uint32_t)this_thread()->proc->pid; taken(s->protocol, port);) port = next--;
+        for (port = (uint32_t)this_thread()->proc->nr[this_thread()->proc->pids->level]; taken(s->protocol, port);) port = next--;
         s->port = port;
     }
     spin_unlock(&socks, fl);

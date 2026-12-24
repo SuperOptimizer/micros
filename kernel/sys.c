@@ -422,26 +422,17 @@ static long sys_getrandom(uint64_t buf, uint64_t n)
     }
     return (long)n;
 }
-char host_name[65] = "micros", domain_name[65] = "(none)";
 static long sys_uname(uint64_t buf)
 {
     char names[6][65] = {"Linux" /* whose system calls these are */, "", "6.6.0-micros", "micros", "x86_64", ""};
-    memcpy(names[1], host_name, sizeof host_name), memcpy(names[5], domain_name, sizeof domain_name);
+    uts_name(false, names[1]), uts_name(true, names[5]);
     return copy_out(buf, names, sizeof names);
-}
-long name_set(bool domain, const char *t, size_t n)
-{
-    char s[65] = "";
-    if (!can(CAP_SYS_ADMIN)) return -EPERM;
-    if (n > 64) return -EINVAL;
-    memcpy(s, t, n), memcpy(domain ? domain_name : host_name, s, sizeof s);
-    return 0;
 }
 static long sys_setname(bool domain, uint64_t from, uint64_t n)
 {
     char s[64];
     if (n > sizeof s) return -EINVAL;
-    return copy_in(s, from, n) ? -EFAULT : name_set(domain, s, n);
+    return copy_in(s, from, n) ? -EFAULT : uts_set(domain, s, n);
 }
 static long sys_settime(uint64_t at, uint64_t unit) /* the time of day, in seconds and `unit`s to a second */
 {
@@ -533,7 +524,7 @@ static long sys_sysinfo(uint64_t buf)
         uint16_t procs, pad;
         uint64_t totalhigh, freehigh;
         uint32_t unit;
-    } s = {.uptime = now_ns() / 1000000000, .totalram = pmm_total_bytes(), .freeram = pmm_free_bytes(), .procs = (uint16_t)MIN(proc_pids(nullptr, 0), 65535), .unit = 1};
+    } s = {.uptime = now_ns() / 1000000000, .totalram = pmm_total_bytes(), .freeram = pmm_free_bytes(), .procs = (uint16_t)MIN(proc_pids(this_thread()->proc->pids, nullptr, 0), 65535), .unit = 1};
     return copy_out(buf, &s, sizeof s);
 }
 static long sys_affinity(uint64_t len, uint64_t umask)
@@ -584,14 +575,42 @@ void syscall(Frame *f)
     call(f);
     side(t, false);
 }
+/* Of a call from a namespace with numbers of its own: those of processes and groups as the kernel has them. */
+static void numbers_in(uint64_t nr, uint64_t a[6])
+{
+    enum { NOBODY = 0x7fffffff };
+    int n = (int)a[0], m = (int)a[1];
+    #define SET(i, v) (void)(m = (v), a[i] = (uint64_t)(int64_t)(m == -1 ? NOBODY : m))
+    switch (nr) {
+    case 61: case 62: /* wait4, kill */
+        if (n > 0) SET(0, pid_real(n));
+        else if (n < -1) n = group_real(-n), a[0] = (uint64_t)(int64_t)(n == -1 ? -NOBODY : -n);
+        break;
+    case 247: /* waitid */
+        if (n == 1) SET(1, pid_real(m));
+        else if (n == 2 && m) SET(1, group_real(m));
+        break;
+    case 109: /* setpgid */
+        SET(0, pid_real(n));
+        if ((n = (int)a[1]) > 0) SET(1, pid_real(n) == -1 ? group_real(n) : pid_real(n));
+        break;
+    case 140: case 141:
+        if (!n || n == 1) SET(1, n ? group_real(m) : pid_real(m));
+        break;
+    case 234: case 297: case 312: /* tgkill, rt_tgsigqueueinfo, kcmp: both */
+        SET(1, pid_real(m));
+        [[fallthrough]];
+    case 121: case 124: case 129: case 142: case 143: case 144: case 145: case 148: case 200: case 203: case 204: case 302: case 434: SET(0, pid_real(n));
+    }
+    #undef SET
+}
 static void call(Frame *f)
 {
     static atomic_ulong warned[8];
     Thread *t = this_thread();
     Proc *p = t->proc;
     Space *s = p->space;
-    const uint64_t arg[6] = {f->rdi, f->rsi, f->rdx, f->r10, f->r8, f->r9}, a = arg[0], b = arg[1], c = arg[2], d = arg[3], zero[18] = {0};
-    uint64_t nr = f->rax;
+    uint64_t nr = f->rax, arg[6] = {f->rdi, f->rsi, f->rdx, f->r10, f->r8, f->r9};
     long r;
     irq_on();
     if (t->rules && rules_stop(f, &r)) {
@@ -599,6 +618,8 @@ static void call(Frame *f)
         if (atomic_load(&t->attention)) sig_deliver(f, -1);
         return;
     }
+    if (p->pids->level) numbers_in(nr, arg);
+    const uint64_t a = arg[0], b = arg[1], c = arg[2], d = arg[3], zero[18] = {0};
     switch (nr) {
     case 9: r = sys_mmap(p, a, b, c, d, arg[4], arg[5]); break;
     case 10: r = sys_mprotect(s, a, b, c); break;
@@ -628,13 +649,13 @@ static void call(Frame *f)
     case 151: r = sys_mlockall(s, a); break;
     case 152: s->upfront = false, r = 0; break;                                /* munlockall */
     case 35: r = sys_sleep(a, b, false, 0); break;                                /* nanosleep */
-    case 39: r = p->pid; break;                                                /* getpid */
+    case 39: r = p->nr[p->pids->level]; break;                                                /* getpid */
     case 140: r = proc_nice(p, (int)a, (int)b, nullptr); break;                /* getpriority */
     case 141: r = proc_nice(p, (int)a, (int)b, &(int){(int)c}); break;         /* setpriority */
-    case 186: r = t->tid; break;                                               /* gettid */
-    case 56: r = proc_clone(f, a, b, c, d, arg[4]); break;                     /* clone */
-    case 57: r = proc_clone(f, 0, 0, 0, 0, 0); break;                          /* fork */
-    case 58: r = proc_clone(f, 0x4100, 0, 0, 0, 0); break;                     /* vfork */
+    case 186: r = t->nr[p->pids->level]; break;                                               /* gettid */
+    case 56: r = proc_clone(f, &(Clone){.flags = a & 0xffffffff, .stack = b, .ptid = c, .pidfd = c, .ctid = d, .tls = arg[4]}); break;                     /* clone */
+    case 57: r = proc_clone(f, &(Clone){0}); break;                          /* fork */
+    case 58: r = proc_clone(f, &(Clone){.flags = 0x4100}); break;                     /* vfork */
     case 59: r = proc_exec(f, a, b, c); break;                                 /* execve */
     case 60: thread_die((int)(a & 0xff) << 8);                                 /* exit: this thread */
     case 231: proc_exit((int)(a & 0xff) << 8);                                 /* exit_group: all of them */
@@ -650,10 +671,10 @@ static void call(Frame *f)
         break;
     case 109: r = proc_pgid(p, (int)a, (int)b); break;                         /* setpgid */
     case 110: r = proc_ppid(p); break;                                         /* getppid */
-    case 111: r = p->pgid; break;                                              /* getpgrp */
+    case 111: r = p->gr[p->pids->level]; break;                                              /* getpgrp */
     case 112: r = proc_setsid(p); break;                          /* setsid */
-    case 121: r = proc_pgid(p, (int)a, -1); break;                             /* getpgid */
-    case 124: r = proc_getsid(p, (int)a); break;                                              /* getsid */
+    case 121: r = group_said((int)proc_pgid(p, (int)a, -1)); break;                             /* getpgid */
+    case 124: r = group_said((int)proc_getsid(p, (int)a)); break;                                              /* getsid */
     case 135: r = a == 0xffffffff || !(a & 0xff) ? 0 : -EINVAL; break;          /* personality: Linux's, whatever is asked beside that */
     case 142: r = b ? 0 : -EINVAL; break;                                      /* sched_setparam and the like: there is one way of taking turns */
     case 143: r = b ? copy_out(b, zero, 4) : -EINVAL; break;                   /* sched_getparam */
@@ -666,10 +687,8 @@ static void call(Frame *f)
     case 170: case 171: r = sys_setname(nr == 171, a, b); break; /* sethostname, setdomainname */
     case 247: r = proc_waitid(p, (int)a, (int)b, c, d, arg[4]); break;         /* waitid */
     case 251: case 252: r = 0; break;                                          /* ioprio_set, ioprio_get: none */
-    case 272:                                                                  /* unshare: what is always one's own; what it sees mounted; and there are no other namespaces */
-        r = a & ~0x70e00ull ? -EINVAL : a & 0x400 ? files_own(p) : 0;
-        if (!r && (a & 0x20000)) r = p->nthreads > 1 ? -EINVAL : ns_own(p);
-        break;
+    case 272: r = sys_unshare(p, a); break;
+    case 435: r = sys_clone3(f, a, b); break;
     case 308: r = sys_setns(p, a, b); break;
     case 324: r = !a ? 0 : -EINVAL; break;                                      /* membarrier: none of its kinds */
     case 424:                                                                  /* pidfd_send_signal */
@@ -685,7 +704,7 @@ static void call(Frame *f)
     case 202: r = futex(t, a, b, c, d, arg[4], arg[5]); break;
     case 203: r = 0; break;                                                    /* sched_setaffinity: a thread stays where it started */
     case 204: r = sys_affinity(b, c); break;                                   /* sched_getaffinity: how many processors there are */
-    case 218: t->tid_addr = a, r = t->tid; break;                              /* set_tid_address */
+    case 218: t->tid_addr = a, r = t->nr[p->pids->level]; break;                              /* set_tid_address */
     case 164: r = a ? sys_settime(a, 1000000) : 0; break; /* settimeofday (the time zone is the programs' own affair) */
     case 159: r = sys_adjtime(a); break;
     case 305: r = a ? -EINVAL : sys_adjtime(b); break; /* clock_adjtime */
@@ -712,7 +731,7 @@ static void call(Frame *f)
     default:
         if (fs_syscall(p, nr, arg, &r) || sock_syscall(p, nr, arg, &r) || epoll_syscall(p, nr, arg, &r)) break;
         /* said once a call: what a program wanted that is not here. Not for the two every program tries and none needs. */
-        if (nr != 334 /* rseq */ && nr != 250 /* keyctl */ && nr != 435 /* clone3: the C library falls back to clone */ &&
+        if (nr != 334 /* rseq */ && nr != 250 /* keyctl */ &&
             !(atomic_fetch_or(&warned[nr >> 6 & 7], 1ul << (nr & 63)) >> (nr & 63) & 1))
             kprintf("proc %d (%s): system call %lu is not here\n", p->pid, p->name, nr);
         r = -ENOSYS;

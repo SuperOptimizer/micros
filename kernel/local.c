@@ -683,8 +683,10 @@ static long files_in(Proc *p, uint64_t at, uint64_t len, File ***file, uint32_t 
             const Cred *k = &p->cred;
             if (c.len != sizeof c + 12) r = -EINVAL;
             else if (copy_in(who, at + sizeof c, 12)) r = -EFAULT;
-            else if ((who[0] != (uint32_t)p->pid && !can(CAP_SYS_ADMIN)) || (who[1] != k->uid && who[1] != k->euid && who[1] != k->suid && !can(CAP_SETUID)) ||
-                     (who[2] != k->gid && who[2] != k->egid && who[2] != k->sgid && !can(CAP_SETGID))) r = -EPERM;
+            else if ((who[1] = id_in(k->user, 0, who[1])) == ~0u || (who[2] = id_in(k->user, 1, who[2])) == ~0u) r = -EINVAL;
+            else if (((who[0] = (uint32_t)pid_real((int)who[0])) != (uint32_t)p->pid && !can_in(p->pids->ns.user, CAP_SYS_ADMIN)) || (who[1] != k->uid && who[1] != k->euid && who[1] != k->suid && !can_here(CAP_SETUID)) ||
+                     (who[2] != k->gid && who[2] != k->egid && who[2] != k->sgid && !can_here(CAP_SETGID))) r = -EPERM;
+            else if (who[0] == ~0u) r = -ESRCH;
         }
         uint64_t n = r || c.type != SCM_RIGHTS ? 0 : (c.len - sizeof c) / 4;
         if (n && (*file || n > FILES_MAX)) r = -EINVAL; /* (all in one) */
@@ -726,7 +728,7 @@ uint64_t who_out(uint64_t at, uint64_t len, const uint32_t who[3], uint32_t *sai
     struct {
         Control c;
         uint32_t who[4];
-    } m = {{sizeof m.c + 12, SOL_SOCKET, SCM_CREDENTIALS}, {who[0], who[1], who[2]}};
+    } m = {{sizeof m.c + 12, SOL_SOCKET, SCM_CREDENTIALS}, {(uint32_t)pid_said((int)who[0]), uid_said(who[1]), gid_said(who[2])}};
     if (len < m.c.len) return *said |= MSG_CTRUNC, 0;
     len = MIN(len, sizeof m);
     return copy_out(at, &m, len) ? 0 : len;
@@ -804,7 +806,7 @@ static long local_option(Local *s, bool set, uint64_t level, uint64_t name, uint
     if (name == PEERSEC || name == PEERGROUPS || name >= PEERPIDFD) return -ENOPROTOOPT;
     if (copy_in(&len, ulen, 4)) return -EFAULT;
     if (t) v[0] = *t / 1000000000, v[1] = *t % 1000000000 / 1000;
-    if (level == SOL_SOCKET && name == PEERCRED) v[0] = p ? (uint32_t)p->pid[!s->side] | (uint64_t)p->who[!s->side][0] << 32 : 0, v[1] = p ? p->who[!s->side][1] : 0, n = 12;
+    if (level == SOL_SOCKET && name == PEERCRED) v[0] = p ? (uint32_t)pid_said(p->pid[!s->side]) | (uint64_t)uid_said(p->who[!s->side][0]) << 32 : 0, v[1] = p ? gid_said(p->who[!s->side][1]) : 0, n = 12;
     if (level == SOL_SOCKET && name == PEERCRED && !p) v[0] = 0xffffffff00000000, v[1] = 0xffffffff;
     if (level == SOL_SOCKET && name == TYPE_) v[0] = (uint32_t)s->type;
     if (level == SOL_SOCKET && name == ACCEPTCONN) v[0] = s->listens;

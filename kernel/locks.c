@@ -144,6 +144,7 @@ long locks_fcntl(Proc *p, File *f, uint64_t fd, uint64_t cmd, uint64_t arg)
         if (l) q = (Flock){l->write ? WRITE : READ, 0, (int64_t)l->from, l->to == END ? 0 : (int64_t)(l->to - l->from + 1), l->pid};
         else q.type = NONE;
         spin_unlock(&spin, fl);
+        if (q.type != NONE && q.pid > 0) q.pid = pid_said(q.pid);
         return copy_out(arg, &q, sizeof q);
     }
     long r = set(n, &w, q.type == NONE, cmd == SETW);

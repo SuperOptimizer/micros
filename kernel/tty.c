@@ -21,7 +21,9 @@ typedef struct {
 } Termios;
 struct Tty {
     atomic_int refs;
-    int index; /* /dev/pts/N; -1: the console; -1 - N: /dev/ttyN */
+    Node *pts; /* a pseudo-terminal: the /dev/pts it is in, and as which number */
+    int number;
+    int index; /* 0 up: one of those; -1: the console; -1 - N: /dev/ttyN */
     Screen *screen; /* that one's, once somebody has opened or looked at it */
     uint32_t gen; /* it was hung up so many times: a file from before that is dead */
     Spin lock;
@@ -67,6 +69,7 @@ void tty_put(Tty *y)
     uint64_t f = spin_lock(&ptys_lock);
     ptys[y->index] = nullptr;
     spin_unlock(&ptys_lock, f);
+    if (y->pts) node_put(y->pts);
     page_free(V2P(y->out), ORDER), kfree(y);
 }
 static bool is_vt(const Tty *y) { return y->index < -1; }
@@ -551,7 +554,7 @@ static void ptm_close(File *f)
 {
     Tty *y = f->priv;
     if (!y) return;
-    dev_pts(y->index, 0, true);
+    dev_pts_gone(y->pts, y->number);
     uint64_t fl = spin_lock(&y->lock);
     int pgrp = y->pgrp, sid = y->sid;
     y->hung = true, y->came++;
@@ -629,18 +632,19 @@ static long tty_ioctl(File *file, uint64_t cmd, uint64_t arg)
         return 0;
     case 0x540f: /* TIOCGPGRP */
         if (!mine && !master) return -ENOTTY;
-        return copy_out(arg, &y->pgrp, 4);
+        return copy_out(arg, &(int){group_said(y->pgrp)}, 4);
     case 0x5410: /* TIOCSPGRP */
         if (!mine) return -ENOTTY;
         if ((r = behind(y, SIGTTOU))) return r;
         if (copy_in(&v, arg, 4)) return -EFAULT;
         if (v <= 0) return -EINVAL;
+        if ((v = group_real(v)) < 0) return -ESRCH;
         if ((r = proc_group_in(v, p->sid))) return r;
         f = spin_lock(&y->lock), y->pgrp = v, spin_unlock(&y->lock, f);
         return 0;
     case 0x5429: /* TIOCGSID */
         if ((!mine && !master) || !y->sid) return -ENOTTY;
-        return copy_out(arg, &y->sid, 4);
+        return copy_out(arg, &(int){group_said(y->sid)}, 4);
     case 0x5411: return copy_out(arg, &(int){(int)y->no}, 4); /* TIOCOUTQ */
     case 0x5412: return -EIO;                                /* TIOCSTI: nobody types for another */
     case 0x5413: return copy_out(arg, y->winsz, 8);          /* TIOCGWINSZ */
@@ -658,14 +662,14 @@ static long tty_ioctl(File *file, uint64_t cmd, uint64_t arg)
     if (is_vt(y)) return vt_ioctl(y, mine, cmd, arg);
     if (!master) return -ENOTTY;
     switch (cmd) {
-    case 0x80045430: return copy_out(arg, &y->index, 4); /* TIOCGPTN */
+    case 0x80045430: return copy_out(arg, &y->number, 4); /* TIOCGPTN */
     case 0x40045431:                                     /* TIOCSPTLCK */
         if (copy_in(&v, arg, 4)) return -EFAULT;
         y->locked = v;
         return 0;
     case 0x80045439: return copy_out(arg, &(int){y->locked}, 4); /* TIOCGPTLCK */
     case 0x5441:                                                 /* TIOCGPTPEER */
-        return pts_open(p, y->index, arg);
+        return pts_open(p, y->pts, y->number, arg);
     case 0x40045436: /* TIOCSIG */
         if (arg < 1 || arg > 64) return -EINVAL;
         if (y->pgrp) proc_kill(nullptr, -y->pgrp, 0, (int)arg);
@@ -686,11 +690,13 @@ static long ptm_open(File *f)
     while (y->index < NPTS && ptys[y->index]) y->index++;
     if (y->index < NPTS) ptys[y->index] = y;
     spin_unlock(&ptys_lock, fl);
-    if (y->index == NPTS || !dev_pts(y->index, DEV(PTS_MAJOR, (unsigned)y->index), false)) {
+    if (y->index < NPTS) y->pts = dev_pts_of(f), y->number = dev_pts(y->pts, DEV(PTS_MAJOR, (unsigned)y->index));
+    if (y->index == NPTS || y->number < 0) {
         long r = y->index == NPTS ? -ENOSPC : -ENOMEM;
         fl = spin_lock(&ptys_lock);
         if (y->index < NPTS) ptys[y->index] = nullptr;
         spin_unlock(&ptys_lock, fl);
+        if (y->pts) node_put(y->pts);
         page_free(pa, ORDER), kfree(y);
         return r;
     }

@@ -105,11 +105,32 @@ static void count(Cgroup *g, int by) /* one more or one less in it; who listens 
         if (x->events && x->events->heard && (by > 0 ? x->all == 1 : !x->all)) inotify_tell(x->events, IN_MODIFY, 0, nullptr, 0);
     mutex_unlock(&tree);
 }
-void cgroup_join(Proc *p, Proc *of) /* a new process, in the group of the one that made it, or the first */
+Cgroup *cgroup_of(Proc *p)
 {
     uint64_t f = spin_lock(&lock);
-    p->cg = cgroup_ref(of && of->cg ? of->cg : top);
+    Cgroup *g = cgroup_ref(p->cg ? p->cg : top);
     spin_unlock(&lock, f);
+    return g;
+}
+Node *cgroup_dir(const Cgroup *g) { return (g ? g : top)->dir; }
+Cgroup *cgroup_named(Proc *p, uint64_t fd, long *err) /* by an open directory, that the caller may put processes into */
+{
+    File *f = fd_get(p, fd);
+    Cgroup *g = nullptr;
+    *err = !f ? -EBADF : !f->node || f->node->made != CG_DIR ? -EBADF : 0;
+    if (!*err) {
+        mutex_lock(&tree);
+        Ent *e = ent_find(f->node, "cgroup.procs", 12);
+        *err = !e ? -ENODEV : node_may(e->node, 2);
+        if (!*err) g = cgroup_ref(f->node->cg);
+        mutex_unlock(&tree);
+    }
+    if (f) file_put(f);
+    return g;
+}
+void cgroup_join(Proc *p, Cgroup *g /* the reference is taken; or null: the first */) /* a new process */
+{
+    p->cg = g ? g : cgroup_ref(top);
     count(p->cg, 1);
 }
 void cgroup_leave(Proc *p) /* it has ended */
@@ -135,7 +156,7 @@ static long into(Cgroup *g, const char *t)
     int pid = 0;
     if (*t < '0' || *t > '9') return -EINVAL;
     while (*t >= '0' && *t <= '9' && pid < 100000000) pid = pid * 10 + *t++ - '0';
-    if (!pid) pid = this_thread()->proc->pid;
+    pid = pid ? pid_real(pid) : this_thread()->proc->pid;
     if (!g->dir) return -ENODEV;
     Cgroup *x = cgroup_ref(g);
     count(g, 1);
@@ -152,6 +173,11 @@ bool cgroup_has(Proc *p, const Cgroup *g, bool deep)
     return x == g;
 }
 
+static bool within(const Cgroup *g, const Cgroup *top)
+{
+    while (g && g != top) g = g->parent;
+    return g;
+}
 void cgroup_path(Text *x, int pid)
 {
     char *b = kmalloc(PATH_MAX), *end = b + PATH_MAX - 1, *s = end;
@@ -163,14 +189,19 @@ void cgroup_path(Text *x, int pid)
     *end = 0;
     mutex_lock(&tree);
     bool gone = g && !g->dir;
-    for (Node *n = g ? g->dir : nullptr; n && n->parent; n = n->parent) {
+    const Cgroup *a = nses()->cg->root ? nses()->cg->root : top;
+    int up = 0; /* what is not below the reader's own root is said from there */
+    for (; g && a->parent && !within(g, a); a = a->parent) up++;
+    for (Node *n = g ? g->dir : nullptr; n && n->parent && n != a->dir; n = n->parent) {
         Ent *e = n->parent->ents;
         while (e && e->node != n) e = e->next;
         if (!e || s - b < e->len + 1) break;
         s -= e->len, memcpy(s, e->name, e->len), *--s = '/';
     }
     mutex_unlock(&tree);
-    say(x, "0::%s%s\n", s == end ? "/" : s, gone ? " (deleted)" : "");
+    say(x, "0::");
+    for (int i = 0; i < up; i++) say(x, "/..");
+    say(x, "%s%s\n", s == end && !up ? "/" : s, gone ? " (deleted)" : "");
     cgroup_put(g), kfree(b);
 }
 static void below(const Node *dir, int *n)

@@ -45,7 +45,7 @@ struct Node {
     uint16_t mounted;        /* (tree) how many mounts are on it, in whatever views */
     int pid;                 /* ... from that process */
     union {
-        View *ns;            /* NS_FILE: the view that this is */
+        Ns *ns;              /* NS_FILE: the namespace that this is; PROC_TOP: whose numbers are in it */
         Cgroup *cg;          /* CG_*: the group that this is of; either with a reference */
     };
     Attr *attrs;             /* attr.c */
@@ -89,6 +89,8 @@ static inline void node_owner(const Node *n, uint32_t *uid, uint32_t *gid)
     if (n->made && n->pid) made_owner(n, uid, gid);
 }
 
+bool can_over(const Node *n, int cap); /* the running thread, to that file: its owner and its group have names in his namespace */
+
 /* attr.c */
 typedef struct {
     uint64_t perm, inh;
@@ -101,7 +103,7 @@ long acl_may(const Node *n, uint32_t gid, uint32_t want);
 void acl_chmod(Node *n);
 uint32_t acl_new(const Node *dir, uint32_t mode, uint32_t umask, Attr **access, Attr **def);
 bool acl_give(Node *n, Attr *access, Attr *def);
-bool attr_powers(const Node *n, Powers *w);
+bool attr_powers(const Node *n, const UserNs *u, Powers *w);
 void attr_powers_off(Node *n);
 long attr_set(Node *n, uint64_t uname, uint64_t uvalue, uint64_t size, uint64_t flags);
 long attr_remove(Node *n, uint64_t uname);
@@ -126,6 +128,7 @@ typedef struct Super { /* a file system */
     char source[64], *opts;
     Node *root;
     Vol *vol;      /* or null: in memory */
+    UserNs *user;  /* or null, for the first: who mounted it */
     uint64_t size; /* what it was told to hold at most: only said again */
 } Super;
 struct Mount {
@@ -133,6 +136,8 @@ struct Mount {
     int id, group, master;
     uint32_t flags, mark, round;
     bool unbindable, own_dir;
+    bool stays;     /* who has it only as a copy of somebody else's cannot take it away by itself, */
+    uint32_t bound; /* nor these flags from it */
     Super *sb;
     Node *root, *at; /* the part of it that is shown, and what it is mounted on */
     Mount *parent, *next, *prev, *copy;
@@ -158,9 +163,7 @@ long mount_do(Proc *p, const char *source, Place from, Place to, const char *typ
 long mount_undo(Proc *p, Place at, uint64_t flags); /* the reference is taken */
 long mount_pivot(Proc *p, Place new, Place old);
 uint32_t mount_magic(const Mount *m, uint64_t *size); /* for statfs, of what is in memory */
-uint64_t ns_ino(const View *ns);
-uint32_t ns_events(const View *ns);
-long ns_enter(Proc *p, View *ns);
+uint32_t view_events(const View *v);
 
 /* local.c, for netlink.c as well: messages, that wait in a tray */
 typedef struct Lot { /* one, or of a stream some of it */
@@ -234,6 +237,8 @@ void cgroup_init(void);
 long cgroup_mkdir(Node *dir, const char *name, uint32_t mode);
 long cgroup_rmdir(Node *n);
 
+Node *cgroup_dir(const Cgroup *g); /* (tree) or null */
+
 /* procfs.c: text that grows */
 typedef struct {
     char *t;
@@ -242,6 +247,13 @@ typedef struct {
 } Text;
 [[gnu::format(printf, 2, 3)]] void say(Text *x, const char *fmt, ...);
 bool file_info(const Node *n, uint64_t *pos, uint32_t *flags, int *mount, uint64_t *ino, int *pid); /* fs.c: one of a process's open files (PID_FDINFO); pid: that it is of, or 0 */
+void user_map_text(Text *x, const UserNs *u, int group); /* nses.c */
+long user_map(UserNs *u, int group, const char *t, uint64_t opened);
+long user_groups(UserNs *u, const char *t, uint64_t opened);
+uint64_t user_opened(UserNs *u, int group);
+Node *ns_node(Ns *s);
+const char *ns_kind(int kind);
+long ns_ioctl(File *f, uint64_t cmd, uint64_t arg);
 void cgroup_text(Text *x, const Node *n);
 void cgroup_path(Text *x, int pid);
 long cgroup_write(const Node *n, const char *t);
@@ -270,7 +282,7 @@ const Blk *part_whole(const Blk *b, int *index, uint64_t *start); /* part.c: the
 
 /* vfio.c */
 extern const FileOps vfio_ops, vfio_group_ops, vfio_bar_ops;
-enum { PTS_MAJOR = 136, TTYS = 11 /* /dev/tty1 to that */, TTYS0 = 0x440 /* the console by another name, if it is at a serial port */ };
+enum { PTMX_RDEV = 0x502, PTS_MAJOR = 136, TTYS = 11 /* /dev/tty1 to that */, TTYS0 = 0x440 /* the console by another name, if it is at a serial port */ };
 enum { VFIO_RDEV = DEV(10, 196), VFIO_GROUP_MAJOR = 240 };
 long vfio_open(File *f);
 void vfio_files(Node *(*make)(Node *dir, const char *name, uint32_t mode), Node *sys, Node *dev); /* the files for them */
@@ -320,7 +332,7 @@ void disk_stir(bool now); /* there is something to write: in a few seconds, or n
 /* procfs.c */
 enum { /* Node.made */
     PROC_CPUINFO = 1, PROC_MEMINFO, PROC_PNP, PROC_PARTITIONS, PROC_STAT, PROC_VMSTAT, PROC_UPTIME, PROC_LOADAVG, PROC_BOOT_ID, PROC_UUID, PROC_HOSTNAME, PROC_DOMAINNAME, PROC_SWAPS, PROC_KNOB, PROC_KMSG, PID_FDINFO /* of file `rdev` */, /* text about the machine */
-    PID_STAT, PID_STATM, PID_STATUS, PID_COMM, PID_CMDLINE, PID_ENVIRON, PID_MAPS, PID_LIMITS, PID_CGROUP, PID_MOUNTS, PID_MOUNTINFO, PID_OOM, PID_LOGINUID, /* and about process `pid`, or its thread `rdev` */
+    PID_STAT, PID_STATM, PID_STATUS, PID_COMM, PID_CMDLINE, PID_ENVIRON, PID_MAPS, PID_LIMITS, PID_CGROUP, PID_MOUNTS, PID_MOUNTINFO, PID_OOM, PID_LOGINUID, PID_UIDS, PID_GIDS, PID_SETGROUPS, /* and about process `pid`, or its thread `rdev` */
     PID_PAGEMAP, SYS_BAR /* a device's memory: vfio.c */, NS_FILE,
     PROC_SELF, PROC_THREAD_SELF, PID_EXE, PID_CWD, PID_ROOT, PID_FD /* number `rdev` */, /* links */
     PID_NS, PID_NSS,
@@ -330,11 +342,13 @@ enum { /* Node.made */
     CG_DIR, CG_PROCS, CG_THREADS, CG_CONTROLLERS, CG_CONTROL, CG_STAT, CG_MAX, CG_EVENTS, CG_TYPE, CG_KILL, /* cgroup.c */
     PROC_TOP, PROC_PID, PID_FDS, PID_FDINFOS, PID_TASKS, PID_TASK, /* directories */
 };
-char *proc_text(const Node *n, size_t *len);
-long proc_write(const Node *n, const char *t);
+char *proc_text(const Node *n, const PidNs *ns /* the one its /proc is of, or null: the first */, size_t *len);
+long proc_write(const Node *n, const char *t, uint64_t opened /* (user_opened) */);
 void proc_fresh(Node *dir, const char *name, size_t len); /* (tree) a made directory has what it should have now: under that name, or, if that is null, all of it */
 extern Node *proc_conf6; /* /proc/sys/net/ipv6/conf, with a directory for every card (sysdev.c changes its name) */
-void proc_files_init(Node *(*make)(Node *dir, const char *name, uint32_t mode), Node *root);
+Node *proc_files_init(Node *(*make)(Node *dir, const char *name, uint32_t mode), Node *root); /* where proc_conf6 is */
+Node *pts_make(uint32_t gid, uint32_t mode, uint32_t ptmx); /* and another /dev/pts */
+Node *proc_make(void); /* (tree) fs.c: another /proc; with a reference */
 size_t files_list(int pid, int *v, size_t cap); /* (fs.c) the numbers a process has files under: how many, and as many of them as fit */
 
 /* mfs.c */

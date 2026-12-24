@@ -364,6 +364,7 @@ long rules_set(uint64_t op, uint64_t flags, uint64_t args);
 Rules *rules_ref(Rules *r);
 void rules_put(Rules *r);
 uint32_t rules_count(const Rules *r);
+enum { PID_DEEP = 8 }; /* so many levels of numbers there may be */
 struct Thread {
     uint64_t sp; /* its stack pointer while it is not running (entry.S, ctx_switch) */
     void *stack;
@@ -396,6 +397,8 @@ struct Thread {
     int nice; /* -20 to 19: how long its turns are */
     atomic_uint attention; /* ATT_ bits: something to see to before it goes back to its program, or sleeps on */
     Thread *pnext;         /* the process's threads (proc->sig) */
+    int nr[PID_DEEP];      /* tid, and what it is in the namespaces below, down to its own */
+    struct Nses *nses;     /* (its own to read; proc->sig) or null: the first ones */
     uint64_t tid_addr;     /* where its end is announced to the others: zeroed, and a futex wake */
     /* signals (proc->sig, but for the three the thread alone touches) */
     SigInfo *sent;                          /* what came with a signal to this thread alone, by its number; null: none has come, or there was no memory */
@@ -809,6 +812,7 @@ enum { EPERM = 1, ENOENT = 2, ESRCH = 3, EINTR = 4, EIO = 5, ENXIO = 6, E2BIG = 
 typedef struct Node Node; /* a file, directory, symbolic link or device in the tree */
 typedef struct Mount Mount; /* mount.c */
 typedef struct Cgroup Cgroup; /* cgroup.c */
+typedef struct UserNs UserNs;   /* nses.c */
 typedef struct View View;       /* what a process sees mounted where */
 typedef struct {
     Mount *m; /* null: it is of no mount (a pipe) */
@@ -855,10 +859,11 @@ Node *node_ref(Node *n);
 void place_put(Place p);
 void mount_put(Mount *m);
 Place fs_root(View **ns); /* "/" as the kernel has it, and that view, with references */
-View *ns_ref(View *ns);
-void ns_put(View *ns);    /* or null */
-long ns_own(Proc *p);   /* the caller gets a view of its own, a copy of the one it has */
-long sys_setns(Proc *p, uint64_t fd, uint64_t kind);
+long view_own(Proc *p, struct UserNs *u); /* p gets a view of its own, u's, a copy of the one it has */
+long view_enter(Proc *p, View *v);
+void view_free(View *v);
+bool view_chrooted(Proc *p); /* its root is not that of its view */
+
 Files *files_new(void);          /* with the console as 0, 1 and 2 */
 Files *files_copy(Files *fs);    /* fork: the same open files under the same numbers */
 Files *files_ref(Files *fs);
@@ -899,8 +904,10 @@ Tty *tty_inherit(Proc *p);       /* p's controlling terminal, with a reference, 
 void tty_console(Proc *p);       /* p's is the console */
 void tty_leave(Proc *p, bool end); /* p is without one: it begins a session, or ends */
 void tty_info(Proc *p, int *dev, int *pgrp); /* (sig) for /proc: device number and foreground group, or 0 and -1 */
-bool dev_pts(int index, uint64_t rdev, bool gone); /* fs.c: /dev/pts/N comes or goes */
-long pts_open(Proc *p, int index, uint64_t flags); /* fs.c: open(2) of /dev/pts/N, wherever that is */
+int dev_pts(Node *pts, uint64_t rdev); /* fs.c: /dev/pts/N comes: N, or -1; pts: that directory */
+void dev_pts_gone(Node *pts, int number);
+Node *dev_pts_of(File *ptmx); /* with a reference */ /* fs.c: /dev/pts/N comes or goes */
+long pts_open(Proc *p, Node *pts, int number, uint64_t flags); /* fs.c: open(2) of /dev/pts/N, wherever that is */
 void tty_init(void);
 void tty_key(const char *s, size_t n); /* the same, a keyboard's: for the terminal that is seen */
 bool vt_turn(int n);           /* /dev/ttyN is seen, or, 0, the console */
@@ -941,7 +948,74 @@ typedef struct { /* supplementary groups, in order; never changed */
     atomic_int refs;
     uint32_t n, id[];
 } Groups;
+/* nses.c: namespaces. Each begins with an Ns */
+enum { NS_MNT, NS_UTS, NS_IPC, NS_USER, NS_PID, NS_NET, NS_CGROUP, NS_KINDS, NS_KIDS = NS_KINDS /* not a kind: the one its children get */ };
+typedef struct Ns {
+    atomic_int refs;
+    uint8_t kind;
+    uint64_t ino;
+    UserNs *user; /* whose it is; of a user namespace the one it was made in, null for the first */
+} Ns;
+typedef struct {
+    uint32_t in, out, n; /* out: as the kernel knows them */
+} IdRun;
+typedef struct {
+    uint32_t n;
+    IdRun v[];
+} IdMap;
+struct UserNs {
+    Ns ns;
+    int level;
+    uint32_t owner, group; /* who made it */
+    bool no_groups;        /* setgroups is not to be had in it */
+    _Atomic(IdMap *) map[2]; /* users, groups; null: nobody has a name there yet */
+};
+typedef struct PidNs {
+    Ns ns;
+    int level;
+    struct PidNs *parent;
+    atomic_int next;
+    Proc *first; /* its number 1: with it all of them end */
+    bool over;
+    WaitQ gone; /* (all these but `next`: proc.c's lock) */
+} PidNs;
+typedef struct {
+    Ns ns;
+    char host[65], domain[65];
+} Uts;
+typedef struct {
+    Ns ns;
+    Cgroup *root; /* what "/" is to it */
+} CgNs;
+typedef struct Nses { /* what a thread sees; many have the same */
+    atomic_int refs;
+    Uts *uts;
+    PidNs *kids; /* where its children go */
+    CgNs *cg;
+} Nses;
+extern UserNs user0;
+extern PidNs pids0;
+extern Nses nses0;
+uint64_t ns_number(void);
+Ns *ns_ref(Ns *s);
+void ns_put(Ns *s); /* or null */
+Nses *nses(void);   /* the running thread's */
+Nses *nses_ref(Nses *s);
+void nses_put(Nses *s);
+uint32_t id_in(const UserNs *u, int group, uint32_t id);  /* as the kernel knows it; ~0: nobody is called that there */
+uint32_t id_out(const UserNs *u, int group, uint32_t id); /* and back */
+UserNs *user_here(void);
+uint32_t uid_said(uint32_t id), gid_said(uint32_t id); /* to the running thread: 65534 for one that has no name there */
+uint32_t uid_said_to(const Proc *p, uint32_t id);
+bool user_below(const UserNs *u, const UserNs *top);
+long spaces_own(Proc *p, uint64_t flags, Nses **s);
+bool spaces_asked(uint64_t *flags);
+long sys_unshare(Proc *p, uint64_t flags);
+long sys_setns(Proc *p, uint64_t fd, uint64_t flags);
+void uts_name(bool domain, char s[65]);
+long uts_set(bool domain, const char *t, size_t n);
 typedef struct { /* who a process is and what it may do (cred.c) */
+    UserNs *user; /* (with a reference) the capabilities are over what is his */
     uint32_t uid, euid, suid, fsuid, gid, egid, sgid, fsgid;
     uint64_t eff, perm, inh, bound, amb; /* capabilities */
     uint8_t secure; /* its securebits */
@@ -951,7 +1025,9 @@ typedef struct { /* who a process is and what it may do (cred.c) */
     Groups *groups; /* or null: none */
 } Cred;
 struct Proc {
-    int pid, pgid, sid;
+    int pid, pgid, sid; /* as the kernel knows them */
+    PidNs *pids;        /* where it has its number */
+    int nr[PID_DEEP], gr[PID_DEEP], se[PID_DEEP]; /* pid, pgid and sid as each level of namespaces knows them, down to its own; 0: it does not */
     Cred cred; /* (sig) */
     char name[16];
     Space *space;
@@ -1009,7 +1085,11 @@ int proc_wait(Proc *p);       /* its end, as wait(2) tells it: exit code << 8, o
 [[noreturn]] void thread_die(int status);  /* the calling thread; with it the process, if it is the last */
 void proc_kill_threads(Proc *p, Thread *survivor, int status); /* p->sig held: all but survivor are to end */
 bool proc_trap(Frame *f);     /* an exception in a process or in a copy on its behalf: true if the instruction can go on */
-long proc_clone(Frame *f, uint64_t flags, uint64_t stack, uint64_t ptid, uint64_t ctid, uint64_t tls); /* clone(2): fork, vfork, a thread */
+typedef struct {
+    uint64_t flags, pidfd, ctid, ptid, signal, stack, size, tls, set, nset, cgroup;
+} Clone; /* clone3's */
+long proc_clone(Frame *f, const Clone *a); /* clone(2): fork, vfork, a thread */
+long sys_clone3(Frame *f, uint64_t uargs, uint64_t size);
 long proc_exec(Frame *f, uint64_t path, uint64_t argv, uint64_t envp);
 long proc_wait4(Proc *p, long pid, uint64_t status, uint64_t options, uint64_t rusage);
 void proc_times(Proc *p, uint64_t t[4]); /* ns: by the program, by the kernel for it, and both by the children it has waited for */
@@ -1024,7 +1104,11 @@ int proc_ppid(Proc *p);
 #define ALL_CAPS ((1ul << 41) - 1)
 enum { CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CAP_KILL, CAP_SETGID, CAP_SETUID, CAP_SETPCAP, CAP_NET_BIND_SERVICE = 10, CAP_NET_ADMIN = 12, CAP_NET_RAW, CAP_SYS_CHROOT = 18, CAP_SYS_PTRACE,
        CAP_SYS_ADMIN = 21, CAP_SYS_BOOT, CAP_SYS_NICE = 23, CAP_SYS_RESOURCE, CAP_SYS_TIME, CAP_MKNOD = 27, CAP_SETFCAP = 31, CAP_SYSLOG = 34 };
-bool can(int cap); /* the running thread; the kernel may everything */
+bool can(int cap); /* the running thread, whatever it is that this is done to; the kernel may everything */
+bool can_in(const UserNs *u, int cap); /* to what is u's */
+bool can_here(int cap);                /* to what is its own namespace's */
+bool cred_can(const Cred *c, const UserNs *u, int cap);
+void cred_enter(Cred *c, UserNs *u); /* it is in that one now (the reference is taken), and may everything there */
 uint32_t my_uid(void); /* as whom it uses files */
 bool in_group(uint32_t gid);
 void cred_root(Cred *c);
@@ -1039,20 +1123,28 @@ bool proc_cred(int pid, Cred *c); /* cred_of another; false: it is no more */
 bool proc_sees(int pid); /* the running thread may look into it */
 void proc_owner(int pid, bool always, uint32_t *uid, uint32_t *gid); /* whose its files in /proc are; always: hidden or not */
 typedef struct { /* what /proc tells of one, or of its thread `tid` */
-    int pid, tid, ppid, pgid, sid, nthreads, nice, adj, tty, fg, rules;
+    int pid, tid, ppid, pgid, sid, nthreads, nice, adj, tty, fg, rules; /* all but pid as `ns` has them */
+    int num;                                                            /* and that */
+    int nr[PID_DEEP], nrs;                                              /* the thread's in all of them, from ns on */
     char state, name[16];
     uint32_t umask, cpu;
     uint64_t born, spent[2], kids[2], blocked, mine, pending, ignored, caught; /* signals; mine: sent to the thread */
     uint32_t loginuid;
 } ProcInfo;
-bool proc_info(int pid, int tid /* 0: the process */, ProcInfo *i); /* false: it is no more */
-enum { PART_SPACE, PART_NS, PART_CGROUP, PART_EXE /* a copy, to be freed */ };
+bool proc_info(int pid, int tid /* 0: the process */, const PidNs *ns, ProcInfo *i); /* false: it is no more */
+enum { PART_SPACE, PART_CGROUP, PART_EXE /* a copy, to be freed */ };
 void *proc_part(int pid, int which); /* with a reference; null: it is no more */
 bool proc_with(int pid, void (*fn)(Proc *p, void *arg), void *arg); /* with p->sig held and p not yet at its end; false: it is */
 bool proc_there(int pid);
-size_t proc_pids(int *v, size_t cap);          /* how many there are, and as many of them as fit */
-size_t proc_tids(int pid, int *v, size_t cap); /* the same for a process's threads */
-int proc_last(void);                           /* the last number given out */
+int proc_called(const PidNs *ns, int n); /* the process that is called that there; 0: there is none */
+size_t proc_pids(const PidNs *ns, int *v, size_t cap);          /* how many there are, and the numbers there of as many of them as fit */
+size_t proc_tids(int pid, const PidNs *ns, int *v, size_t cap); /* the same for a process's threads */
+int proc_last(void);                                            /* the last number given out */
+int num_in(const PidNs *its, const int *nr, const PidNs *ns);   /* what one of the namespace `its`, with those numbers, is called in ns; 0: it is not known there */
+int pid_find(const PidNs *ns, int n);                           /* the process or thread that is called that there; -1: there is none */
+int pid_real(int n), group_real(int n);                         /* the caller's names; -1. What is not above 0 stays */
+int pid_said(int pid), group_said(int pgid);                    /* and back; 0. (Or a session) */
+struct Ns *proc_ns(int pid, int tid, int kind);                 /* with a reference; or null */
 bool proc_limits(int pid, uint64_t v[16][2]);
 long proc_adj(int pid, int v);
 long proc_rename(int pid, int tid, const char *name);
@@ -1060,9 +1152,6 @@ long proc_prctl(Proc *p, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_
 long proc_waitid(Proc *p, int which, long id, uint64_t uinfo, uint64_t options, uint64_t rusage);
 int pidfd_pid(File *f); /* or -1 */
 long space_read(Space *s, uint64_t va, void *buf, uint64_t n); /* what is in another's memory: 0 or -EFAULT */
-extern char host_name[65];
-extern char domain_name[65];
-long name_set(bool domain, const char *t, size_t n);
 void clock_was_set(void); /* sig.c: who asked to hear of it does */
 long proc_nice(Proc *p, int which, int who, const int *set); /* getpriority, as the system call gives it (20 - nice), or setpriority */
 long pidfd_open(Proc *p, uint64_t pid, uint64_t flags);
@@ -1073,7 +1162,9 @@ size_t procs_in(const Cgroup *g, int *v, size_t cap, bool threads); /* the proce
 void procs_kill(const Cgroup *g);                                   /* and in the groups below: all of them */
 Cgroup *cgroup_ref(Cgroup *g);
 void cgroup_put(Cgroup *g); /* or null */
-void cgroup_join(Proc *p, Proc *of);
+Cgroup *cgroup_named(Proc *p, uint64_t fd, long *err);
+Cgroup *cgroup_of(Proc *p); /* with a reference */
+void cgroup_join(Proc *p, Cgroup *g /* or null: the first */);
 void cgroup_leave(Proc *p);
 bool cgroup_has(Proc *p, const Cgroup *g, bool deep); /* is it in that, or, deep, in one below? */
 Place proc_cwd(Proc *p);      /* its working directory, with references */
@@ -1101,6 +1192,7 @@ void image_put(Image *m);
 
 /* sig.c: signals */
 long sig_send(Proc *p, int tid /* 0: the process */, int sig, const SigInfo *info); /* 0, or -ESRCH: no such thread */
+bool sig_unasked(Proc *p, int sig); /* it has not said what is to happen then */
 bool sig_stops(int sig); /* it is one of those that stop a process */
 int sig_halt(Proc *p, int sig, bool orphans); /* p->sig held: such a one has come; 1: p stands still now; 0: it is dropped; -1: p has something else to do about it */
 bool sig_go(Proc *p); /* p->sig held: SIGCONT has come; true: p had been standing still */

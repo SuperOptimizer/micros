@@ -296,7 +296,7 @@ Thread *thread_create(void (*fn)(void *), void *arg, const char *name, int cpu, 
 void thread_drop(Thread *t)
 {
     stack_put(t->stack);
-    kfree(t->xsave), kfree(t->sent), rules_put(t->rules);
+    kfree(t->xsave), kfree(t->sent), rules_put(t->rules), nses_put(t->nses);
     kfree(t);
 }
 void thread_start(Thread *t)
@@ -327,7 +327,7 @@ void thread_join(Thread *t)
     uint64_t f = spin_lock(&t->join_lock);
     while (!t->done) wq_sleep(&t->joiners, &t->join_lock);
     spin_unlock(&t->join_lock, f);
-    kfree(t->xsave), kfree(t->sent), rules_put(t->rules);
+    kfree(t->xsave), kfree(t->sent), rules_put(t->rules), nses_put(t->nses);
     kfree(t);
 }
 void thread_yield(void)

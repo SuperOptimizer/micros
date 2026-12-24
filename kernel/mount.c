@@ -7,16 +7,15 @@
 #include "fs.h"
 
 struct View {
-    atomic_int refs;
-    uint64_t ino;
+    Ns ns;
     Mount *list, *last; /* parents before what is mounted in them */
-    View *next;           /* all of them */
+    View *next;           /* all of them; or those that nobody has any more */
+    View *lost;
     atomic_uint events; /* times it has changed: for who polls mountinfo */
 };
 static View *all, first;
 static int next_id = 1, next_group = 1;
 static uint32_t next_dev = 16, stamp, round;
-static uint64_t next_ns = 0xf0000000;
 
 /* ---- file systems ---- */
 
@@ -62,13 +61,14 @@ static void super_free(Super *s)
     mutex_lock(&tree);
     clear(s->root), s->root->nlink = 0;
     mutex_unlock(&tree);
-    node_put(s->root), kfree(s->opts), kfree(s);
+    node_put(s->root), kfree(s->opts), ns_put(s->user ? &s->user->ns : nullptr), kfree(s);
 }
 
 /* ---- mounts ---- */
 
 static Spin dead_lock;
 static Mount *dead;
+static View *forgotten;
 static WaitQ dead_wait;
 static Mutex reaping;
 void mount_put(Mount *m)
@@ -106,12 +106,33 @@ void mounts_reap(void)
     }
     mutex_unlock(&reaping);
 }
+void view_free(View *v) /* (whoever lets go of the last reference may hold anything) */
+{
+    uint64_t f = spin_lock(&dead_lock);
+    v->lost = forgotten, forgotten = v;
+    wq_wake(&dead_wait, 1);
+    spin_unlock(&dead_lock, f);
+}
+static void detach(Mount *top);
+static void forget(View *v)
+{
+    mutex_lock(&tree);
+    while (v->list) detach(v->list);
+    View **at = &all;
+    while (*at != v) at = &(*at)->next;
+    *at = v->next;
+    mutex_unlock(&tree);
+    ns_put(&v->ns.user->ns), kfree(v);
+}
 static void reaper(void *)
 {
     for (;;) {
         uint64_t f = spin_lock(&dead_lock);
-        while (!dead) wq_sleep(&dead_wait, &dead_lock);
+        while (!dead && !forgotten) wq_sleep(&dead_wait, &dead_lock);
+        View *v = forgotten;
+        if (v) forgotten = v->lost;
         spin_unlock(&dead_lock, f);
+        if (v) forget(v);
         mounts_reap();
     }
 }
@@ -210,12 +231,19 @@ static Mount *copy(Mount *top, Node *root, View *to, int how, bool deep)
             if (r) detach(r);
             return nullptr;
         }
-        m->copy = c, m->mark = s, c->round = round;
-        c->group = how == PEER ? m->group : 0, c->master = how == SLAVE ? m->group : how == PEER ? m->master : 0;
+        m->copy = c, m->mark = s, c->round = round, c->bound = m->bound, c->stays = m->stays && m != top;
+        c->group = how == PEER ? m->group : 0, c->master = how == SLAVE ? (m->group ? m->group : m->master) : how == PEER ? m->master : 0;
         if (m == top) r = c;
         else place(c, m->parent->copy, m->at);
     }
     return r;
+}
+enum { KEPT_BACK = 1 | 2 | 4 | 8 | 1024 /* read-only, no setuid, no devices, no programs, no access times */ };
+static void bound(Mount *top) /* a copy in the view of who may less: what is in it stays as it is */
+{
+    uint32_t s = mark(top);
+    for (Mount *m = top; m; m = m->next)
+        if (m->mark == s) m->bound |= m->flags & KEPT_BACK, m->stays |= m != top;
 }
 static void copied(View *ns)
 {
@@ -251,6 +279,7 @@ static Mount *also_mount(Mount *to, Node *at, Mount *made, int how)
     Mount *c = copy(made, made->root, to->ns, how, true);
     copied(made->ns);
     if (!c) return nullptr;
+    if (to->ns->ns.user != made->ns->ns.user) bound(c);
     Place p = mount_down((Place){to, at});
     place(c, p.m, p.n);
     if (how == SLAVE && to->group) share(c);
@@ -299,39 +328,25 @@ long mounts_off(Node *n)
 
 /* ---- views ---- */
 
-View *ns_ref(View *ns)
+uint32_t view_events(const View *v) { return atomic_load(&v->events); }
+/* p's view, once more, for itself; its working directory and its root are the same in that. In another user's what was mounted before stays, and what happens
+   to the old ones happens to the new, but not the other way. */
+long view_own(Proc *p, UserNs *u)
 {
-    atomic_fetch_add(&ns->refs, 1);
-    return ns;
-}
-void ns_put(View *ns)
-{
-    if (!ns || atomic_fetch_sub(&ns->refs, 1) != 1) return;
-    mutex_lock(&tree);
-    while (ns->list) detach(ns->list);
-    View **at = &all;
-    while (*at != ns) at = &(*at)->next;
-    *at = ns->next;
-    mutex_unlock(&tree);
-    kfree(ns);
-}
-uint64_t ns_ino(const View *ns) { return ns->ino; }
-uint32_t ns_events(const View *ns) { return atomic_load(&ns->events); }
-/* The caller's view, once more, for itself; its working directory and its root are the same in that. */
-long ns_own(Proc *p)
-{
-    if (!can(CAP_SYS_ADMIN)) return -EPERM;
     View *ns = kzalloc(sizeof *ns), *old = p->ns;
     if (!ns) return -ENOMEM;
+    const bool other = old->ns.user != u;
+    ns->ns = (Ns){.refs = 1, .kind = NS_MNT, .ino = ns_number(), .user = (UserNs *)ns_ref(&u->ns)};
     mutex_lock(&tree);
-    ns->refs = 1, ns->ino = next_ns++, ns->next = all, all = ns;
-    Mount *top = copy(old->list, old->list->root, ns, PEER, true);
+    ns->next = all, all = ns;
+    Mount *top = copy(old->list, old->list->root, ns, other ? SLAVE : PEER, true);
     if (!top) {
         copied(old);
         mutex_unlock(&tree);
-        ns_put(ns);
+        ns_put(&ns->ns);
         return -ENOMEM;
     }
+    if (other) bound(top);
     Place *at[2] = {&p->cwd, &p->root};
     Mount *was[2] = {nullptr, nullptr};
     uint64_t f = spin_lock(&p->sig);
@@ -341,29 +356,35 @@ long ns_own(Proc *p)
     spin_unlock(&p->sig, f);
     copied(old);
     mutex_unlock(&tree);
-    mount_put(was[0]), mount_put(was[1]), ns_put(old);
+    mount_put(was[0]), mount_put(was[1]), ns_put(&old->ns);
     return 0;
 }
-long ns_enter(Proc *p, View *ns) /* setns */
+long view_enter(Proc *p, View *ns) /* setns */
 {
-    if (!can(CAP_SYS_ADMIN) || !can(CAP_SYS_CHROOT)) return -EPERM;
     mutex_lock(&tree);
     Place top = mount_down((Place){ns->list, ns->list->root}), cwd = p->cwd, root = p->root;
     place_ref(top), place_ref(top);
     uint64_t f = spin_lock(&p->sig);
     View *old = p->ns;
-    p->ns = ns_ref(ns), p->cwd = top, p->root = top;
+    p->ns = (View *)ns_ref(&ns->ns), p->cwd = top, p->root = top;
     spin_unlock(&p->sig, f);
     mutex_unlock(&tree);
-    place_put(cwd), place_put(root), ns_put(old);
+    place_put(cwd), place_put(root), ns_put(&old->ns);
     return 0;
+}
+bool view_chrooted(Proc *p)
+{
+    mutex_lock(&tree);
+    bool r = !same_place(mount_down((Place){p->ns->list, p->ns->list->root}), p->root);
+    mutex_unlock(&tree);
+    return r;
 }
 Place fs_root(View **ns)
 {
     mutex_lock(&tree);
     Place top = place_ref(mount_down((Place){first.list, first.list->root}));
     mutex_unlock(&tree);
-    if (ns) *ns = ns_ref(&first);
+    if (ns) *ns = (View *)ns_ref(&first.ns);
     return top;
 }
 
@@ -382,7 +403,7 @@ static Mount *mount_first(Super *s, Node *at, bool own_dir)
 }
 void mounts_init(Node *root, Node *(*make)(Node *dir, const char *name, uint32_t mode)) /* "/", and in it what there is one of */
 {
-    first = (View){.refs = 1, .ino = next_ns++}, all = &first;
+    first = (View){.ns = {.refs = 1, .kind = NS_MNT, .ino = 0xf0000000, .user = &user0}}, all = &first;
     Super *s = super_new("tmpfs", node_ref(root), "tmpfs", nullptr);
     if (!s) panic("no memory for the first files");
     mount_first(s, nullptr, false);
@@ -472,6 +493,18 @@ static uint64_t amount(const char *s, uint64_t of) /* "64M", "10%" */
     while (*s >= '0' && *s <= '9') v = v * 10 + (uint64_t)(*s++ - '0');
     return *s == '%' ? of / 100 * v : *s == 'k' || *s == 'K' ? v * KiB : *s == 'm' || *s == 'M' ? v * MiB : *s == 'g' || *s == 'G' ? v * GiB : v;
 }
+static uint32_t option(const char *o, const char *name, uint32_t base, uint32_t none) /* "name=NUMBER" of them */
+{
+    for (size_t l = strlen(name); *o; o += *o == ',') {
+        if (!strncmp(o, name, l) && o[l] == '=') {
+            uint32_t v = 0;
+            for (o += l + 1; *o >= '0' && *o < (char)('0' + base); o++) v = v * base + (uint32_t)(*o - '0');
+            return v;
+        }
+        while (*o && *o != ',') o++;
+    }
+    return none;
+}
 static void options(Super *s, const char *o, bool new) /* a file system's in memory */
 {
     char *t = kmalloc(strlen(o) + 1);
@@ -487,16 +520,18 @@ static void options(Super *s, const char *o, bool new) /* a file system's in mem
             for (const char *c = is; *c >= '0' && *c <= '7'; c++) v = v * 8 + (uint64_t)(*c - '0');
             s->root->mode = S_IFDIR | (v & 07777);
         }
-        for (const char *c = is; *c >= '0' && *c <= '9'; c++) v = l == 3 ? v * 10 + (uint64_t)(*c - '0') : v;
-        if (new && l == 3 && !memcmp(o, "uid", 3)) s->root->uid = (uint32_t)v;
-        if (new && l == 3 && !memcmp(o, "gid", 3)) s->root->gid = (uint32_t)v;
         while (*o && *o != ',') o++;
     }
+    uint32_t uid = id_in(user_here(), 0, option(t ? t : "", "uid", 10, ~0u)), gid = id_in(user_here(), 1, option(t ? t : "", "gid", 10, ~0u));
+    if (new && uid != ~0u) s->root->uid = uid;
+    if (new && gid != ~0u) s->root->gid = gid;
 }
 static long remount(Place to, uint32_t flags, const char *opts)
 {
     if (to.n != to.m->root) return -EINVAL;
     Super *s = to.m->sb;
+    if (to.m->bound & ~flags) return -EPERM;
+    if (!(flags & MS_BIND) && !can_in(s->user ? s->user : &user0, CAP_SYS_ADMIN)) return -EPERM;
     if (flags & MS_BIND) return to.m->flags = flags & KEPT, atomic_fetch_add(&to.m->ns->events, 1), 0;
     if (s->vol && !s->ro && (flags & MS_RDONLY)) {
         mutex_unlock(&tree);
@@ -513,7 +548,14 @@ static long remount(Place to, uint32_t flags, const char *opts)
 static long bind(Place from, Place to, bool deep, View *ns)
 {
     if ((TYPE(from.n) == S_IFDIR) != (TYPE(to.n) == S_IFDIR)) return -ENOTDIR;
-    if (from.m->unbindable || !from.m->ns) return -EINVAL;
+    if (from.n->made == NS_FILE && !from.m) { /* a namespace, that is to have a name */
+        if (from.n->ns->kind == NS_MNT && from.n->ns->ino >= ns->ns.ino) return -EINVAL; /* (not one in itself: they would keep each other) */
+        Mount *m = mount_new(super_of("nsfs"), from.n, 0, ns);
+        return m ? attach(m, to) : -ENOMEM;
+    }
+    if (!from.m || from.m->unbindable || !from.m->ns) return -EINVAL;
+    for (Mount *m = from.m->ns->list; !deep && m; m = m->next)
+        if (m->stays && m->parent == from.m && under(m->at, from.n)) return -EINVAL; /* what is under it was hidden from him */
     Mount *c = copy(from.m, from.n, ns, PEER, deep);
     copied(from.m->ns);
     return c ? attach(c, to) : -ENOMEM;
@@ -521,7 +563,7 @@ static long bind(Place from, Place to, bool deep, View *ns)
 static long move_to(Place from, Place to)
 {
     Mount *m = from.m;
-    if (from.n != m->root || !m->parent || m->ns != to.m->ns || m->parent->group) return -EINVAL;
+    if (from.n != m->root || !m->parent || m->ns != to.m->ns || m->parent->group || m->stays) return -EINVAL;
     if ((TYPE(from.n) == S_IFDIR) != (TYPE(to.n) == S_IFDIR)) return -ENOTDIR;
     uint32_t s = mark(m);
     if (to.m->mark == s) return -ELOOP;
@@ -560,16 +602,24 @@ long mount_do(Proc *p, const char *source, Place from, Place to, const char *typ
     else if (TYPE(to.n) != S_IFDIR)
         r = -ENOTDIR;
     else {
-        bool memory = !strcmp(type, "tmpfs") || !strcmp(type, "ramfs");
-        Super *s = memory ? super_new(*type == 't' ? "tmpfs" : "ramfs", node_new(S_IFDIR | 01777, nullptr), *source ? source : type, nullptr) : super_of(type);
-        if (memory && s && opts) options(s, opts, true);
-        if (!s) r = memory ? -ENOMEM : -ENODEV;
+        bool memory = !strcmp(type, "tmpfs") || !strcmp(type, "ramfs"), proc = !strcmp(type, "proc") && p->pids != &pids0, pts = !strcmp(type, "devpts");
+        UserNs *u = p->cred.user;
+        Node *root = memory ? node_new(S_IFDIR | 01777, nullptr) : proc && can_in(p->pids->ns.user, CAP_SYS_ADMIN) ? proc_make() :
+                     pts ? pts_make(id_in(u, 1, option(opts, "gid", 10, ~0u)), option(opts, "mode", 8, 0600), option(opts, "ptmxmode", 8, 0)) : nullptr;
+        Node *part = nullptr;
+        memory |= proc | pts; /* one of its own each time */
+        Super *s = memory ? root ? super_new(proc ? "proc" : pts ? "devpts" : *type == 't' ? "tmpfs" : "ramfs", root, *source ? source : type, nullptr) : nullptr : super_of(type);
+        if (memory && s && u != &user0) s->user = (UserNs *)ns_ref(&u->ns);
+        if (memory && !proc && !pts && s && opts) options(s, opts, true);
+        if (s && !strcmp(s->type, "cgroup2")) part = cgroup_dir(nses()->cg->root);
+        if (!s) r = proc && !root && !can_in(p->pids->ns.user, CAP_SYS_ADMIN) ? -EPERM : memory ? -ENOMEM : -ENODEV;
+        else if (!memory && (!strcmp(s->type, "devtmpfs") || !strcmp(s->type, "nsfs")) && !can(CAP_SYS_ADMIN)) r = -EPERM;
         else if (!memory && to.n == s->root) r = -EBUSY; /* it is there */
         else {
             if (memory) s->ro = flags & MS_RDONLY;
-            Mount *m = mount_new(s, s->root, flags & KEPT & ~(memory ? MS_RDONLY : 0u), p->ns);
+            Mount *m = mount_new(s, part ? part : s->root, flags & KEPT & ~(memory ? MS_RDONLY : 0u), p->ns);
             r = m ? attach(m, to) : -ENOMEM;
-            if (!m && memory) kfree(s->opts), node_put(s->root), kfree(s);
+            if (!m && memory) kfree(s->opts), node_put(s->root), ns_put(s->user ? &s->user->ns : nullptr), kfree(s);
         }
     }
     mutex_unlock(&tree);
@@ -595,7 +645,7 @@ long mount_undo(Proc *p, Place at /* the reference is taken */, uint64_t flags) 
     place_put(at);
     Mount *m = top.m;
     node_put(top.n);
-    if (!m || top.n != m->root || !m->ns || m->ns != p->ns || !m->parent) r = -EINVAL;
+    if (!m || top.n != m->root || !m->ns || m->ns != p->ns || !m->parent || m->stays) r = -EINVAL;
     else if (flags & EXPIRE) r = -EAGAIN;
     else if (!(flags & DETACH) && m->sb->vol && m->sb->mounts == 1) {
         Vol *v = m->sb->vol;
@@ -618,7 +668,7 @@ long mount_pivot(Proc *p, Place new, Place old) /* pivot_root */
     View *ns = p->ns;
     long r = 0;
     old = mount_down(old);
-    if (new.n != new.m->root || was.n != was.m->root || !new.m->parent || !was.m->parent || new.m->ns != ns || was.m->ns != ns || old.m->ns != ns) r = -EINVAL;
+    if (new.n != new.m->root || was.n != was.m->root || !new.m->parent || !was.m->parent || new.m->ns != ns || was.m->ns != ns || old.m->ns != ns || new.m->stays) r = -EINVAL;
     else if (new.m == was.m || old.m == was.m) r = -EBUSY;
     else if (new.m->parent->group || was.m->parent->group || old.m->group) r = -EINVAL;
     else if (TYPE(new.n) != S_IFDIR || TYPE(old.n) != S_IFDIR) r = -ENOTDIR;
@@ -631,6 +681,7 @@ long mount_pivot(Proc *p, Place new, Place old) /* pivot_root */
         Node *at = node_ref(was.m->at);
         Mount *nm = new.m, *om = was.m;
         displace(nm), displace(om);
+        nm->stays = om->stays, om->stays = false; /* (the new one covers now what the old one did) */
         place(nm, top, at), place(om, old.m, old.n), in_order(ns);
         procs_new_root(ns, was, (Place){nm, nm->root}); /* (`was` is as good as before: it is mounted) */
         mount_put(top), node_put(at);
@@ -670,6 +721,7 @@ void mounts_text(Text *x, View *ns, Place root, bool info)
         if (info) {
             say(x, "%d %d %lu:%lu ", m->id, m->parent ? m->parent->id : m->id, dev >> 8 & 0xfff, (dev & 0xff) | (dev >> 12 & ~0xfful));
             if (m->root == sb->root) say(x, "/");
+            else if (m->root->made == NS_FILE) say(x, "%s:[%lu]", ns_kind(m->root->ns->kind), m->root->ino);
             else { /* the part of the file system that it shows */
                 char *p = kmalloc(PATH_MAX), *pe = p + PATH_MAX - 1, *ps = pe;
                 if (p) {
@@ -700,7 +752,7 @@ uint32_t mount_magic(const Mount *m, uint64_t *size)
     static const struct {
         const char *type;
         uint32_t magic;
-    } known[] = {{"proc", 0x9fa0}, {"sysfs", 0x62656572}, {"devpts", 0x1cd1}, {"cgroup2", 0x63677270}, {"ramfs", 0x858458f6}};
+    } known[] = {{"proc", 0x9fa0}, {"sysfs", 0x62656572}, {"devpts", 0x1cd1}, {"cgroup2", 0x63677270}, {"ramfs", 0x858458f6}, {"nsfs", 0x6e736673}};
     *size = m ? m->sb->size : 0;
     for (unsigned i = 0; m && i < countof(known); i++)
         if (!strcmp(m->sb->type, known[i].type)) return known[i].magic;

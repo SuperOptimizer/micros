@@ -121,6 +121,18 @@ static bool sound(void *v, size_t size) /* and what need not be said is said as 
     }
     return !want;
 }
+static bool named(uint8_t *v, size_t size, const UserNs *u, bool in) /* the users and groups in it: from what they are called in u to how the kernel knows them, or back */
+{
+    if (size < 4) return true;
+    Ace *a;
+    uint32_t n = aces(v, size, &a);
+    for (uint32_t i = 0; i < n; i++) {
+        if (a[i].tag != USER && a[i].tag != GROUP) continue;
+        a[i].id = in ? id_in(u, a[i].tag == GROUP, a[i].id) : id_out(u, a[i].tag == GROUP, a[i].id);
+        if (in && a[i].id == ~0u) return false;
+    }
+    return true;
+}
 /* The parts of a list that the mode's nine bits say: its owner's, its mask's or if there is none its group's, the others'. */
 static void three(Ace *a, uint32_t n, Ace *at[3])
 {
@@ -214,13 +226,18 @@ static long set_list(Node *n, bool def, uint8_t *v, size_t size) /* (changing) *
     long r = put(n, ACCESS, v, size, c == 3); /* (the mode says all of it) */
     if (r) return r;
     n->mode = (n->mode & ~0777u) | mode;
-    if (!in_group(n->gid) && !can(CAP_FSETID)) n->mode &= ~02000u;
+    if (!in_group(n->gid) && !can_over(n, CAP_FSETID)) n->mode &= ~02000u;
     return 0;
 }
 
 /* ---- the powers of a program ---- */
 
-bool attr_powers(const Node *n, Powers *w) /* false: it has none that count */
+static bool owns(const UserNs *u, uint32_t root) /* that user is the root of u, or of one above it */
+{
+    while (u && id_out(u, 0, root)) u = u->ns.user;
+    return u;
+}
+bool attr_powers(const Node *n, const UserNs *u, Powers *w) /* false: it has none that count for who is in u */
 {
     Attr *a = get(n, POWERS);
     if (!a) return false;
@@ -229,7 +246,7 @@ bool attr_powers(const Node *n, Powers *w) /* false: it has none that count */
     size_t size = MIN(a->size, sizeof d);
     memcpy(d, v, size), attr_put(a);
     uint32_t kind = d[0] >> 24;
-    if (!((kind == 1 && size == 12) || (kind == 2 && size == 20) || (kind == 3 && size == 24 && !d[5]))) return false; /* (the third: for a namespace whose root is somebody else) */
+    if (!((kind == 1 && size == 12) || (kind == 2 && size == 20) || (kind == 3 && size == 24 && owns(u, d[5])))) return false; /* (the third: for a namespace whose root is somebody else) */
     w->perm = (d[1] | (uint64_t)(kind > 1 ? d[3] : 0) << 32) & ALL_CAPS, w->inh = (d[2] | (uint64_t)(kind > 1 ? d[4] : 0) << 32) & ALL_CAPS, w->eff = d[0] & 1;
     return true;
 }
@@ -247,7 +264,7 @@ static bool none_here(const Node *n) { return n->made && !(n->made >= CG_DIR && 
 static long may(const Node *n, const char *name, bool write)
 {
     if (starts(name, "trusted.")) return can(CAP_SYS_ADMIN) ? 0 : write ? -EPERM : -ENODATA;
-    if (starts(name, "security.")) return !write || can(strcmp(name, POWERS) ? CAP_SYS_ADMIN : CAP_SETFCAP) ? 0 : -EPERM;
+    if (starts(name, "security.")) return !write || (strcmp(name, POWERS) ? can(CAP_SYS_ADMIN) : can_over(n, CAP_SETFCAP)) ? 0 : -EPERM;
     if (TYPE(n) != S_IFREG && TYPE(n) != S_IFDIR) return write ? -EPERM : -ENODATA;
     if (write && TYPE(n) == S_IFDIR && (n->mode & 01000) && !node_mine(n)) return -EPERM;
     return node_may(n, write ? 2 : 4);
@@ -277,13 +294,20 @@ long attr_set(Node *n, uint64_t uname, uint64_t uvalue, uint64_t size, uint64_t 
     long r = name_in(name, uname);
     if (r) return r;
     if (size > VALUE_MOST) return -E2BIG;
-    uint8_t *v = kmalloc(MAX(size, 1));
+    uint8_t *v = kmalloc(MAX(size, 24));
     if (!v) return -ENOMEM;
     if (size && copy_in(v, uvalue, size)) r = -EFAULT;
     if (!r) r = known(n, name, &list);
     mutex_lock(&changing);
     if (!r && !list) r = may(n, name, true);
     if (!r && !strcmp(name, POWERS) && !((size == 20 && v[3] == 2) || (size == 24 && v[3] == 3))) r = -EINVAL;
+    const UserNs *u = user_here();
+    if (!r && !strcmp(name, POWERS) && u != &user0) { /* they are his namespace's: it says whose root that is */
+        uint32_t *w = (uint32_t *)v;
+        w[5] = id_in(u, 0, size == 24 ? w[5] : 0), w[0] = (w[0] & 0xffffff) | 3u << 24, size = 24;
+        if (w[5] == ~0u) r = -EINVAL;
+    }
+    if (!r && list && u != &user0 && !named(v, size, u, true)) r = -EINVAL;
     if (!r && flags) {
         bool is = *slot(n, name, strlen(name));
         r = is && (flags & CREATE) ? -EEXIST : !is && (flags & REPLACE) ? -ENODATA : 0;
@@ -316,7 +340,19 @@ long attr_read(Node *n, uint64_t uname, uint64_t uvalue, uint64_t size)
     if (r || (r = known(n, name, &list)) || (!list && (r = may(n, name, false)))) return r;
     if (list && TYPE(n) == S_IFLNK) return -EOPNOTSUPP;
     Attr *a = get(n, name);
+    const UserNs *u = user_here();
     if (!a) return -ENODATA;
+    if (u != &user0 && (list || !strcmp(name, POWERS))) { /* the ids in it as they are there */
+        Attr *c = attr_new(a->name, a->len, value(a), a->size);
+        attr_put(a);
+        if (!(a = c)) return -ENOMEM;
+        uint32_t *w = (uint32_t *)(uintptr_t)value(a);
+        if (list) named((uint8_t *)w, a->size, u, false);
+        else if (a->size == 24 && w[0] >> 24 == 3) {
+            if ((w[5] = id_out(u, 0, w[5])) == ~0u) return attr_put(a), -EOVERFLOW;
+            if (!w[5]) w[0] = (w[0] & 0xffffff) | 2u << 24, a->size = 20;
+        }
+    }
     r = !size ? (long)a->size : size < a->size ? -ERANGE : copy_out(uvalue, value(a), a->size) ? -EFAULT : (long)a->size;
     attr_put(a);
     return r;

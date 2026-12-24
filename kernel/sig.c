@@ -48,7 +48,7 @@ static void set_mask(Proc *p, Thread *t, uint64_t mask)
         recalc(p, t);
 }
 
-static SigInfo own_info(Proc *p, Thread *t, int sig) { return t->sent ? t->sent[sig - 1] : (SigInfo){.code = -6 /* sent to this thread */, .pid = p->pid, .uid = (int32_t)p->cred.uid}; }
+static SigInfo own_info(Proc *p, Thread *t, int sig) { return t->sent ? t->sent[sig - 1] : (SigInfo){.code = -6 /* sent to this thread */, .pid = p->nr[p->pids->level], .uid = (int32_t)uid_said_to(p, p->cred.uid)}; }
 static atomic_bool watched; /* somebody has used signalfd: a signal may be what a poll waits for */
 long sig_send(Proc *p, int tid, int sig, const SigInfo *info)
 {
@@ -89,6 +89,7 @@ static void forget(Proc *p, uint64_t set) /* p->sig held */
     for (Thread *t = p->threads; t; t = t->pnext) t->sigpending &= ~set;
     sig_retarget(p);
 }
+bool sig_unasked(Proc *p, int sig) { return p->act[sig - 1].handler == SIG_DFL; }
 bool sig_stops(int sig) { return sig && (STOPS & BIT(sig)); }
 int sig_halt(Proc *p, int sig, bool orphans)
 {
@@ -114,7 +115,7 @@ void sig_news(Proc *parent, Proc *child, int code, int status)
     uint64_t f = spin_lock(&parent->sig);
     SigAct a = parent->act[SIGCHLD - 1];
     spin_unlock(&parent->sig, f);
-    if (a.handler != SIG_IGN && !(a.flags & SA_NOCLDSTOP)) sig_send(parent, 0, SIGCHLD, &(SigInfo){.code = code, .pid = child->pid, .uid = (int32_t)child->cred.uid, .val = (uint64_t)status});
+    if (a.handler != SIG_IGN && !(a.flags & SA_NOCLDSTOP)) sig_send(parent, 0, SIGCHLD, &(SigInfo){.code = code, .pid = num_in(child->pids, child->nr, parent->pids), .uid = (int32_t)uid_said_to(parent, child->cred.uid), .val = (uint64_t)status});
 }
 bool sig_child(Proc *parent, Proc *child)
 {
@@ -123,7 +124,7 @@ bool sig_child(Proc *parent, Proc *child)
     spin_unlock(&parent->sig, f);
     bool killed = child->status & 0x7f;
     if (a.handler != SIG_IGN)
-        sig_send(parent, 0, SIGCHLD, &(SigInfo){.code = killed ? 2 : 1, .pid = child->pid, .uid = (int32_t)child->cred.uid, .val = (uint64_t)(killed ? child->status & 0x7f : child->status >> 8)});
+        sig_send(parent, 0, SIGCHLD, &(SigInfo){.code = killed ? 2 : 1, .pid = num_in(child->pids, child->nr, parent->pids), .uid = (int32_t)uid_said_to(parent, child->cred.uid), .val = (uint64_t)(killed ? child->status & 0x7f : child->status >> 8)});
     return a.handler == SIG_IGN || (a.flags & SA_NOCLDWAIT);
 }
 bool sig_fault(int sig, int code, uint64_t addr) { return sig_fault_with(sig, (SigInfo){.code = code, .val = addr}); }
@@ -425,7 +426,7 @@ static long timer_create(Proc *p, uint64_t clock, uint64_t uev, uint64_t uid)
     if ((ev.how != NONE && (ev.sig < 1 || ev.sig > 64)) || (ev.how != SIGNAL && ev.how != NONE && ev.how != THREAD_ID)) return -EINVAL;
     Alarm *a = kzalloc(sizeof *a);
     if (!a) return -EAGAIN;
-    a->p = p, a->sig = ev.how == NONE ? 0 : ev.sig, a->tid = ev.how == THREAD_ID ? ev.tid : 0, a->wall = is_wall(clock);
+    a->p = p, a->sig = ev.how == NONE ? 0 : ev.sig, a->tid = ev.how == THREAD_ID ? pid_real(ev.tid) : 0, a->wall = is_wall(clock);
     uint64_t f = spin_lock(&alarms);
     a->id = p->timers ? p->timers->id + 1 : 0, a->val = uev ? ev.val : (uint64_t)a->id;
     a->more = p->timers, p->timers = a;

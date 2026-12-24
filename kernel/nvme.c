@@ -47,7 +47,7 @@ typedef struct {
     Nvme *n;
     uint32_t nsid, lba_shift, max_blocks;
     Blk blk;
-} Ns;
+} Part;
 Blk *blks;
 static Blk **blks_tail = &blks; /* in the order they are found */
 static Nvme *ctrls[16];
@@ -216,7 +216,7 @@ static Queue *mine(Nvme *n) { return n->io[this_cpu()->id % n->nio]; }
 
 static int rw(Blk *b, uint64_t lba, uint32_t count, void *buf, bool write)
 {
-    Ns *ns = b->dev;
+    Part *ns = b->dev;
     Nvme *n = ns->n;
     if (lba + count > b->nblocks) return -1;
     while (count) {
@@ -241,15 +241,15 @@ static int rw(Blk *b, uint64_t lba, uint32_t count, void *buf, bool write)
 
 /* Whole pages, each wherever it is: the command for the first of them, and for how many. The list of them can be the controller's
    own: it is in one page, and names no more than a page of PRPs holds. */
-static uint32_t most(Ns *ns) { return MAX(ns->max_blocks >> (12 - ns->lba_shift), 1); }
-static Cmd pages_cmd(Ns *ns, uint64_t lba, const uint64_t *pa, uint32_t n, bool write)
+static uint32_t most(Part *ns) { return MAX(ns->max_blocks >> (12 - ns->lba_shift), 1); }
+static Cmd pages_cmd(Part *ns, uint64_t lba, const uint64_t *pa, uint32_t n, bool write)
 {
     return (Cmd){.opc = write ? 1 : 2, .nsid = ns->nsid, .prp1 = pa[0], .prp2 = n < 2 ? 0 : n == 2 ? pa[1] : V2P(pa + 1),
                  .cdw10 = (uint32_t)lba, .cdw11 = (uint32_t)(lba >> 32), .cdw12 = (n << (12 - ns->lba_shift)) - 1};
 }
 static int rw_pages(Blk *b, uint64_t lba, const uint64_t *pa, uint32_t npages, bool write)
 {
-    Ns *ns = b->dev;
+    Part *ns = b->dev;
     Nvme *n = ns->n;
     if (lba + ((uint64_t)npages << (12 - ns->lba_shift)) > b->nblocks) return -1;
     if (!npages) return 0;
@@ -268,7 +268,7 @@ static int rw_pages(Blk *b, uint64_t lba, const uint64_t *pa, uint32_t npages, b
 /* The same, and nobody waits. Only if there is room for all of it at once, and half the queue is left for those who do wait. */
 static bool begin(Blk *b, uint64_t lba, const uint64_t *pa, uint32_t npages, bool write, BlkIo *io)
 {
-    Ns *ns = b->dev;
+    Part *ns = b->dev;
     Nvme *n = ns->n;
     if (n->poll || !npages || lba + ((uint64_t)npages << (12 - ns->lba_shift)) > b->nblocks) return false;
     Queue *q = mine(n);
@@ -288,14 +288,14 @@ static bool begin(Blk *b, uint64_t lba, const uint64_t *pa, uint32_t npages, boo
 }
 static int flush(Blk *b)
 {
-    Ns *ns = b->dev;
+    Part *ns = b->dev;
     Cmd c = {.nsid = ns->nsid};
     return ns->n->cached ? submit(ns->n, mine(ns->n), &c, nullptr, "a flush") : 0;
 }
 /* Dataset management, deallocate. A run longer than the controller takes is several. */
 static int trim(Blk *b, const BlkRun *r, uint32_t n)
 {
-    Ns *ns = b->dev;
+    Part *ns = b->dev;
     Nvme *c = ns->n;
     struct {
         uint32_t attr, count;
@@ -425,7 +425,7 @@ static void namespace(Nvme *n, uint32_t nsid, uint64_t max_bytes, uint8_t *id, c
         kprintf("nvme%dn%u: not usable (blocks of 2^%u bytes, %u bytes of metadata each)\n", n->index, nsid, shift, meta);
         return;
     }
-    Ns *ns = kzalloc(sizeof *ns);
+    Part *ns = kzalloc(sizeof *ns);
     if (!ns) return;
     BlkFrom *from = kzalloc(sizeof *from);
     if (from) *from = (BlkFrom){.pci = n->pci, .index = n->index, .ns = nsid}, memcpy(from->model, model, sizeof from->model), memcpy(from->serial, serial, sizeof from->serial), memcpy(from->rev, rev, sizeof from->rev);
