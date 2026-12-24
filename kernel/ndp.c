@@ -75,26 +75,22 @@ static void groups_all(int card)
 static struct {
     Spin lock;
     struct {
-        int card; /* 0: free */
+        Nic *nic; /* null: free */
         Ip from;
         uint8_t mac[6];
         size_t len;
         uint8_t m[1500];
     } heard[4];
-    struct {
-        int left; /* how often a router is still to be asked for */
-        uint64_t at;
-    } ask[NET_MOST + 2];
 } routers;
 static void router_heard(Nic *n, Ip src, const uint8_t *mac, const uint8_t *m, size_t len)
 {
     if ((src >> 118) != 0x3fa || len < 16 || len > sizeof routers.heard[0].m) return;
     spin_acquire(&routers.lock);
     for (unsigned i = 0; i < countof(routers.heard); i++)
-        if (!routers.heard[i].card) {
+        if (!routers.heard[i].nic) {
             routers.heard[i].from = src, routers.heard[i].len = len;
             memcpy(routers.heard[i].mac, mac, 6), memcpy(routers.heard[i].m, m, len);
-            routers.heard[i].card = n->index;
+            routers.heard[i].nic = n;
             break;
         }
     spin_release(&routers.lock);
@@ -102,9 +98,10 @@ static void router_heard(Nic *n, Ip src, const uint8_t *mac, const uint8_t *m, s
 }
 void ndp_ready(int card)
 {
-    if (card < 2 || card >= NET_MOST + 2) return;
+    NetIf i;
+    if (card < 2 || !net_if(card, &i)) return;
     uint64_t f = spin_lock(&routers.lock);
-    routers.ask[card].left = 3, routers.ask[card].at = now_ns();
+    i.nic->ask_left = 3, i.nic->ask_at = now_ns();
     spin_unlock(&routers.lock, f);
 }
 static uint64_t until(uint32_t secs, uint64_t now) { return secs == ~0u ? 0 : now + secs * SEC; }
@@ -132,7 +129,7 @@ static void router_says(Nic *n, Ip from, const uint8_t *mac, const uint8_t *m, s
     if (net_knob6(c, K6_DISABLE) || net_knob6(c, K6_ACCEPT_RA) <= 0 || (net_knob6(c, K6_FORWARD) && net_knob6(c, K6_ACCEPT_RA) != 2)) return;
     if (way.pref == 2) way.pref = 0;
     uint64_t f = spin_lock(&routers.lock);
-    if (life) routers.ask[c].left = 0;
+    if (life) n->ask_left = 0;
     spin_unlock(&routers.lock, f);
     for (size_t at = 16, l; at + 8 <= len && (l = m[at + 1] * 8u) && at + l <= len; at += l)
         if (m[at] == FROM) net_learn(n, from, m + at + 2, true), mac = nullptr;
@@ -158,23 +155,29 @@ static void router_says(Nic *n, Ip from, const uint8_t *mac, const uint8_t *m, s
         if ((o[3] & 0x40) && o[2] == 64 && net_knob6(c, K6_AUTOCONF) > 0) address_from(n, r.dst, valid, preferred, now);
     }
 }
-uint64_t ndp_work(uint64_t now)
+void ndp_heard(void)
 {
     static typeof(routers.heard[0]) one; /* (only one thread does this) */
-    uint64_t next = 0, f;
-    NetIf i;
+    uint64_t f;
     for (unsigned k = 0; k < countof(routers.heard); k++) {
         f = spin_lock(&routers.lock);
-        one.card = routers.heard[k].card;
-        if (one.card) memcpy(&one, &routers.heard[k], sizeof one), routers.heard[k].card = 0;
+        one.nic = routers.heard[k].nic;
+        if (one.nic) memcpy(&one, &routers.heard[k], sizeof one), routers.heard[k].nic = nullptr;
         spin_unlock(&routers.lock, f);
-        if (one.card && net_if(one.card, &i)) router_says(i.nic, one.from, one.mac, one.m, one.len);
+        NetNs *net = one.nic ? net_of(one.nic) : nullptr, *was = net_enter(net);
+        if (net) router_says(one.nic, one.from, one.mac, one.m, one.len);
+        net_enter(was), net_put(net);
     }
-    for (int c = 2; net_if(c, &i); c++) {
+}
+uint64_t ndp_work(uint64_t now)
+{
+    uint64_t next = 0, f;
+    NetIf i;
+    for (int c = 2; net_from(&c, &i); c++) {
         bool ask = false;
         f = spin_lock(&routers.lock);
-        if (routers.ask[c].left && now >= routers.ask[c].at) ask = true, routers.ask[c].left--, routers.ask[c].at = now + 4 * SEC;
-        uint64_t at = routers.ask[c].left ? routers.ask[c].at : 0;
+        if (i.nic->ask_left && now >= i.nic->ask_at) ask = true, i.nic->ask_left--, i.nic->ask_at = now + 4 * SEC;
+        uint64_t at = i.nic->ask_left ? i.nic->ask_at : 0;
         spin_unlock(&routers.lock, f);
         if (at && (!next || at < next)) next = at;
         Ip src = ask ? link_src(c) : 0;

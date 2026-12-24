@@ -443,7 +443,7 @@ void sys_init(Node *sys, void (*each)(void (*f)(const char *name, uint64_t rdev)
     each(sys_small);
     parts_each(disk_one, nullptr);
     NetIf i;
-    for (int c = 1; net_if(c, &i); c++) net_one(&i);
+    for (int c = 1; net_from(&c, &i); c++) net_one(&i);
 
     Node *cpu = walk("/devices/system/cpu", true);
     char all[16];

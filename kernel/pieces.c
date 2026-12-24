@@ -12,6 +12,7 @@ typedef struct Part {
 } Part;
 typedef struct Whole {
     struct Whole *next; /* the newest first */
+    const NetNs *net;
     Ip src, dst;
     uint32_t id, head /* so long is what is before it; 0: its first piece is still to come */, have, total /* 0: not known yet */, size;
     uint8_t proto;
@@ -55,9 +56,9 @@ uint8_t *pieces_add(Ip src, Ip dst, uint32_t id, uint8_t proto, const uint8_t *h
     uint8_t *r = nullptr;
     uint64_t f = spin_lock(&lock);
     Whole **at = &all, *w;
-    while ((w = *at) && !(w->id == id && w->proto == proto && w->src == src && w->dst == dst)) at = &w->next;
+    while ((w = *at) && !(w->id == id && w->net == net_now() && w->proto == proto && w->src == src && w->dst == dst)) at = &w->next;
     if (!w && (w = kzalloc(sizeof *w))) {
-        *w = (Whole){.next = all, .src = src, .dst = dst, .id = id, .size = sizeof *w, .proto = proto, .until = now_ns() + (is4(src) ? 30 : 60) * 1000000000ull};
+        *w = (Whole){.next = all, .net = net_now(), .src = src, .dst = dst, .id = id, .size = sizeof *w, .proto = proto, .until = now_ns() + (is4(src) ? 30 : 60) * 1000000000ull};
         held += w->size;
         if (!all) wq_wake(&some, 1);
         all = w, at = &all;

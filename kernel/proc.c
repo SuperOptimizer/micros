@@ -521,7 +521,7 @@ Ns *proc_ns(int pid, int tid, int kind)
         Thread *t = p->threads;
         while (tid && t && t->tid != tid) t = t->pnext;
         const Nses *s = t ? t->nses : nullptr;
-        if (s) r = kind == NS_MNT ? (Ns *)p->ns : kind == NS_USER ? &p->cred.user->ns : kind == NS_PID ? &p->pids->ns : kind == NS_KIDS ? &s->kids->ns : kind == NS_UTS ? &s->uts->ns : kind == NS_CGROUP ? &s->cg->ns : kind == NS_IPC ? (Ns *)s->ipc : nullptr;
+        if (s) r = kind == NS_MNT ? (Ns *)p->ns : kind == NS_USER ? &p->cred.user->ns : kind == NS_PID ? &p->pids->ns : kind == NS_KIDS ? &s->kids->ns : kind == NS_UTS ? &s->uts->ns : kind == NS_CGROUP ? &s->cg->ns : kind == NS_IPC ? (Ns *)s->ipc : kind == NS_NET ? &s->net->ns : nullptr;
         if (r) ns_ref(r);
         spin_release(&p->sig);
     }
@@ -1217,7 +1217,6 @@ long proc_clone(Frame *f, const Clone *a)
     if ((flags & (NEWUSER | NEWNS)) && (flags & FS)) return -EINVAL;
     if ((flags & SIGHAND) && (!(flags & VM) || (flags & CLEAR_SIGHAND))) return -EINVAL;
     if ((flags & PARENT) && p->pids->first == p) return -EINVAL;
-    if (!spaces_asked(&flags)) return -EINVAL;
     if (flags & THREAD) {
         if (!(n = user_thread(p, &start, t->name, -1))) return -ENOMEM;
         numbered(n->nr, p->pids);

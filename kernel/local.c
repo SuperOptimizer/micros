@@ -40,6 +40,7 @@ typedef struct Local { /* a socket */
     Node *node; /* its name, or null */
     Name name;
     bool says_who; /* what it gets comes with who sent it (SO_PASSCRED) */
+    NetNs *net; /* where it was made: such names are its network's; with a reference */
     struct Local *next; /* among those with abstract names (names) */
     Tray tray;            /* datagrams that have come */
     struct Local *to;   /* a socket for those: where they go if nothing else is said (names); with a reference */
@@ -312,7 +313,7 @@ static void who_am_i(uint32_t who[3])
 }
 static void unref(Local *s) /* names held */
 {
-    if (!--s->refs) kfree(s);
+    if (!--s->refs) net_put(s->net), kfree(s);
 }
 static void let_go(Local *s)
 {
@@ -463,7 +464,7 @@ static File *local_new(int type, uint64_t flags, Pair *p, int side) /* p: a conn
     Local *s = kzalloc(sizeof *s);
     File *f = s ? file_new(&local_ops, 2 /* read and write */ | (flags & O_NONBLOCK), nullptr) : nullptr;
     if (!f) return kfree(s), nullptr;
-    s->type = type, s->refs = 1, s->last = &s->pending, s->name.len = 2, s->pair = p, s->side = side, tray_init(&s->tray, 512);
+    s->net = net_ref(net_now()), s->type = type, s->refs = 1, s->last = &s->pending, s->name.len = 2, s->pair = p, s->side = side, tray_init(&s->tray, 512);
     if (p) s->name = p->name[side];
     f->priv = s, s->ino = (uint64_t)f >> 6;
     uint64_t fl = spin_lock(&every);
@@ -543,7 +544,7 @@ static long find(Proc *p, const Name *n, Local **l) /* whose name that is: with 
     uint64_t fl = spin_lock(&names);
     if (node) *l = node->local;
     else
-        for (*l = abstract; *l && !same_name(&(*l)->name, n);) *l = (*l)->next;
+        for (*l = abstract; *l && !(same_name(&(*l)->name, n) && (*l)->net == net_now());) *l = (*l)->next;
     if (*l) (*l)->refs++;
     else r = -ECONNREFUSED;
     spin_unlock(&names, fl);
@@ -574,7 +575,7 @@ static long local_bind(Proc *p, Local *s, uint64_t uaddr, uint64_t len)
         while (taken) {
             if (any) n.len = (uint16_t)(3 + ksnprintf(n.path + 1, 8, "%05x", given++ & 0xfffff));
             taken = false;
-            for (Local *l = abstract; l && !taken; l = l->next) taken = same_name(&l->name, &n);
+            for (Local *l = abstract; l && !taken; l = l->next) taken = same_name(&l->name, &n) && l->net == s->net;
             if (taken && !any) break;
         }
         if (!taken) s->name = n, s->next = abstract, abstract = s;

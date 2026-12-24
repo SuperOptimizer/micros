@@ -43,6 +43,7 @@ typedef struct {
 } Range;
 enum { STEADY, REPAIR, RESTART }; /* mode: nothing known to be lost; sending again what is; the same after a silence, from a small window */
 struct Tcp {
+    NetNs *net; bool keeps; /* its network; with a reference, as long as a program has the connection */
     Spin lock;
     atomic_int refs; /* the table's, and whoever is at work on it without being the process that has it */
     int state, err;
@@ -178,6 +179,7 @@ static void put(Tcp *c)
 {
     if (atomic_fetch_sub(&c->refs, 1) != 1) return;
     page_free(V2P(c->sbuf), BUF_ORDER), page_free(V2P(c->rbuf), BUF_ORDER);
+    if (c->keeps) net_put(c->net);
     kfree(c);
 }
 static Tcp **place(uint16_t lport, Ip ip, uint16_t rport)
@@ -188,7 +190,7 @@ static Tcp **place(uint16_t lport, Ip ip, uint16_t rport)
 static Tcp *find(Ip lip, uint16_t lport, Ip rip, uint16_t rport) /* table held; rport 0: a listener */
 {
     Tcp *c = *place(lport, rip, rport);
-    while (c && !(c->lport == lport && c->rport == rport && c->rip == rip && (c->lip == lip || (!rport && ip_takes(c->lip, c->only, lip))))) c = c->hnext;
+    while (c && !(c->lport == lport && c->net == net_now() && c->rport == rport && c->rip == rip && (c->lip == lip || (!rport && ip_takes(c->lip, c->only, lip))))) c = c->hnext;
     return c;
 }
 static void hash_out(Tcp *c) /* table held */
@@ -406,7 +408,7 @@ static Tcp *alloc(void)
         kfree(c);
         return nullptr;
     }
-    c->sbuf = P2V(a), c->rbuf = P2V(b);
+    c->sbuf = P2V(a), c->rbuf = P2V(b), c->net = net_ref(net_now()), c->keeps = true;
     atomic_store(&c->refs, 1);
     c->mss = 536, c->rcv_ws = WSCALE, c->sack = true, c->rto = 1000 * MS, c->cwnd = 10 * MSS, c->ssthresh = BUF;
     return c;
@@ -464,9 +466,10 @@ void tcp_in_end(void)
     if (!c) return;
     *b = nullptr;
     uint64_t f = spin_lock(&c->lock);
+    NetNs *was = net_enter(c->net);
     settle(c);
     unlock(c, f);
-    put(c);
+    net_enter(was), put(c);
 }
 
 /* A SYN for a listener: the connection it asks for, if there is room for one more. If not it hears nothing, and will ask again. */
@@ -692,8 +695,10 @@ static void ticker(void *)
         spin_unlock(&table, f);
         for (int i = 0; i < n; i++) {
             f = spin_lock(&late[i]->lock);
+            NetNs *was = net_enter(late[i]->net);
             due(late[i], now);
             unlock(late[i], f);
+            net_enter(was);
             put(late[i]);
         }
         if (n == countof(late)) continue; /* there may be more */
@@ -725,7 +730,7 @@ static Ip all_of(const Tcp *c) { return c->six ? 0 : ip4(0); } /* any address, a
 static bool port_used(uint16_t port, Ip ip, bool only)
 {
     for (Tcp *x = conns; x; x = x->next)
-        if (x->lport == port && !x->parent && ip_clash(x->lip, x->only, ip, only)) return true;
+        if (x->lport == port && x->net == net_now() && !x->parent && ip_clash(x->lip, x->only, ip, only)) return true;
     return false;
 }
 static long bind_locked(Tcp *c, Ip ip, uint16_t port) /* its lock and the table's held */
@@ -967,8 +972,27 @@ void tcp_close(Tcp *c)
         shut(c);
         if (c->state == FIN_WAIT_2 && !set(&c->end_at)) timer(&c->end_at, now_ns() + 60000 * MS);
     }
+    NetNs *net = c->keeps ? c->net : nullptr;
+    c->keeps = false; /* what is still to be said to the other side does not keep a network that nobody has any more */
     unlock(c, f);
-    put(c);
+    put(c), net_put(net);
+}
+void tcp_gone(NetNs *net) /* what is left in a network goes without a word */
+{
+    for (;;) {
+        uint64_t f = spin_lock(&table);
+        Tcp *c = conns;
+        while (c && c->net != net) c = c->next;
+        if (c) atomic_fetch_add(&c->refs, 1);
+        spin_unlock(&table, f);
+        if (!c) return;
+        f = spin_lock(&c->lock);
+        c->orphan = true;
+        c->state != CLOSED ? finish(c, 0) : unlink(c);
+        c->net = &net0;
+        spin_unlock(&c->lock, f);
+        put(c);
+    }
 }
 uint32_t tcp_poll(Tcp *c, uint32_t stamp[2])
 {
@@ -1006,7 +1030,7 @@ size_t tcp_list(SockInfo *to, size_t room)
     uint64_t f = spin_lock(&table);
     for (Tcp *c = conns; c; c = c->next) { /* (as far as can be told without their locks) */
         int state = c->state;
-        if (state == CLOSED) continue;
+        if (state == CLOSED || c->net != net_now()) continue;
         if (n++ >= room) continue;
         bool listens = state == LISTEN;
         to[n - 1] = (SockInfo){.type = 1, .state = says[state], .lip = c->lip, .rip = listens ? 0 : c->rip, .lport = c->lport, .rport = listens ? 0 : c->rport, .in = listens ? (uint32_t)c->naccept : c->r_len,

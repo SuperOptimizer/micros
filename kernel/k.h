@@ -405,7 +405,8 @@ struct Thread {
     atomic_uint attention; /* ATT_ bits: something to see to before it goes back to its program, or sleeps on */
     Thread *pnext;         /* the process's threads (proc->sig) */
     int nr[PID_DEEP];      /* tid, and what it is in the namespaces below, down to its own */
-    struct Nses *nses;     /* (its own to read; proc->sig) or null: the first ones */
+    struct Nses *nses;
+    struct NetNs *net; /* the network it is just doing something for, or null (net_enter) */     /* (its own to read; proc->sig) or null: the first ones */
     uint64_t tid_addr;     /* where its end is announced to the others: zeroed, and a futex wake */
     /* signals (proc->sig, but for the three the thread alone touches) */
     SigInfo *sent;                          /* what came with a signal to this thread alone, by its number; null: none has come, or there was no memory */
@@ -631,12 +632,18 @@ typedef struct Nic {
     int index;
     bool on; /* it is to be used */
     uint32_t mtu, mtu6; /* mtu6: what a router said, for IPv6; 0: nothing */
+    struct NetNs *net;   /* the network it is in (nses.c); null: in none any more */
+    struct Nic *peer;    /* the other end, of one that is made of nothing (veth.c) */
+    const char *made;    /* what that is called; null: a card that one can touch */
+    bool was_up;         /* what has been told of its link */
+    _Atomic uint64_t older; /* igmp.c: until then its network's routers ask as they did once */
+    int ask_left;        /* ndp.c: how often a router is still to be asked for, and when next */
+    uint64_t ask_at, gone_at;
     uint64_t count[4]; /* bytes and frames that came and went, with their heads: NET_IN... Each is changed by one processor at a time */
 } Nic;
 typedef void (*UdpFn)(void *arg, Ip src, uint16_t sport, const uint8_t *data, size_t len, Ip dst); /* in an interrupt. data null: what was sent there was refused */
 /* ifaces.c: the cards by number (1: the machine itself), addresses and routes */
-enum { NET_MOST = 8, ADDR_NOROUTE = 0x200, NET_IN = 0, NET_INS, NET_OUT, NET_OUTS };
-void net_loop_count(uint64_t to[4]); /* what the machine sent itself; added to it */
+enum { NET_MOST = 32 /* cards, in one network */, NET_ADDRS = 64, NET_ROUTES = 256, NET_GROUPS = 64, ADDR_NOROUTE = 0x200, NET_IN = 0, NET_INS, NET_OUT, NET_OUTS };
 static inline void net_went(Nic *n, size_t bytes, const Rest *r) /* a frame has gone, or many that the card makes of one (its driver's lock held) */
 {
     size_t most = r && r->mss ? r->mss : bytes, more = r && r->mss ? (bytes - r->head + most - 1) / most : 1;
@@ -681,6 +688,7 @@ uint32_t net_primary(void); /* of IPv4's */
 uint32_t net_mtu(Ip dst);
 void net_too_big(Ip dst, uint32_t mtu); /* a router on the way there said so */
 bool net_if(int index, NetIf *i);
+bool net_from(int *index, NetIf *i); /* the same, or, if there is none, the next that there is */
 void net_stir(void);
 int net_named(const char *name);
 uint32_t net_if_flags(const NetIf *i);
@@ -697,6 +705,41 @@ bool net_if_new(Nic *n);
 long net_join(Ip group, int card, bool in); /* what is sent to that group is for us, too, as often as it was said and not taken back */
 bool net_group(int i, Ip *group, int *card); /* the i-th; card: where it was said, for one that is not local */
 enum { K6_DISABLE, K6_ACCEPT_RA, K6_AUTOCONF, K6_GEN, K6_DAD, K6_ACCEPT_DAD, K6_MTU, K6_FORWARD, K6_DEFRTR, K6_PINFO, K6_RA_MTU, K6_ONLY /* bindv6only: of all */, K6_INERT /* and more */, K6_COUNT = K6_INERT + 12, K6_ALL = 0, K6_DEFAULT = NET_MOST + 2 };
+/* A network: cards, addresses, ways and sockets that have nothing to do with those of others. Whoever does something for one of them (a socket's, a card's that
+   has got a frame) is in it for so long: that is what net_now() says, and else it is the one of the running process. */
+typedef struct NetNs {
+    struct NetNs *next; /* (ifaces.c) all of them */
+    bool lo;            /* its loopback address is in use */
+    atomic_ulong looped[2]; /* bytes and datagrams that went to itself */
+    Nic *nics[NET_MOST];    /* by index, from 2 on; null: a gap */
+    atomic_int nnics;       /* so far there are some */
+    struct {
+        NetAddr addr[NET_ADDRS];
+        NetRoute route[NET_ROUTES];
+        struct {
+            Ip ip;
+            int card, times;
+        } group[NET_GROUPS]; /* times 0: a free place */
+        int naddr, nroute;
+    } now;
+    int knob6[NET_MOST + 3][K6_COUNT];
+    struct Ns *ns; /* what it is as a namespace: refs, user */
+} NetNs;
+NetNs *net_now(void);
+NetNs *net_enter(NetNs *n); /* what it was before, for the same call to go back to; null: the process's */
+#define IN_NET(n, call) ({ NetNs *was_ = net_enter(n); __typeof__(call) r_ = (call); net_enter(was_); r_; })
+NetNs *net_ref(NetNs *n);
+void net_put(NetNs *n);
+NetNs *net_of(Nic *n); /* with a reference; null: in none any more */
+bool net_can(int cap); /* the running thread may do that to the network it is in */
+void net_begin(NetNs *n); /* a new one */
+void net_gone(NetNs *n); /* a thread: nobody has it any more */
+long net_if_put(Nic *n, NetNs *to, const char *name /* or null: the one it has, or "NAME%d" */); /* a thread: into another network, or into its first */
+long net_if_away(Nic *n); /* a thread: it is no more, nor is its peer */
+void arp_forget(const Nic *n);
+long veth_new(const char *kind, const char *name, NetNs *there, const char *other, uint32_t mtu); /* veth.c: a card made of nothing, or a pair */
+void veth_free(Nic *n);
+int net_queue(Nic *to, const Piece *p, int np); /* net.c: a frame for a card, that a thread brings in as an interrupt would */
 int net_knob6(int card /* or K6_ALL, K6_DEFAULT */, int which); /* /proc/sys/net/ipv6 */
 long net_knob6_set(int card, int which, int to);
 void net_ifs_init(void);
@@ -704,6 +747,7 @@ void sys_net_named(int index, const char *was); /* sysdev.c: a card has another 
 long net_ioctl(uint64_t cmd, uint64_t arg);
 /* netlink.c: who listens is told */
 void netlink_link(int index);
+void netlink_unlink(const NetIf *i);
 void netlink_addr(bool gone, const NetAddr *a);
 void netlink_route(bool gone, const NetRoute *r);
 size_t arp_list(int i, Ip *ip, uint8_t mac[6], int *card); /* the i-th address that a card is known for; false: there is no more */
@@ -718,7 +762,9 @@ int net_proto(Ip src, Ip dst, uint8_t proto, uint8_t ttl, const void *data, size
 void icmp6_in(Ip src, Ip dst, uint8_t ttl, Nic *n, const uint8_t *mac, const uint8_t *m, size_t len, bool one); /* n, mac: where it came from, or null; one: it is to us alone */
 void ndp_ask(Nic *n, Ip src, Ip whose, const uint8_t *mac); /* whose address that is; mac: only to this one; src 0: whether anybody has it */
 void ndp_ready(int card); /* it has an address there: routers can be asked for */
-uint64_t ndp_work(uint64_t now); /* what waits for a thread, or its time; when there is more, or 0 */
+void ndp_heard(void); /* what routers have said meanwhile */
+uint64_t ndp_work(uint64_t now);
+void ndp_heard(void); /* what waits for a thread, or its time; when there is more, or 0 */
 void ndp_member(int card, Ip group, bool in);
 Ip ndp_own(const Nic *n, Ip net); /* our address in a network of 64 bits */
 int net_via(Nic *n /* null: by the routes */, const uint8_t *mac, Ip src, Ip dst, uint8_t proto, uint8_t ttl, const uint8_t *data, size_t len); /* from anywhere */
@@ -788,6 +834,7 @@ long tcp_read(Tcp *c, uint64_t ubuf, uint64_t n, unsigned how, uint64_t before);
                                                                      has read already; a peek goes on after that, and an error is left for the next call */
 long tcp_write(Tcp *c, uint64_t ubuf, uint64_t n, bool nonblock);
 void tcp_shutdown(Tcp *c);                                        /* nothing more will be written */
+void tcp_gone(NetNs *net);
 void tcp_close(Tcp *c);                                           /* the process is done with it; it ends by itself */
 uint32_t tcp_poll(Tcp *c, uint32_t stamp[2]);
 int tcp_error(Tcp *c);                                            /* what went wrong, once */
@@ -1013,13 +1060,21 @@ typedef struct {
     Cgroup *root; /* what "/" is to it */
 } CgNs;
 typedef struct IpcNs IpcNs;
+typedef struct {
+    Ns ns;
+    NetNs net;
+} NetSpace;
+long ns_fd(Ns *s /* the reference is taken */); /* nses.c: a number for it, in the running process */
 typedef struct Nses { /* what a thread sees; many have the same */
     atomic_int refs;
     Uts *uts;
     PidNs *kids; /* where its children go */
     CgNs *cg;
     IpcNs *ipc;
+    NetSpace *net;
 } Nses;
+extern NetSpace netspace0;
+#define net0 (netspace0.net) /* the machine's own: where its cards are to begin with */
 /* ipc.c: System V's shared memory, semaphores and messages, and POSIX's queues */
 extern IpcNs ipc0;
 extern const size_t ipc_size;
@@ -1049,7 +1104,6 @@ uint32_t uid_said(uint32_t id), gid_said(uint32_t id); /* to the running thread:
 uint32_t uid_said_to(const Proc *p, uint32_t id);
 bool user_below(const UserNs *u, const UserNs *top);
 long spaces_own(Proc *p, uint64_t flags, Nses **s);
-bool spaces_asked(uint64_t *flags);
 long sys_unshare(Proc *p, uint64_t flags);
 long sys_setns(Proc *p, uint64_t fd, uint64_t flags);
 void uts_name(bool domain, char s[65]);

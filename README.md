@@ -238,9 +238,11 @@ their owner. Files have attributes with names (`setfattr`; `kernel/attr.c`), on 
 with what a directory gives to new files) and programs with capabilities of their own (`setcap`). All of a file's have to fit into 4 KiB on ext4, as on Linux. A process can give up system calls for good, by a filter of its own
 (`seccomp`; `kernel/seccomp.c`), and all it starts has given them up too. Programs share memory, semaphores and messages by a number, as System V has it,
 and queues of messages by a name (`mq_open`, and the file system `mqueue`; `kernel/ipc.c`). Processes can have the machine for themselves in part (`unshare`, `clone`, `clone3`, `setns`; `kernel/nses.c`):
-numbers of their own, from 1 on, with a `/proc` that shows no others; mounts; names of the machine; control groups; what is shared by a number (IPC); and users, of which one who is nobody elsewhere can be root. So
-`unshare`, `nsenter`, `lsns` and `bwrap` do on it what they do on Linux, and systemd's services get the users and names of their own that they ask for. What is missing: namespaces of networks. A thread
-alone can have names, control groups and numbers for its children to itself, but mounts and users only the whole process, if it has one thread.
+numbers of their own, from 1 on, with a `/proc` that shows no others; mounts; names of the machine; control groups; what is shared by a number (IPC); networks; and users, of which one who is nobody elsewhere can be root. So
+`unshare`, `nsenter`, `lsns`, `ip netns` and `bwrap` do on it what they do on Linux, and systemd's services get the users, names and networks of their own that they ask for. Two networks can be joined by a pair of
+cards made of nothing (`ip link add type veth`; `dummy` is there, too; `kernel/veth.c`), or be given a real card. What is missing for containers as Docker makes them: bridges between more than two, packets passed on from
+one network to another and their addresses changed on the way (NAT), and file systems laid over each other (overlayfs). `/sys/class/net` and `/proc/sys/net/ipv6/conf` have the cards that were there at the start. A thread
+alone can have all of these to itself, but mounts and users only the whole process, if it has one thread.
 
 **Ubuntu itself starts, too:** with a whole Ubuntu 24.04 on a volume, and `root=LABEL=ubuntu init=/sbin/init` on the command line, its own systemd takes over: journald, udevd, resolved, logind, D-Bus,
 rsyslog and cron run, no unit fails, and one can log in on the screen, where Alt and F2 have a second login, and on the serial console. udev finds the disks (`/dev/disk/by-id`) and names the card (`enp0s4`), systemd-networkd gets it an address by DHCP and tells
@@ -411,7 +413,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/*.c           main, cpu, trap, apic, time, smp, sched; pmm, vm, kmalloc; acpi, pci, nvme; uart, fbcon, printk;
                          power (off, restart, the button), iommu, vfio (devices for programs), report (what the machine is; the pager)
     kernel/net.c         Ethernet, ARP, IP, ICMP, UDP, DHCP and the console over UDP; ndp.c: IPv6's neighbours, routers and ICMP; pieces.c: what comes in pieces; igmp.c: IPv4's groups; rtl8126.c, virtio.c: the cards
-    kernel/ifaces.c      cards, addresses, routes; packet.c: packets for programs; netstat.c: /proc/net; sysdev.c: devices in /sys
+    kernel/ifaces.c      networks: cards, addresses, routes; veth.c: cards made of nothing; packet.c: packets for programs; netstat.c: /proc/net; sysdev.c: devices in /sys
     kernel/tcp.c         TCP; sock.c: sockets, as Linux's calls see it and UDP
     kernel/local.c       sockets within the machine; netlink.c: those to the kernel
     kernel/proc.c        processes and their threads: clone, exec, exit and wait; image.c: executables, and what of them is shared; library.c: files that

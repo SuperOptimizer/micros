@@ -5,21 +5,16 @@
    Of routes there is one table that counts (Linux's "main", and "default" with it); others are kept, but nothing asks for them. */
 #include "fs.h"
 
-enum { ADDRS = 64, ROUTES = 256, GROUPS = 64, MAIN = 254, DEFAULT = 253, LOCAL = 255, UNICAST = 1, HERE = 254, LINK = 253, BY_KERNEL = 2, BY_LINK = 3 /* an address: made of the card's number */, REPLACE = 0x100, EXCL = 0x200, CREATE = 0x400, ONLINK = 4 };
-static Nic *nics[NET_MOST];
-static atomic_int nnics;
-static struct {
-    NetAddr addr[ADDRS];
-    NetRoute route[ROUTES];
-    struct {
-        Ip ip;
-        int card, times;
-    } group[GROUPS]; /* times 0: a free place */
-    int naddr, nroute;
-} now;
-static int knob6[NET_MOST + 3][K6_COUNT];
+enum { ADDRS = NET_ADDRS, ROUTES = NET_ROUTES, GROUPS = NET_GROUPS, MAIN = 254, DEFAULT = 253, LOCAL = 255, UNICAST = 1, HERE = 254, LINK = 253, BY_KERNEL = 2, BY_LINK = 3 /* an address: made of the card's number */, REPLACE = 0x100, EXCL = 0x200, CREATE = 0x400, ONLINK = 4 };
+/* Of the network that one is in: */
+#define nics  (net_now()->nics)
+#define nnics (net_now()->nnics)
+#define now   (net_now()->now)
+#define knob6 (net_now()->knob6)
 static atomic_uint turn; /* odd: it is being changed */
 static Spin writing;
+static NetNs *all = &net0; /* (nets) */
+static Spin nets; /* that list, and which network a card is in */
 static Mutex change; /* one at a time, a thread; what has changed is told with it held, so that all hear it in order */
 static Spin news;
 static WaitQ news_wait;
@@ -50,13 +45,56 @@ static bool stale(unsigned t)
     return atomic_load_explicit(&turn, memory_order_relaxed) != t;
 }
 
+/* ---- which network ---- */
+
+NetNs *net_now(void)
+{
+    const Thread *t = this_thread();
+    return t && t->net ? t->net : &nses()->net->net;
+}
+NetNs *net_enter(NetNs *n)
+{
+    Thread *t = this_thread();
+    if (!t) return nullptr;
+    NetNs *was = t->net;
+    t->net = n;
+    return was;
+}
+NetNs *net_ref(NetNs *n) { return ns_ref(n->ns), n; }
+void net_put(NetNs *n) { if (n) ns_put(n->ns); }
+static NetNs *held(NetNs *n) /* (nets) with a reference, if it is not about to go */
+{
+    int r = n ? atomic_load(&n->ns->refs) : 0;
+    while (r > 0 && !atomic_compare_exchange_weak(&n->ns->refs, &r, r + 1)) {}
+    return r > 0 ? n : nullptr;
+}
+NetNs *net_of(Nic *n)
+{
+    uint64_t f = spin_lock(&nets);
+    NetNs *r = held(n->net);
+    spin_unlock(&nets, f);
+    return r;
+}
+static NetNs *net_after(NetNs *n) /* null: the first; the reference is taken, and one given */
+{
+    uint64_t f = spin_lock(&nets);
+    NetNs *r = n ? n->next : all;
+    while (r && !held(r)) r = r->next;
+    spin_unlock(&nets, f);
+    net_put(n);
+    return r;
+}
+bool net_can(int cap) { return can_in(net_now()->ns->user, cap); }
+
+static Nic *card(int index) { return index >= 2 && index - 2 < atomic_load(&nnics) ? nics[index - 2] : nullptr; }
+
 /* ---- asking ---- */
 
 static bool usable(const NetAddr *a) { return !(a->flags & ADDR_TENTATIVE); }
 int net_to(Ip dst) /* what comes for that address is for: 2 us, 1 everybody on a network of ours, or a group that we are in, 0 others */
 {
     if (dst == ip4(~0u)) return 1;
-    if (ip_self(dst)) return 2;
+    if (ip_self(dst)) return net_now()->lo ? 2 : 0;
     bool wide = ip_wide(dst), asks = (ip_bare(dst) >> 24) == ((Ip)0xff02 << 88 | 0x1ff) /* ff02::1:ffXX:XXXX: about whoever has an address that ends so */;
     if (ip_bare(dst) == ((Ip)0xff02 << 112 | 1) || dst == ip4(0xe0000001)) return 1;
     for (;;) {
@@ -103,7 +141,7 @@ static Ip source(int card, Ip hop) /* our address to speak from to one that is t
 }
 bool net_way(Ip dst, NetWay *w) /* false: there is none */
 {
-    if (ip_self(dst)) return *w = (NetWay){.src = dst, .hop = dst, .card = 1}, true;
+    if (ip_self(dst)) return *w = (NetWay){.src = dst, .hop = dst, .card = 1}, net_now()->lo;
     bool four = is4(dst);
     uint64_t time = four ? 0 : now_ns();
     for (;;) {
@@ -132,19 +170,18 @@ bool net_way(Ip dst, NetWay *w) /* false: there is none */
             w->src = best->src ? best->src : four ? source(w->card, w->hop) : source6(w->card, dst, time);
         } else if (!best && wide && first) w->card = first, w->src = four ? source(first, 0) : source6(first, dst, time);
         if (stale(t)) continue;
-        if (w->card >= 2 && w->card - 2 < atomic_load(&nnics)) w->nic = nics[w->card - 2];
-        else if (w->card != 1) return false;
-        return true;
+        w->nic = card(w->card);
+        return w->nic || w->card == 1;
     }
 }
-bool net_way_by(int card, Ip dst, NetWay *w)
+bool net_way_by(int index, Ip dst, NetWay *w)
 {
     for (;;) {
         unsigned t = look();
-        *w = (NetWay){.hop = dst, .card = card, .src = card == 1 ? ip4(0x7f000001) : source(card, 0)};
+        *w = (NetWay){.hop = dst, .card = index, .src = index == 1 ? ip4(0x7f000001) : source(index, 0)};
         if (stale(t)) continue;
-        if (card >= 2 && card - 2 < atomic_load(&nnics)) w->nic = nics[card - 2];
-        return w->nic || card == 1;
+        w->nic = card(index);
+        return w->nic || index == 1;
     }
 }
 uint32_t net_card_ip4(int card)
@@ -169,6 +206,7 @@ uint32_t net_most(Ip dst)
 }
 /* What did not fit somewhere on the way, as a router there said (RFC 1191, 8201): believed for ten minutes. */
 static struct {
+    const NetNs *net;
     Ip dst;
     uint32_t mtu;
     uint64_t until;
@@ -180,13 +218,13 @@ void net_too_big(Ip dst, uint32_t mtu)
     unsigned at = 0;
     uint64_t f = spin_lock(&narrow_lock), t = now_ns();
     for (unsigned i = 0; i < countof(narrow); i++) {
-        if (narrow[i].dst == dst && narrow[i].until) {
+        if (narrow[i].dst == dst && narrow[i].net == net_now() && narrow[i].until) {
             at = i;
             break;
         }
         if (narrow[i].until < narrow[at].until) at = i;
     }
-    narrow[at].dst = dst, narrow[at].mtu = MAX(mtu, is4(dst) ? 576u : 1280u), narrow[at].until = t + 600000000000;
+    narrow[at].net = net_now(), narrow[at].dst = dst, narrow[at].mtu = MAX(mtu, is4(dst) ? 576u : 1280u), narrow[at].until = t + 600000000000;
     atomic_store(&nnarrow, countof(narrow));
     spin_unlock(&narrow_lock, f);
 }
@@ -199,7 +237,7 @@ uint32_t net_mtu(Ip dst)
     if (!atomic_load_explicit(&nnarrow, memory_order_relaxed)) return mtu;
     uint64_t f = spin_lock(&narrow_lock), t = now_ns();
     for (int i = 0; i < (int)countof(narrow); i++)
-        if (narrow[i].dst == dst && t < narrow[i].until) mtu = MIN(mtu, narrow[i].mtu);
+        if (narrow[i].dst == dst && narrow[i].net == net_now() && t < narrow[i].until) mtu = MIN(mtu, narrow[i].mtu);
     spin_unlock(&narrow_lock, f);
     return mtu;
 }
@@ -214,11 +252,12 @@ uint32_t net_primary(void) /* an address of ours that others can reach; 0: we ha
 bool net_if(int index, NetIf *i)
 {
     if (index == 1) {
-        *i = (NetIf){.name = "lo", .index = 1, .loop = true, .on = true, .link = true, .mtu = 65536}, net_loop_count(i->count);
+        const NetNs *n = net_now();
+        *i = (NetIf){.name = "lo", .index = 1, .loop = true, .on = n->lo, .link = n->lo, .mtu = 65536, .count = {n->looped[0], n->looped[1], n->looped[0], n->looped[1]}};
         return true;
     }
-    if (index < 2 || index - 2 >= atomic_load(&nnics)) return false;
-    Nic *n = nics[index - 2];
+    Nic *n = card(index);
+    if (!n) return false;
     *i = (NetIf){.index = index, .on = n->on, .link = n->up, .mtu = n->mtu, .mbps = n->mbps, .nic = n}, memcpy(i->count, n->count, sizeof i->count);
     memcpy(i->mac, n->mac, 6);
     uint64_t f = spin_lock(&writing);
@@ -226,10 +265,16 @@ bool net_if(int index, NetIf *i)
     spin_unlock(&writing, f);
     return true;
 }
+bool net_from(int *index, NetIf *i)
+{
+    for (; *index < 2 || *index - 2 < atomic_load(&nnics); ++*index)
+        if (net_if(*index, i)) return true;
+    return false;
+}
 int net_named(const char *name) /* its index, or 0 */
 {
     NetIf n;
-    for (int i = 1; net_if(i, &n); i++)
+    for (int i = 1; net_from(&i, &n); i++)
         if (!strcmp(n.name, name)) return i;
     return 0;
 }
@@ -259,11 +304,11 @@ bool net_group(int i, Ip *group, int *card)
     spin_unlock(&writing, f);
     return is;
 }
-int net_knob6(int card, int which)
+int net_knob6(int index, int which)
 {
-    if (card < 0 || card > K6_DEFAULT) return 0;
-    const Nic *n = which == K6_MTU && card >= 2 && card - 2 < atomic_load(&nnics) ? nics[card - 2] : nullptr;
-    return n ? (int)(n->mtu6 ? n->mtu6 : n->mtu) : knob6[which == K6_ONLY ? K6_ALL : card][which];
+    if (index < 0 || index > K6_DEFAULT) return 0;
+    const Nic *n = which == K6_MTU ? card(index) : nullptr;
+    return n ? (int)(n->mtu6 ? n->mtu6 : n->mtu) : knob6[which == K6_ONLY ? K6_ALL : index][which];
 }
 
 /* ---- setting (`change` held) ---- */
@@ -274,7 +319,6 @@ static void wake(void)
     stirred = true, wq_wake(&news_wait, ALL);
     spin_unlock(&news, f);
 }
-static Nic *card(int index) { return index >= 2 && index - 2 < atomic_load(&nnics) ? nics[index - 2] : nullptr; }
 static void route_off(int i)
 {
     NetRoute was = now.route[i];
@@ -306,7 +350,7 @@ static long route_on(const NetRoute *r, uint32_t how)
 static void connect(const NetAddr *a) /* its network is there for whoever has an address in it */
 {
     bool four = is4(a->ip);
-    if (a->card > 1 && a->mask != ~(Ip)0 && !(a->flags & ADDR_NOROUTE) && nics[a->card - 2]->on)
+    if (a->card > 1 && a->mask != ~(Ip)0 && !(a->flags & ADDR_NOROUTE) && card(a->card) && card(a->card)->on)
         route_on(&(NetRoute){.dst = a->ip & a->mask, .mask = a->mask, .src = four ? a->ip : 0, .metric = a->metric || four ? a->metric : 256, .table = MAIN, .card = a->card, .proto = BY_KERNEL, .scope = four ? LINK : 0, .type = UNICAST}, CREATE | EXCL);
 }
 static void addr_off(int i)
@@ -349,7 +393,7 @@ long net_addr_set(const NetAddr *a, uint32_t how)
 {
     if (a->card != 1 && !card(a->card)) return -ENODEV;
     if (ip_any(a->ip) || a->ip == ip4(~0u) || ip_wide(a->ip) || !a->valid || a->preferred > a->valid) return -EINVAL;
-    if (!is4(a->ip) && (a->ip == 1 || knob6[a->card][K6_DISABLE])) return a->ip == 1 ? -EEXIST : -EACCES;
+    if (!is4(a->ip) && a->ip != 1 && knob6[a->card][K6_DISABLE]) return -EACCES;
     mutex_lock(&change);
     long r = addr_on(a, how);
     mutex_unlock(&change);
@@ -360,7 +404,7 @@ long net_addr_drop(int index, Ip ip, Ip mask)
     long r = -EADDRNOTAVAIL;
     mutex_lock(&change);
     for (int i = 0; i < now.naddr && r; i++)
-        if (now.addr[i].ip == ip && now.addr[i].mask == mask && now.addr[i].card == index) r = ip == ip4(0x7f000001) || ip == 1 ? -EOPNOTSUPP : (addr_off(i), 0);
+        if (now.addr[i].ip == ip && now.addr[i].mask == mask && now.addr[i].card == index) addr_off(i), r = 0;
     mutex_unlock(&change);
     return r;
 }
@@ -469,20 +513,45 @@ long net_route_drop(const NetRoute *r) /* the first that is as it says, where it
     mutex_unlock(&change);
     return e;
 }
+static void self(bool on) /* the addresses that a machine has without a card */
+{
+    if (on) net_now()->lo = true;
+    for (int i = now.naddr; !on && i--;)
+        if (now.addr[i].card == 1) addr_off(i);
+    for (int i = now.nroute; !on && i--;)
+        if (now.route[i].card == 1) route_off(i);
+    if (!on) net_now()->lo = false;
+    else {
+        addr_on(&(NetAddr){.ip = ip4(0x7f000001), .mask = ip_mask4(0xff000000), .valid = ~0u, .preferred = ~0u, .card = 1, .scope = HERE, .flags = 0x80, .label = "lo"}, CREATE);
+        addr_on(&(NetAddr){.ip = 1, .mask = ~(Ip)0, .valid = ~0u, .preferred = ~0u, .card = 1, .scope = HERE, .flags = 0x80, .proto = 1}, CREATE);
+    }
+}
+static bool named_well(const char *name)
+{
+    size_t l = strlen(name);
+    if (!l || l >= 16 || !strcmp(name, ".") || !strcmp(name, "..")) return false;
+    for (size_t i = 0; i < l; i++)
+        if (name[i] == '/' || name[i] == ':' || (uint8_t)name[i] <= ' ') return false;
+    return true;
+}
 long net_if_set(int index, const char *name, int on /* 1, 0; -1: as it is */, uint32_t mtu /* 0: as it is */)
 {
     Nic *n = card(index);
     long r = 0;
-    if (index == 1) return on == 0 || (mtu && mtu != 65536) || (name && strcmp(name, "lo")) ? -EOPNOTSUPP : 0;
+    if (index == 1) {
+        if ((mtu && mtu != 65536) || (name && strcmp(name, "lo"))) return -EOPNOTSUPP;
+        mutex_lock(&change);
+        if (on >= 0 && on != net_now()->lo) self(on), netlink_link(1);
+        mutex_unlock(&change);
+        return 0;
+    }
     if (!n) return -ENODEV;
     if (mtu && (mtu < 576 || mtu > 1500)) return -EINVAL;
     mutex_lock(&change);
     bool told = false;
     if (name && strcmp(name, n->ifname)) {
         size_t l = strlen(name);
-        if (!l || l >= sizeof n->ifname || !strcmp(name, ".") || !strcmp(name, "..")) r = -EINVAL;
-        for (size_t i = 0; i < l && !r; i++)
-            if (name[i] == '/' || name[i] == ':' || (uint8_t)name[i] <= ' ') r = -EINVAL;
+        if (!named_well(name)) r = -EINVAL;
         if (!r && net_named(name)) r = -EEXIST;
         if (!r) {
             char was[16];
@@ -491,14 +560,15 @@ long net_if_set(int index, const char *name, int on /* 1, 0; -1: as it is */, ui
             for (int i = 0; i < now.naddr; i++)
                 if (now.addr[i].card == index && !strcmp(now.addr[i].label, was)) memcpy(now.addr[i].label, n->ifname, 16);
             end(f);
-            kprintf("%s: is called %s now, not %s\n", n->name, name, was);
             told = true;
-            sys_net_named(index, was);
+            if (!n->made) kprintf("%s: is called %s now, not %s\n", n->name, name, was);
+            if (!n->made && net_now() == &net0) sys_net_named(index, was);
         }
     }
     if (!r && mtu && mtu != n->mtu) n->mtu = mtu, told = true;
     if (!r && on >= 0 && on != n->on) {
         n->on = on, told = true;
+        if (n->peer) n->up = n->peer->up = on && n->peer->on;
         for (int i = now.nroute; !on && i--;)
             if (now.route[i].card == index) route_off(i);
         if (!on) six_off(index);
@@ -507,8 +577,120 @@ long net_if_set(int index, const char *name, int on /* 1, 0; -1: as it is */, ui
     }
     if (told) netlink_link(index);
     if (told && on > 0) link_addr(n);
+    if (n->peer) n->was_up = n->up, wake(); /* (the other hears of it as of any cable) */
     mutex_unlock(&change);
     return r;
+}
+/* ---- into a network, and out of one ---- */
+
+static void take_out(Nic *n) /* (change; in its network) */
+{
+    NetIf i;
+    const int index = n->index;
+    net_if(index, &i), n->on = false;
+    for (int k = now.nroute; k--;)
+        if (now.route[k].card == index) route_off(k);
+    for (int k = now.naddr; k--;)
+        if (now.addr[k].card == index) addr_off(k);
+    uint64_t f = begin();
+    for (int k = 0; k < GROUPS; k++)
+        if (now.group[k].card == index) now.group[k].times = 0;
+    nics[index - 2] = nullptr;
+    end(f);
+    f = spin_lock(&nets), n->net = nullptr, spin_unlock(&nets, f);
+    i.on = i.link = false;
+    netlink_unlink(&i), arp_forget(n);
+}
+static long put_in(Nic *n, NetNs *to, const char *name) /* (change) */
+{
+    NetNs *was = net_enter(to);
+    char is[16];
+    int at = 0;
+    long r = 0;
+    strlcpy(is, name ? name : n->ifname, sizeof is);
+    const size_t l = strlen(is);
+    if (l > 2 && !strcmp(is + l - 2, "%d")) { /* the first number that is free */
+        is[l - 2] = 0;
+        char stem[16];
+        memcpy(stem, is, sizeof stem);
+        for (int k = 0; !k || net_named(is); k++) ksnprintf(is, sizeof is, "%s%d", stem, k);
+    }
+    while (at < NET_MOST && nics[at]) at++;
+    if (!named_well(is)) r = -EINVAL;
+    else if (net_named(is)) r = -EEXIST;
+    else if (at == NET_MOST) r = -ENOSPC;
+    else {
+        memcpy(knob6[at + 2], knob6[K6_DEFAULT], sizeof knob6[0]);
+        uint64_t f = begin();
+        memset(n->ifname, 0, sizeof n->ifname), memcpy(n->ifname, is, strlen(is));
+        n->index = at + 2, n->on = false, n->mtu6 = 0, n->older = 0, n->ask_left = 0, nics[at] = n;
+        if (atomic_load(&nnics) <= at) atomic_store(&nnics, at + 1);
+        end(f);
+        f = spin_lock(&nets), n->net = to, spin_unlock(&nets, f);
+        netlink_link(n->index);
+    }
+    net_enter(was);
+    return r;
+}
+long net_if_put(Nic *n, NetNs *to, const char *name)
+{
+    long r = 0;
+    mutex_lock(&change);
+    if (n->net) {
+        NetNs *was = net_enter(to);
+        if (n->net != to && net_named(name ? name : n->ifname)) r = -EEXIST;
+        net_enter(was);
+        if (!r && n->net != to) {
+            if (n->peer) n->up = n->peer->up = false;
+            was = net_enter(n->net), take_out(n), net_enter(was);
+            r = put_in(n, to, name);
+        }
+    } else r = put_in(n, to, name);
+    wake();
+    mutex_unlock(&change);
+    return r;
+}
+static void away(Nic *n) /* (change) */
+{
+    Nic *o = n->peer;
+    if (o) n->up = o->up = false;
+    for (int k = 0; k < 2; k++, n = o) {
+        if (!n) break;
+        if (n->net) {
+            NetNs *was = net_enter(n->net);
+            take_out(n), net_enter(was);
+        }
+        veth_free(n);
+    }
+}
+long net_if_away(Nic *n)
+{
+    if (!n->made) return -EOPNOTSUPP;
+    mutex_lock(&change);
+    if (n->net) away(n);
+    mutex_unlock(&change);
+    return 0;
+}
+void net_gone(NetNs *n)
+{
+    tcp_gone(n);
+    mutex_lock(&change);
+    NetNs *was = net_enter(n);
+    for (int k = 0; k < NET_MOST; k++) {
+        Nic *c = nics[k];
+        if (c && c->made) away(c);
+        else if (c) { /* a real one goes back to where it came from */
+            take_out(c);
+            if (put_in(c, &net0, nullptr)) put_in(c, &net0, "eth%d");
+        }
+    }
+    net_enter(was);
+    uint64_t f = spin_lock(&nets);
+    NetNs **at = &all;
+    while (*at != n) at = &(*at)->next;
+    *at = n->next;
+    spin_unlock(&nets, f);
+    mutex_unlock(&change);
 }
 /* A new address of IPv6's is asked for first (RFC 4862, 5.4): if nobody says within a second that it is his, it is ours. */
 static uint64_t look_around(NetAddr *a, uint64_t t, uint64_t next)
@@ -534,30 +716,41 @@ static uint64_t look_around(NetAddr *a, uint64_t t, uint64_t next)
     }
     return a->asked && a->asked != ~0ull && (!next || a->asked + WAIT < next) ? a->asked + WAIT : next;
 }
-static void teller(void *) /* what happens by itself: a cable, and an address whose time is over */
+static uint64_t tend(uint64_t t, uint64_t next) /* (change) what happens by itself in one: a cable, and an address whose time is over */
+{
+    NetIf i;
+    for (int k = now.naddr; k--;) {
+        next = look_around(&now.addr[k], t, next);
+        const NetAddr *a = &now.addr[k];
+        uint64_t over = a->since + a->valid * 1000000000ull;
+        if (a->valid == ~0u) continue;
+        if (over <= t) addr_off(k);
+        else if (!next || over < next) next = over;
+    }
+    for (int k = now.nroute; k--;) {
+        uint64_t over = now.route[k].until;
+        if (!over) continue;
+        if (over <= t) route_off(k);
+        else if (!next || over < next) next = over;
+    }
+    for (int k = 2; net_from(&k, &i); k++)
+        if (i.link != i.nic->was_up) i.nic->was_up = i.link, netlink_link(k), link_addr(i.nic);
+    return next;
+}
+static void teller(void *)
 {
     for (;;) {
-        uint64_t t = now_ns(), next = ndp_work(t);
-        NetIf i;
-        static bool link[NET_MOST + 2];
-        mutex_lock(&change);
-        for (int k = now.naddr; k--;) {
-            next = look_around(&now.addr[k], t, next);
-            const NetAddr *a = &now.addr[k];
-            uint64_t over = a->since + a->valid * 1000000000ull;
-            if (a->valid == ~0u) continue;
-            if (over <= t) addr_off(k);
-            else if (!next || over < next) next = over;
+        uint64_t t = now_ns(), next = 0;
+        ndp_heard();
+        for (NetNs *n = net_after(nullptr); n; n = net_after(n)) {
+            NetNs *was = net_enter(n);
+            uint64_t at = ndp_work(t);
+            if (at && (!next || at < next)) next = at;
+            mutex_lock(&change);
+            next = tend(t, next);
+            mutex_unlock(&change);
+            net_enter(was);
         }
-        for (int k = now.nroute; k--;) {
-            uint64_t over = now.route[k].until;
-            if (!over) continue;
-            if (over <= t) route_off(k);
-            else if (!next || over < next) next = over;
-        }
-        for (int k = 2; net_if(k, &i); k++)
-            if (i.link != link[k]) link[k] = i.link, netlink_link(k), link_addr(i.nic);
-        mutex_unlock(&change);
         uint64_t f = spin_lock(&news);
         if (!stirred) wq_wait(&news_wait, &news, next, 0);
         stirred = false;
@@ -567,19 +760,25 @@ static void teller(void *) /* what happens by itself: a cable, and an address wh
 void net_stir(void) { wake(); } /* a link has changed, it may be; from anywhere */
 bool net_if_new(Nic *n)
 {
-    int i = atomic_load(&nnics);
-    if (i == NET_MOST) return false;
-    ksnprintf(n->ifname, sizeof n->ifname, "eth%d", i);
-    n->index = i + 2, n->mtu = 1500, nics[i] = n;
-    memcpy(knob6[n->index], knob6[K6_DEFAULT], sizeof knob6[0]);
-    atomic_store(&nnics, i + 1);
-    return true;
+    n->mtu = 1500;
+    return !net_if_put(n, &net0, "eth%d");
+}
+void net_begin(NetNs *n)
+{
+    NetNs *was = net_enter(n);
+    for (int i = 0; i <= K6_DEFAULT; i++) memcpy(knob6[i], (int[K6_COUNT]){[K6_ACCEPT_RA] = 1, [K6_AUTOCONF] = 1, [K6_DAD] = 1, [K6_ACCEPT_DAD] = 1, [K6_MTU] = 1500, [K6_DEFRTR] = 1, [K6_PINFO] = 1, [K6_RA_MTU] = 1, [K6_INERT + 2] = 1 /* accept_redirects */, [K6_INERT + 4] = 64, [K6_INERT + 5] = -1, [K6_INERT + 11] = 1}, sizeof knob6[0]);
+    net_enter(was);
+    if (n == &net0) return;
+    uint64_t f = spin_lock(&nets);
+    n->next = all->next, all->next = n;
+    spin_unlock(&nets, f);
 }
 void net_ifs_init(void)
 {
-    now.addr[0] = (NetAddr){.ip = ip4(0x7f000001), .mask = ip_mask4(0xff000000), .valid = ~0u, .preferred = ~0u, .card = 1, .scope = HERE, .flags = 0x80, .label = "lo"};
-    now.addr[1] = (NetAddr){.ip = 1, .mask = ~(Ip)0, .valid = ~0u, .preferred = ~0u, .card = 1, .scope = HERE, .flags = 0x80, .proto = 1}, now.naddr = 2;
-    for (int i = 0; i <= K6_DEFAULT; i++) memcpy(knob6[i], (int[K6_COUNT]){[K6_ACCEPT_RA] = 1, [K6_AUTOCONF] = 1, [K6_DAD] = 1, [K6_ACCEPT_DAD] = 1, [K6_MTU] = 1500, [K6_DEFRTR] = 1, [K6_PINFO] = 1, [K6_RA_MTU] = 1, [K6_INERT + 2] = 1 /* accept_redirects */, [K6_INERT + 4] = 64, [K6_INERT + 5] = -1, [K6_INERT + 11] = 1}, sizeof knob6[0]);
+    net_begin(&net0);
+    mutex_lock(&change);
+    self(true);
+    mutex_unlock(&change);
     thread_spawn(teller, nullptr, "net", -1);
 }
 
@@ -697,7 +896,7 @@ long net_ioctl(uint64_t cmd, uint64_t arg)
     NetIf i;
     NetAddr a = {0};
     if (cmd < 0x8900 || cmd > 0x89ff) return -ENOTTY;
-    if (cmd == 0x894c) return -EOPNOTSUPP; /* SIOCGSKNS: which network it belongs to; there is one */
+    if (cmd == 0x894c) return net_can(CAP_NET_ADMIN) ? ns_fd(ns_ref(net_now()->ns)) : -EPERM; /* SIOCGSKNS: which network it belongs to */
     if (cmd == GIFCONF) return list(arg);
     if (cmd == 0x8906 || cmd == 0x8907) return -ENOENT; /* SIOCGSTAMP: nothing has come with a time */
     if (copy_in(&q, arg, sizeof q)) return -EFAULT;
@@ -713,7 +912,7 @@ long net_ioctl(uint64_t cmd, uint64_t arg)
     int index = net_named(q.name);
     if (!index || !net_if(index, &i)) return cmd == 0x890b || cmd == 0x890c ? -EOPNOTSUPP : -ENODEV; /* (0x890b: a route, of another form) */
     bool sets = cmd == SIFFLAGS || cmd == SIFADDR || cmd == SIFBRDADDR || cmd == SIFNETMASK || cmd == SIFMTU || cmd == SIFNAME || cmd == SIFTXQLEN, has = first(index, &a);
-    if (sets && !can(CAP_NET_ADMIN)) return -EPERM;
+    if (sets && !net_can(CAP_NET_ADMIN)) return -EPERM;
     switch (cmd) {
     case GIFFLAGS: q.flags = (int16_t)net_if_flags(&i); break;
     case SIFFLAGS: return net_if_set(index, nullptr, q.flags & 1, 0);

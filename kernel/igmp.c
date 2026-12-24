@@ -6,7 +6,6 @@ enum { QUERY = 0x11, FIRST = 0x12, SECOND = 0x16, LEAVE = 0x17, THIRD = 0x22, IS
 #define NODES   ip4(0xe0000001)
 #define ROUTERS ip4(0xe0000002)
 #define REPORTS ip4(0xe0000016)
-static atomic_ulong older[NET_MOST + 1]; /* until then a card's network is one of the second version's; the last bit: of the first's */
 
 static void put16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 8), p[1] = (uint8_t)v; }
 static void put32(uint8_t *p, uint32_t v) { put16(p, v >> 16), put16(p + 2, v); }
@@ -26,7 +25,7 @@ static void say(const NetIf *i, Ip dst, uint8_t *m, size_t len)
 static void tell(const NetIf *i, const Ip *g, int n, uint8_t how)
 {
     uint8_t m[8 + 8 * MOST] = {THIRD};
-    const uint64_t old = atomic_load(&older[i->index]);
+    const uint64_t old /* until then its network is one of the second version's; the last bit: of the first's */ = atomic_load(&i->nic->older);
     if (now_ns() < old) {
         for (int k = 0; k < n; k++) {
             uint8_t s[8] = {how == OUT ? LEAVE : old & 1 ? FIRST : SECOND};
@@ -49,7 +48,7 @@ void igmp_in(Nic *n, const uint8_t *m, size_t len) /* in an interrupt */
 {
     NetIf i;
     if (len < 8 || m[0] != QUERY || net_fold(net_sum(m, len, 0)) || !net_if(n->index, &i)) return;
-    if (len < 12) atomic_store(&older[n->index], ((now_ns() + 400000000000) & ~1ull) | !m[1]);
+    if (len < 12) atomic_store(&n->older, ((now_ns() + 400000000000) & ~1ull) | !m[1]);
     const Ip about = ip4((uint32_t)m[4] << 24 | (uint32_t)m[5] << 16 | (uint32_t)m[6] << 8 | m[7]);
     Ip g[MOST], one;
     int count = 0, at;

@@ -16,6 +16,7 @@ typedef struct Dgram {
 } Dgram;
 typedef struct Sock {
     struct Sock *next, **prev; /* the datagram sockets (mine) */
+    NetNs *net; /* with a reference */
     int type;
     bool six, only; /* of IPv6's; and only for that (IPV6_V6ONLY) */
     Tcp *tcp;
@@ -105,7 +106,7 @@ long joined_set(Joined *j, uint64_t opt, uint64_t uval, uint64_t ulen, int card)
     Ip ip = ip_load(q.ip);
     if (q.card) card = q.card;
     NetIf n;
-    for (int i = 2; !card && net_if(i, &n); i++)
+    for (int i = 2; !card && net_from(&i, &n); i++)
         if (n.on) card = i;
     if (is4(ip) || !ip_wide(ip)) return -EINVAL;
     if (!card || !net_if(card, &n)) return -ENODEV;
@@ -163,7 +164,7 @@ static long group_any(Joined *j, bool in, int family, uint64_t uval, uint64_t ul
     if (copy_in(&at, uval, 4)) return -EFAULT;
     if (at) card = (int)at;
     if (!card && family == AF_INET6)
-        for (int k = 2; !card && net_if(k, &i); k++)
+        for (int k = 2; !card && net_from(&k, &i); k++)
             if (i.on) card = k;
     long r = inet_in(family, card, uval + 8, 128, &ip, &port);
     if (r) return r;
@@ -283,9 +284,10 @@ static long sock_rx(File *f, uint64_t ubuf, uint64_t n, uint64_t flags, uint64_t
     return s->type == DGRAM ? udp_rx(s, &(Where){.at = ubuf, .left = n}, n, nonblock, flags, uaddr, ulen, nullptr)
                             : tcp_read(s->tcp, ubuf, n, (nonblock ? READ_NOWAIT : 0) | (flags & MSG_WAITALL ? READ_ALL : 0) | (flags & MSG_PEEK ? READ_PEEK : 0), before);
 }
-static long sock_read(File *f, uint64_t buf, uint64_t n, uint64_t) { return sock_rx(f, buf, n, 0, 0, 0, 0); }
-static long sock_write(File *f, uint64_t buf, uint64_t n, uint64_t) { return sock_tx(f, buf, n, 0, 0, 0); }
-static long sock_many(File *f, void *w, uint64_t total, bool write)
+#define ITS(f, call) IN_NET(((Sock *)(f)->priv)->net, call)
+static long sock_read(File *f, uint64_t buf, uint64_t n, uint64_t) { return ITS(f, sock_rx(f, buf, n, 0, 0, 0, 0)); }
+static long sock_write(File *f, uint64_t buf, uint64_t n, uint64_t) { return ITS(f, sock_tx(f, buf, n, 0, 0, 0)); }
+static long many(File *f, void *w, uint64_t total, bool write)
 {
     Sock *s = f->priv;
     if (s->type == STREAM) return -ENOSYS;
@@ -304,6 +306,7 @@ static uint32_t sock_poll(File *f, uint32_t *stamp)
 static void sock_close(File *f)
 {
     Sock *s = f->priv;
+    NetNs *was = net_enter(s->net);
     if (s->tcp) tcp_close(s->tcp);
     else if (s->prev) {
         uint64_t fl = spin_lock(&mine);
@@ -313,10 +316,10 @@ static void sock_close(File *f)
     joined_end(&s->joined);
     if (s->port) udp_unlisten(s, s->port);
     for (Dgram *d = s->head, *next; d; d = next) next = d->next, kfree(d);
-    kfree(s);
+    net_enter(was), net_put(s->net), kfree(s);
     poll_notify();
 }
-static long sock_ioctl(File *f, uint64_t cmd, uint64_t arg)
+static long ioctl(File *f, uint64_t cmd, uint64_t arg)
 {
     int v;
     if (cmd == 0x541b && ((Sock *)f->priv)->type == DGRAM) { /* FIONREAD: how long the next one is */
@@ -332,6 +335,8 @@ static long sock_ioctl(File *f, uint64_t cmd, uint64_t arg)
     f->flags = (f->flags & ~(uint32_t)O_NONBLOCK) | (v ? O_NONBLOCK : 0);
     return 0;
 }
+static long sock_many(File *f, void *w, uint64_t total, bool write) { return ITS(f, many(f, w, total, write)); }
+static long sock_ioctl(File *f, uint64_t cmd, uint64_t arg) { return ITS(f, ioctl(f, cmd, arg)); }
 static const FileOps sock_ops = {.read = sock_read, .write = sock_write, .poll = sock_poll, .close = sock_close, .ioctl = sock_ioctl, .many = sock_many};
 
 size_t udp_list(SockInfo *to, size_t room)
@@ -339,7 +344,7 @@ size_t udp_list(SockInfo *to, size_t room)
     size_t n = 0;
     uint64_t f = spin_lock(&mine);
     for (const Sock *s = dgrams; s; s = s->next)
-        if (s->port && n++ < room) to[n - 1] = (SockInfo){.type = DGRAM, .state = s->rport ? 1 : 7, .six = s->six, .only = s->only, .lip = s->ip, .rip = s->rip, .lport = s->port, .rport = s->rport, .in = (uint32_t)s->queued, .uid = s->uid, .ino = s->ino};
+        if (s->port && s->net == net_now() && n++ < room) to[n - 1] = (SockInfo){.type = DGRAM, .state = s->rport ? 1 : 7, .six = s->six, .only = s->only, .lip = s->ip, .rip = s->rip, .lport = s->port, .rport = s->rport, .in = (uint32_t)s->queued, .uid = s->uid, .ino = s->ino};
     spin_unlock(&mine, f);
     return n;
 }
@@ -351,7 +356,7 @@ static long sock_open(Proc *p, int type, bool six, Tcp *tcp, uint64_t flags) /* 
     if (f && type == STREAM && !tcp) tcp = tcp_new(six);
     long r = !f || (type == STREAM && !tcp) ? -ENOMEM : 0;
     if (!r) {
-        s->type = type, s->six = six, s->ip = any(s), s->ttl = 64, s->ttl_wide = 1, s->only = six && !came && net_knob6(K6_ALL, K6_ONLY), s->tcp = tcp, s->tail = &s->head, f->priv = s, s->ino = (uint64_t)f >> 6, s->uid = p->cred.uid;
+        s->net = net_ref(net_now()), s->type = type, s->six = six, s->ip = any(s), s->ttl = 64, s->ttl_wide = 1, s->only = six && !came && net_knob6(K6_ALL, K6_ONLY), s->tcp = tcp, s->tail = &s->head, f->priv = s, s->ino = (uint64_t)f >> 6, s->uid = p->cred.uid;
         if (s->only && tcp) tcp_only(tcp, true);
         if (tcp) tcp_owned(tcp, s->ino, s->uid);
         else {
@@ -538,6 +543,7 @@ bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
     uint16_t port = 0, lport = 0, rport = 0;
     int v = 0;
     Tcp *c;
+    NetNs *was = net_enter(s->net);
     switch (nr) {
     case 42: /* connect */
         if (!tcp && a[2] >= 2 && !copy_in(&port, a[1], 2) && !port) *r = 0; /* AF_UNSPEC: not any more */
@@ -574,7 +580,7 @@ bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
         break;
     case 49: /* bind */
         if ((*r = addr_in(s, a[1], a[2], &ip, &port, false))) break;
-        *r = port && port < 1024 && !can(CAP_NET_BIND_SERVICE) ? -EACCES : s->only && is4(ip) ? -EINVAL : tcp ? tcp_bind(s->tcp, ip, port, s->early) : !ip_any(ip) && !s->early && !net_to(ip) && !ip_wide(ip) ? -EADDRNOTAVAIL : udp_bind(s, ip, port);
+        *r = port && port < 1024 && !net_can(CAP_NET_BIND_SERVICE) ? -EACCES : s->only && is4(ip) ? -EINVAL : tcp ? tcp_bind(s->tcp, ip, port, s->early) : !ip_any(ip) && !s->early && !net_to(ip) && !ip_wide(ip) ? -EADDRNOTAVAIL : udp_bind(s, ip, port);
         break;
     case 50: *r = tcp ? tcp_listen(s->tcp, (int)a[1]) : -EOPNOTSUPP; break;
     case 51: case 52: /* getsockname, getpeername */
@@ -633,6 +639,7 @@ bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
         break;
     default: *r = -ENOSYS;
     }
+    net_enter(was);
     file_put(f);
     return true;
 }

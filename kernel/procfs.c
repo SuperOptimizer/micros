@@ -451,8 +451,7 @@ static void of_process(Node *dir, int pid, int tid) /* a process's directory, or
     Node *net = put(dir, "net", S_IFLNK | 0777, 0, pid, (uint64_t)tid);
     if (net && !net->link && (net->link = kmalloc(strlen(to) + 1))) memcpy(net->link, to, strlen(to) + 1), net->size = strlen(to);
     if ((dir = find_in(dir, "ns")))
-        for (int k = 0; k <= NS_KIDS; k++)
-            if (k != NS_NET) put(dir, k == NS_KIDS ? "pid_for_children" : ns_kind(k), S_IFLNK | 0777, PID_NS, pid, (uint64_t)tid << 8 | (uint64_t)k);
+        for (int k = 0; k <= NS_KIDS; k++) put(dir, k == NS_KIDS ? "pid_for_children" : ns_kind(k), S_IFLNK | 0777, PID_NS, pid, (uint64_t)tid << 8 | (uint64_t)k);
 }
 /* The numbers that are to be in dir now, and nothing else: those that are not there come, the others go. */
 static const PidNs *numbered(const Node *dir) /* the namespace that this /proc has the numbers of */

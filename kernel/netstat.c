@@ -87,7 +87,7 @@ void net_text(Text *x, int what)
         break;
     case NET_DEV:
         say(x, "Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n");
-        for (int c = 1; net_if(c, &i); c++)
+        for (int c = 1; net_from(&c, &i); c++)
             say(x, "%6s: %7lu %7lu    0    0    0     0          0         0 %8lu %7lu    0    0    0     0       0          0\n", i.name, i.count[NET_IN], i.count[NET_INS], i.count[NET_OUT], i.count[NET_OUTS]);
         break;
     case NET_ROUTE:
