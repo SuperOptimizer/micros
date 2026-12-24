@@ -294,7 +294,7 @@ static MfsRec *record(Vol *v, int type, uint32_t arg, uint64_t ino, size_t size)
     if (v->loading || atomic_load(&v->failed)) return nullptr;
     size = UP(size, 8);
     if (p->npend + size > p->cpend) {
-        size_t cap = MAX(2 * p->cpend, 4096 - 64);
+        size_t cap = MAX(2 * p->cpend, MAX(4096 - 64, p->npend + size));
         uint8_t *a = kmalloc(cap);
         if (!a) return failed(v, "no memory"), nullptr;
         if (p->npend) memcpy(a, p->pend, p->npend);
@@ -323,6 +323,21 @@ void log_target(Node *n)
     MfsRec *r = record(n->vol, MFS_TARGET, (uint32_t)n->size, n->ino, offsetof(MfsRec, u) + n->size);
     if (r) memcpy(r->u.target.s, n->link, n->size);
 }
+void log_attr(Node *n, const char *name, size_t len, const void *v, size_t size)
+{
+    bool gone = size == ~0ul;
+    size_t head = gone ? offsetof(MfsRec, u.unattr.s) : offsetof(MfsRec, u.attr.s);
+    MfsRec *r = record(n->vol, gone ? MFS_UNATTR : MFS_ATTR, (uint32_t)len, n->ino, head + len + (gone ? 0 : size));
+    if (!r) return;
+    memcpy((char *)r + head, name, len);
+    if (!gone) r->u.attr.size = size;
+    if (!gone && size) memcpy((char *)r + head + len, v, size);
+}
+static void log_attrs(Node *n)
+{
+    for (const Attr *a = n->attrs; a; a = a->next) log_attr(n, a->name, a->len, a->name + a->len + 1, a->size);
+}
+bool vol_attr_fits(const Node *n, const char *name, const void *v, size_t size) { return !n->vol->p->x || ext4_attr_fits(n->attrs, name, v, size); }
 static void log_ent(Node *dir, Ent *e, bool gone)
 {
     size_t head = gone ? offsetof(MfsRec, u.unname.s) : offsetof(MfsRec, u.name.s);
@@ -465,6 +480,7 @@ static void describe(Vol *v)
         if (!n->nlink) continue; /* open and without a name: a crash would take it anyway */
         log_inode(n);
         if (n->link) log_target(n);
+        log_attrs(n);
         for (uint32_t i = 0; i < n->next; i++) log_map(n, &n->ext[i]);
     }
     for (Node *n = v->nodes; n; n = n->vnext)
@@ -619,6 +635,14 @@ static const char *apply(Load *l, const uint8_t *p, size_t len) /* null, or what
             if (!n) break;
             if (!(s = kzalloc(r->arg + 1))) return "no memory";
             memcpy(s, r->u.target.s, r->arg), kfree(n->link), n->link = s, n->size = r->arg;
+            break;
+        case MFS_ATTR:
+            if (room < 8 + (uint64_t)r->arg || !r->arg || r->arg > NAME_MAX || r->u.attr.size > room - 8 - r->arg) return "a short record";
+            if (n && !attr_load(n, r->u.attr.s, r->arg, r->u.attr.s + r->arg, r->u.attr.size)) return "no memory";
+            break;
+        case MFS_UNATTR:
+            if (room < r->arg) return "a short record";
+            if (n) attr_load(n, r->u.unattr.s, r->arg, nullptr, ~0ul);
             break;
         case MFS_NAME:
             o = room < 8 + r->arg || r->arg > NAME_MAX ? nullptr : by_ino(l, r->u.name.ino);

@@ -60,5 +60,6 @@ long ext4_rest(Vol *v); /* everything is in its place, and the journal empty: as
 void ext4_free(Ext4 *x);
 uint64_t ext4_ino(Vol *v); /* lock held: a number for a new file, or 0: there is none */
 void ext4_ino_free(Vol *v, uint64_t ino);
+bool ext4_attr_fits(const Attr *all, const char *name, const void *v, size_t size);
 bool ext4_adds_up(Vol *v, uint64_t nfree); /* (commit, lock) so many blocks are free, the disk says as well */
 #endif

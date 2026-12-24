@@ -54,6 +54,8 @@ enum {
     MFS_TARGET,    /* what a symbolic link says */
     MFS_NAME,      /* a new name in directory `dir`, for ino */
     MFS_UNNAME,    /* a name of directory `dir` is gone */
+    MFS_ATTR,      /* an attribute with a name (setxattr), new or in place of what it was: the name, then its value */
+    MFS_UNATTR,    /* and one that is gone */
 };
 typedef struct {
     uint16_t type, size;
@@ -66,6 +68,8 @@ typedef struct {
         struct { char s[8]; } target;
         struct { uint64_t ino; char s[8]; } name;
         struct { char s[8]; } unname;
+        struct { uint64_t size; char s[8]; } attr; /* the value's */
+        struct { char s[8]; } unattr;
     } u;
 } MfsRec;
 #endif

@@ -12,7 +12,7 @@
    indirect blocks, are read, and get extents when they change.
 
    Not known here, and then the disk is left alone: blocks of other than 4 KiB, clusters (bigalloc), data in inodes, encryption, quotas, names without case, and
-   what came later. Attributes with names stay with their files, but nobody can see them. */
+   what came later. */
 #include "vol.h"
 
 #define BPB   (GROUP) /* blocks in a group */
@@ -137,7 +137,7 @@ struct Ext4 {
     uint8_t *dirty; /* groups whose bits have changed: 1 the blocks', 2 the inodes' */
     int64_t dfree, difree;
     const char *bad;
-    Runs *frees, orphans;
+    Runs *frees, orphans, acls; /* acls: while it is mounted: a block of attributes, and whose (the Node) */
     bool cleaned;
     /* the journal */
     Ext *jext;
@@ -575,6 +575,241 @@ static bool tree_write(Ext4 *x, In *n)
     return ok;
 }
 
+/* ---- attributes with names ---- */
+
+/* They are in what is left of the inode behind its own fields, and in one block more that others with the same ones may share. Either is a list of
+   Attr4, and their values from the end down. The first word of a name is a number there, and access lists are shorter than programs give them. */
+enum { XMAGIC = 0xea020000, XHEAD = 32 };
+typedef struct {
+    uint8_t len, kind;
+    uint16_t at; /* of the value, from the start of the block; in an inode from the first of these */
+    uint32_t file, size, hash;
+    char name[];
+} Attr4;
+typedef struct { /* where there are some */
+    uint8_t *base, *first, *end;
+} Area;
+typedef struct { /* one as it is there */
+    uint8_t kind, len;
+    const char *name;
+    uint32_t size, need;
+} Name4;
+static const struct {
+    uint8_t kind;
+    const char *name;
+} words[] = {{2, "system.posix_acl_access"}, {3, "system.posix_acl_default"}, {1, "user."}, {4, "trusted."}, {6, "security."}, {7, "system."}};
+
+static Name4 name4(const char *name, size_t len, const uint8_t *v, size_t size)
+{
+    Name4 r = {.size = (uint32_t)size};
+    for (size_t i = 0; i < countof(words) && !r.kind; i++) {
+        size_t l = strlen(words[i].name);
+        if (len < l || memcmp(name, words[i].name, l) || (i < 2 && len != l)) continue;
+        r.kind = words[i].kind, r.name = name + l, r.len = (uint8_t)(len - l);
+    }
+    if (r.kind == 2 || r.kind == 3) { /* {tag, bits} each, and a number only where it says anything */
+        r.size = 4;
+        for (size_t at = 4; at + 8 <= size; at += 8) r.size += *(const uint16_t *)(v + at) & 10 ? 8 : 4;
+    }
+    r.need = (uint32_t)(UP(sizeof(Attr4) + r.len, 4) + UP(r.size, 4));
+    return r;
+}
+bool ext4_attr_fits(const Attr *all, const char *name, const void *v, size_t size) /* they all fit into the block, whatever the inode holds */
+{
+    size_t need = name4(name, strlen(name), v, size).need;
+    for (const Attr *a = all; a; a = a->next)
+        if (strcmp(a->name, name)) need += name4(a->name, a->len, (const uint8_t *)a->name + a->len + 1, a->size).need;
+    return need <= PAGE - XHEAD - 4;
+}
+static void value4(uint8_t *to, const Name4 *k, const uint8_t *v, size_t size)
+{
+    if (k->kind != 2 && k->kind != 3) return (void)(size ? memcpy(to, v, size) : nullptr);
+    *(uint32_t *)to = 1, to += 4;
+    for (size_t at = 4; at + 8 <= size; at += 8) {
+        size_t n = *(const uint16_t *)(v + at) & 10 ? 8 : 4;
+        memcpy(to, v + at, n), to += n;
+    }
+}
+static bool attr_next(Ext4 *x, const Area *a, uint8_t **p, Attr4 **e) /* false: it was the last (*e null), or x->bad */
+{
+    *e = nullptr;
+    if (*p + 4 > a->end) return fail(x, "attributes that are damaged");
+    if (!*(uint32_t *)*p) return false;
+    Attr4 *n = (Attr4 *)*p;
+    size_t room = (size_t)(a->end - a->base);
+    if (*p + sizeof *n > a->end || *p + UP(sizeof *n + n->len, 4) + 4 > a->end || n->file || (n->size && (n->at > room || n->size > room - n->at))) return fail(x, "attributes that are damaged");
+    *e = n, *p += UP(sizeof *n + n->len, 4);
+    return true;
+}
+static bool attrs_see(Ext4 *x, Node *n, const Area *a) /* into the tree here */
+{
+    uint8_t *p = a->first;
+    for (Attr4 *e; attr_next(x, a, &p, &e);) {
+        char name[NAME_MAX + 32];
+        const char *w = nullptr;
+        for (size_t i = 0; i < countof(words); i++)
+            if (words[i].kind == e->kind) w = words[i].name;
+        if (!w) return fail(x, "attributes of a kind not known");
+        size_t l = strlen(w);
+        memcpy(name, w, l), memcpy(name + l, e->name, e->len);
+        if (l + e->len > NAME_MAX) return fail(x, "an attribute's name that is too long");
+        const uint8_t *v = a->base + e->at;
+        bool ok;
+        if (e->kind == 2 || e->kind == 3) {
+            uint32_t c = 0, at = 4;
+            uint8_t *t = e->size >= 4 && *(const uint32_t *)v == 1 ? kmalloc(4 + 2 * (size_t)e->size) : nullptr;
+            if (!t) return fail(x, "an access list that is damaged");
+            for (*(uint32_t *)t = 2; at + 4 <= e->size; c++) {
+                size_t k = *(const uint16_t *)(v + at) & 10 ? 8 : 4;
+                if (at + k > e->size) break;
+                *(uint32_t *)(t + 4 + 8 * c + 4) = ~0u, memcpy(t + 4 + 8 * c, v + at, k), at += k;
+            }
+            ok = attr_load(n, name, l, t, 4 + 8 * (size_t)c), kfree(t);
+        } else
+            ok = attr_load(n, name, l + e->len, v, e->size);
+        if (!ok) return fail(x, "no memory");
+    }
+    return !x->bad;
+}
+static bool in_inode(Ext4 *x, Inode *i, Area *a, bool make)
+{
+    if (x->isize <= 128 || 128u + i->extra + 8 > x->isize) return false;
+    uint8_t *h = (uint8_t *)i + 128 + i->extra;
+    *a = (Area){h + 4, h + 4, (uint8_t *)i + x->isize};
+    if (*(uint32_t *)h == XMAGIC) return true;
+    if (make) memset(h, 0, (size_t)(a->end - h)), *(uint32_t *)h = XMAGIC;
+    return make;
+}
+static bool block_sound(Ext4 *x, uint64_t at, const uint32_t *h)
+{
+    uint32_t c = 0;
+    if (x->csum) {
+        static const uint32_t none = 0;
+        c = crc32c(crc32c(crc32c(crc32c(x->seed, &at, 8), h, 16), &none, 4), h + 5, PAGE - 20);
+    }
+    return (h[0] == XMAGIC && h[1] && h[2] == 1 && (!x->csum || c == h[4])) || fail(x, "attributes that are damaged");
+}
+static void block_sum(Ext4 *x, uint64_t at, uint32_t *h)
+{
+    h[4] = 0;
+    if (x->csum) h[4] = crc32c(crc32c(x->seed, &at, 8), h, PAGE);
+}
+static uint32_t hash4(const Name4 *k, const uint8_t *v)
+{
+    uint32_t h = 0;
+    for (uint32_t i = 0; i < k->len; i++) h = (h << 5 | h >> 27) ^ (uint8_t)k->name[i];
+    for (uint32_t i = 0; i < k->size; i += 4) h = (h << 16 | h >> 16) ^ *(const uint32_t *)(v + i);
+    return h;
+}
+/* The one of k's name goes, if it is there, and with `set` k comes in its place. False without x->bad: there is no room, and nothing has changed. *left: how many there are then. */
+static bool area_write(Ext4 *x, const Area *a, const Name4 *k, bool set, const uint8_t *v, size_t size, uint32_t *left)
+{
+    size_t all = (size_t)(a->end - a->base), need = 4;
+    uint8_t *copy = kmalloc(all);
+    if (!copy) return fail(x, "no memory");
+    memcpy(copy, a->base, all);
+    const Area was = {copy, copy + (a->first - a->base), copy + all};
+    bool is = false;
+    uint8_t *p = was.first;
+    for (Attr4 *e; attr_next(x, &was, &p, &e);) {
+        if (e->kind == k->kind && e->len == k->len && !memcmp(e->name, k->name, k->len)) is = true;
+        else need += UP(sizeof *e + e->len, 4) + UP(e->size, 4);
+    }
+    *left = 0;
+    if (set) need += k->need;
+    if (x->bad || need > (size_t)(a->end - a->first)) return kfree(copy), false;
+    uint8_t *to = a->first, *low = a->end;
+    const bool change = is || set;
+    if (change) memset(to, 0, (size_t)(a->end - to));
+    p = was.first;
+    for (Attr4 *e = nullptr; change;) { /* in order: by kind, length, name */
+        bool more = attr_next(x, &was, &p, &e);
+        int by = !more ? 1 : e->kind != k->kind ? e->kind - k->kind : e->len != k->len ? e->len - k->len : memcmp(e->name, k->name, k->len);
+        if (by >= 0 && set) {
+            Attr4 *n = (Attr4 *)to;
+            low -= UP(k->size, 4), to += UP(sizeof *n + k->len, 4), set = false, ++*left;
+            value4(low, k, v, size);
+            n->len = k->len, n->kind = k->kind, n->at = k->size ? (uint16_t)(low - a->base) : 0, n->size = k->size, n->hash = hash4(k, low);
+            memcpy(n->name, k->name, k->len);
+        }
+        if (!more) break;
+        if (!by) continue;
+        size_t head = UP(sizeof *e + e->len, 4);
+        memcpy(to, e, head), low -= UP(e->size, 4);
+        if (e->size) memcpy(low, was.base + e->at, e->size), ((Attr4 *)to)->at = (uint16_t)(low - a->base);
+        to += head, ++*left;
+    }
+    if (!change)
+        for (p = was.first; attr_next(x, &was, &p, &(Attr4 *){nullptr});) ++*left;
+    kfree(copy);
+    return !x->bad;
+}
+static void acl_at(In *n, uint64_t at) /* that is its block of them now; 0: it has none. And counts, as one of its */
+{
+    uint64_t s = lohi(n->raw->sectors_lo, n->raw->sectors_hi), one = n->raw->flags & F_HUGE ? 1 : 8;
+    s += (at ? one : 0) - (acl_of(n->raw) ? one : 0);
+    n->raw->acl_lo = (uint32_t)at, n->raw->acl_hi = (uint16_t)(at >> 32), n->raw->sectors_lo = (uint32_t)s, n->raw->sectors_hi = (uint16_t)(s >> 32);
+}
+static bool acl_leave(Ext4 *x, In *n) /* it has the block no more, which others may have too */
+{
+    uint64_t at = acl_of(n->raw);
+    uint32_t *h = at ? (uint32_t *)block(x, at, true, false) : nullptr;
+    if (!at) return true;
+    if (!h || !block_sound(x, at, h)) return false;
+    if (h[1] > 1) h[1]--, block_sum(x, at, h);
+    else if (!lose(x, at, 1)) return false;
+    return acl_at(n, 0), true;
+}
+static bool acl_own(Ext4 *x, In *n, uint8_t **d) /* its block, for it alone and to be changed; a new one if need be */
+{
+    uint64_t at = acl_of(n->raw);
+    uint8_t *was = at ? block(x, at, true, false) : nullptr;
+    if (at && (!was || !block_sound(x, at, (uint32_t *)was))) return false;
+    if (was && ((uint32_t *)was)[1] == 1) return *d = was, true;
+    uint64_t new = get_block(x, 0);
+    if (!new || !(*d = block(x, new, true, true))) return false;
+    if (was) memcpy(*d, was, PAGE);
+    uint32_t *h = (uint32_t *)*d;
+    h[0] = XMAGIC, h[1] = 1, h[2] = 1;
+    if (!acl_leave(x, n)) return false;
+    return acl_at(n, new), true;
+}
+static bool put_attr(Ext4 *x, In *n, const char *name, size_t len, const uint8_t *v, size_t size, bool set)
+{
+    Name4 k = name4(name, len, v, size);
+    Area a;
+    uint32_t left;
+    uint8_t *d;
+    if (!k.kind) return fail(x, "an attribute that it cannot have");
+    if (set) { /* the first block says that there may be some */
+        Super4 *s = super4(x, false);
+        if (!s || (!(s->compat & 8) && !(s = super4(x, true)))) return false;
+        if (!(s->compat & 8)) s->compat |= 8;
+    }
+    if (in_inode(x, n->raw, &a, false) && !area_write(x, &a, &k, false, nullptr, 0, &left)) return false;
+    if (set && in_inode(x, n->raw, &a, true)) {
+        if (area_write(x, &a, &k, true, v, size, &left)) set = false;
+        else if (x->bad) return false;
+    }
+    if (!set) { /* is there one in the block? */
+        const uint8_t *b = acl_of(n->raw) ? block(x, acl_of(n->raw), false, false) : nullptr;
+        if (!b) return !x->bad;
+        bool is = false;
+        a = (Area){(uint8_t *)(uintptr_t)b, (uint8_t *)(uintptr_t)b + XHEAD, (uint8_t *)(uintptr_t)b + PAGE}, d = a.first;
+        for (Attr4 *e; attr_next(x, &a, &d, &e);) is |= e->kind == k.kind && e->len == k.len && !memcmp(e->name, k.name, k.len);
+        if (!is) return !x->bad;
+    }
+    if (!acl_own(x, n, &d)) return false;
+    a = (Area){d, d + XHEAD, d + PAGE};
+    if (!area_write(x, &a, &k, set, v, size, &left)) return x->bad ? false : fail(x, "an attribute that it has no room for");
+    uint32_t *h = (uint32_t *)d, all = 0;
+    if (!left) return block_sum(x, acl_of(n->raw), h), acl_leave(x, n);
+    uint8_t *p = a.first;
+    for (Attr4 *e; attr_next(x, &a, &p, &e);) all = (all << 16 | all >> 16) ^ e->hash;
+    h[3] = all, block_sum(x, acl_of(n->raw), h);
+    return !x->bad;
+}
+
 /* ---- files that change ---- */
 
 static In *in_get(Ext4 *x, uint64_t ino)
@@ -797,6 +1032,8 @@ static bool apply(Ext4 *x, const MfsRec *r)
                (piece(n, (Piece4){r->u.map.at, r->u.map.disk, r->u.map.count, false}, piece_after(n, r->u.map.at)) || fail(x, "no memory"));
     case MFS_CUT: return n->is == ABSENT || (pieces(x, n) && cut(x, n, r->u.cut.at, ~0ull, false, false));
     case MFS_TARGET: return n->is == ABSENT || put_link(x, n, r->u.target.s, r->arg);
+    case MFS_ATTR: return n->is == ABSENT || put_attr(x, n, r->u.attr.s, r->arg, (const uint8_t *)r->u.attr.s + r->arg, r->u.attr.size, true);
+    case MFS_UNATTR: return n->is == ABSENT || put_attr(x, n, r->u.unattr.s, r->arg, nullptr, 0, false);
     case MFS_NAME:
         if (!(o = in_get(x, r->u.name.ino))) return false;
         if (n->is == ABSENT || o->is == ABSENT || !dir) return fail(x, "a name for nothing");
@@ -821,18 +1058,7 @@ static bool drop(Ext4 *x, In *n, bool all) /* the file is no more; all: nobody h
     if (!pieces(x, n) || !cut(x, n, 0, ~0ull, false, all || (n->raw->mode & S_IFMT) != S_IFREG)) return false;
     while (n->ntree)
         if (!lose(x, n->tree[--n->ntree], 1)) return false;
-    uint64_t acl = acl_of(n->raw);
-    if (acl) { /* its attributes, which others may have too */
-        uint32_t *h = (uint32_t *)block(x, acl, true, false);
-        if (!h) return false;
-        if (h[0] != 0xea020000) return fail(x, "attributes that are damaged");
-        if (h[1] > 1) {
-            h[1]--, h[4] = 0;
-            if (x->csum) h[4] = crc32c(crc32c(x->seed, &acl, 8), h, PAGE);
-        } else if (!lose(x, acl, 1))
-            return false;
-        n->raw->acl_lo = 0, n->raw->acl_hi = 0;
-    }
+    if (!acl_leave(x, n)) return false;
     n->raw->links = 0, n->raw->size_lo = n->raw->size_hi = 0, n->raw->sectors_lo = 0, n->raw->sectors_hi = 0, n->raw->dtime = (uint32_t)(wall_ns() / 1000000000);
     if (n->is == NEW) return n->is = ABSENT, true;
     memset(n->raw->block, 0, sizeof n->raw->block);
@@ -1345,6 +1571,9 @@ static bool see_file(Load *l, Ext4 *x, uint64_t ino, Inode *i)
     if (!n) return fail(x, "no memory");
     n->uid = i->uid_lo | (uint32_t)i->uid_hi << 16, n->gid = i->gid_lo | (uint32_t)i->gid_hi << 16;
     n->mtime = time_of(i->mtime, x->isize > 128 && i->extra >= 12 ? i->mtime_extra : 0);
+    Area a;
+    if (in_inode(x, i, &a, false) && !attrs_see(x, n, &a)) return false;
+    if (acl_of(i) && (!taken_here(x, acl_of(i), 1) || !runs_add(&x->acls, acl_of(i), (uint64_t)n, false))) return fail(x, "attributes in a block that is free");
     uint64_t size = lohi(i->size_lo, i->size_hi);
     if (t == S_IFREG) n->size = n->dsize = size;
     if (t == S_IFCHR || t == S_IFBLK) {
@@ -1390,6 +1619,13 @@ static bool see_table(Load *l, Ext4 *x, uint64_t first, const uint8_t *d) /* fil
     }
     kfree(copy);
     return ok;
+}
+static bool see_attrs(Load *, Ext4 *x, uint64_t tag, const uint8_t *d)
+{
+    uint8_t *b = (uint8_t *)(uintptr_t)d;
+    for (uint64_t i = tag; i < x->acls.n && x->acls.a[i].start == x->acls.a[tag].start; i++) /* (everybody's who shares it) */
+        if (!block_sound(x, x->acls.a[i].start, (uint32_t *)b) || !attrs_see(x, (Node *)x->acls.a[i].count, &(Area){b, b + XHEAD, b + PAGE})) return false;
+    return true;
 }
 static bool see_link(Load *, Ext4 *, uint64_t tag, const uint8_t *d)
 {
@@ -1464,7 +1700,17 @@ static bool load(Load *l, Ext4 *x)
     }
     /* (see_file reads blocks of trees one by one: through x's own memory, not the window) */
     ok = ok && all_of(l, x, w, n, see_table);
-    kfree(w), w = nullptr;
+    kfree(w), w = nullptr, n = 0;
+    if (ok && x->acls.n) { /* attributes with names, in blocks */
+        static_assert(sizeof(Want) == sizeof *x->acls.a);
+        sort_wants((Want *)x->acls.a, x->acls.n);
+        if (!(w = kmalloc(x->acls.n * sizeof *w))) ok = fail(x, "no memory");
+        for (uint64_t i = 0; ok && i < x->acls.n; i++)
+            if (!i || x->acls.a[i].start != x->acls.a[i - 1].start) w[n++] = (Want){x->acls.a[i].start, i};
+        ok = ok && all_of(l, x, w, n, see_attrs);
+        kfree(w), w = nullptr;
+    }
+    kfree(x->acls.a), x->acls = (Runs){0};
     for (int pass = 0; ok && pass < 2; pass++) { /* links that are long; then directories. Their blocks are not the nodes' own from then on, but the tables' */
         uint64_t c = 0;
         n = 0;
@@ -1562,7 +1808,7 @@ void ext4_free(Ext4 *x)
     ins_drop(x), forget_all(x);
     for (uint32_t g = 0; x->inodes && g < x->ngroups; g++) kfree(x->inodes[g]);
     if (x->jsuper) page_free(V2P(x->jsuper), 0);
-    kfree(x->touched), kfree(x->super), kfree(x->inodes), kfree(x->ileft), kfree(x->dirty), kfree(x->jext), kfree(x->orphans.a), kfree(x);
+    kfree(x->touched), kfree(x->super), kfree(x->inodes), kfree(x->ileft), kfree(x->dirty), kfree(x->jext), kfree(x->orphans.a), kfree(x->acls.a), kfree(x);
 }
 uint64_t ext4_ino(Vol *v)
 {

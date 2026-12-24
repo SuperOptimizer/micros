@@ -996,14 +996,14 @@ int proc_ppid(Proc *p);
 /* cred.c */
 #define ALL_CAPS ((1ul << 41) - 1)
 enum { CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CAP_KILL, CAP_SETGID, CAP_SETUID, CAP_SETPCAP, CAP_NET_BIND_SERVICE = 10, CAP_NET_ADMIN = 12, CAP_NET_RAW, CAP_SYS_CHROOT = 18, CAP_SYS_PTRACE,
-       CAP_SYS_ADMIN = 21, CAP_SYS_BOOT, CAP_SYS_NICE = 23, CAP_SYS_RESOURCE, CAP_SYS_TIME, CAP_MKNOD = 27, CAP_SYSLOG = 34 };
+       CAP_SYS_ADMIN = 21, CAP_SYS_BOOT, CAP_SYS_NICE = 23, CAP_SYS_RESOURCE, CAP_SYS_TIME, CAP_MKNOD = 27, CAP_SETFCAP = 31, CAP_SYSLOG = 34 };
 bool can(int cap); /* the running thread; the kernel may everything */
 uint32_t my_uid(void); /* as whom it uses files */
 bool in_group(uint32_t gid);
 void cred_root(Cred *c);
 Cred cred_of(Proc *p); /* a copy, for cred_put */
 void cred_put(Cred *c);
-bool cred_exec(Cred *c, const Node *n, bool bare);
+long cred_exec(Cred *c, const Node *n, bool bare); /* 0, or -EPERM: it cannot have what it needs */
 bool cred_sees(const Proc *p);
 bool cred_signals(const Proc *from, const Proc *to, int sig);
 long cred_prctl(Proc *p, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e);

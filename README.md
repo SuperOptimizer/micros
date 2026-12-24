@@ -233,7 +233,8 @@ Ubuntu 24.04's base system on a volume and links to it in `/`, its bash, coreuti
 `free` and process substitution work. So do users and groups:
 `useradd`, `su`, `dpkg -i` and `apt install` from a local archive say what they say on Linux. A process has user and group ids, capabilities and
 securebits; files have owners, on volumes too (`tools/mfs.py put --owners` keeps those of the files it puts there); programs with the setuid bit run as
-their owner. What is missing: attributes of files with names (so also capabilities of programs), access lists, namespaces other than of mounts.
+their owner. Files have attributes with names (`setfattr`; `kernel/attr.c`), on our volumes, on ext4 as Linux has them there, and in memory; so also access lists (`setfacl`,
+with what a directory gives to new files) and programs with capabilities of their own (`setcap`). All of a file's have to fit into 4 KiB on ext4, as on Linux. What is missing: namespaces other than of mounts.
 
 **Ubuntu itself starts, too:** with a whole Ubuntu 24.04 on a volume, and `root=LABEL=ubuntu init=/sbin/init` on the command line, its own systemd takes over: journald, udevd, resolved, logind, D-Bus,
 rsyslog and cron run, no unit fails, and one can log in on the screen, where Alt and F2 have a second login, and on the serial console. udev finds the disks (`/dev/disk/by-id`) and names the card (`enp0s4`), systemd-networkd gets it an address by DHCP and tells
@@ -413,7 +414,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/proc.c        processes and their threads: clone, exec, exit and wait; image.c: executables, and what of them is shared; library.c: files that
                          programs map, and the same;
                          sys.c: system calls, and memory's; procfs.c: what is in /proc
-    kernel/cred.c        users, groups and capabilities: who may do what
+    kernel/cred.c        users, groups and capabilities: who may do what; attr.c: attributes with names, access lists, the capabilities of programs
     kernel/sig.c         signals and alarms; futex.c: what the C library's locks sleep on
     kernel/fs.c          the file tree, descriptors, pipes and the file system calls; initrd.c: the archive it starts as;
                          mount.c: what is mounted where, and for whom; inotify.c: who hears of what happens to files; kmsg.c: what the kernel has said
@@ -425,7 +426,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/xhci.c        the USB controller; usb.c: hubs and keyboards; tests/keyboard.py types on one; tests/screens.py, screen.py, tests/glibc/screen.c: what is on the screen
     kernel/epoll.c       epoll and eventfd; tty.c: the terminal
     kernel/test.c        the self tests; tests/run.sh runs them; tools/mkdisk.py makes their disk
-    tools/mfs.py         volumes from Linux; tests/crash.py: the power cuts (tests/glibc/crash.c is what is interrupted); tests/ext4.sh, ext4.py: ext4, by Linux's tools
+    tools/mfs.py         volumes from Linux; tests/crash.py: the power cuts (tests/glibc/crash.c is what is interrupted); tests/ext4.sh, ext4.py, ext4attrs.py: ext4, by Linux's tools
     tests/linux.sh       TCP against Linux's: linux.py the Linux end, tests/glibc/peer.c the program here
     tests/tools/         mcc, microbuild and git on micros and on Linux: run.sh, and work.sh, what they are to do
     tests/git.sh         git on micros and its servers on Linux: names.py has DHCP, DNS and git over HTTPS

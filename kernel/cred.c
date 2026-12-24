@@ -76,6 +76,7 @@ long node_asked(const Node *n, uint32_t want)
     if ((c & CAP(CAP_DAC_READ_SEARCH)) && (dir ? !(want & 2) : want == 4)) return 0;
     if ((n->made == PID_FDS || n->made == PID_FDINFOS) && n->pid == t->proc->pid) return 0; /* one's own, whoever one has become */
     node_owner(n, &uid, &gid);
+    if (n->listed && my_uid() != uid) return acl_may(n, gid, want);
     mode >>= my_uid() == uid ? 6 : in_group(gid) ? 3 : 0;
     return (mode & want) == want ? 0 : -EACCES;
 }
@@ -99,22 +100,31 @@ bool cred_signals(const Proc *from, const Proc *to, int sig)
     return from == to || a->euid == b->suid || a->euid == b->uid || a->uid == b->suid || a->uid == b->uid || (a->eff & CAP(CAP_KILL)) || (sig == 18 /* SIGCONT */ && from->sid == to->sid);
 }
 
-/* c, of a process that starts the program in n, as it is afterwards. True: the program has powers that whoever started it need not have. */
-bool cred_exec(Cred *c, const Node *n, bool bare /* on a mount from which nobody gets any */)
+/* c, of a process that starts the program in n, as it is afterwards. -EPERM: the program is to have powers that this process can never get. c->raised:
+   it has some that whoever started it need not have. */
+long cred_exec(Cred *c, const Node *n, bool bare /* on a mount from which nobody gets any */)
 {
-    bare |= c->no_new;
+    Powers w = {0};
     uint32_t euid = c->euid, egid = c->egid;
-    if (!bare && (n->mode & 04000)) c->euid = n->uid;
-    if (!bare && (n->mode & 02010) == 02010) c->egid = n->gid;
-    if (c->euid != euid || c->egid != egid) c->amb = 0;
+    uint64_t was = c->perm;
+    bool own = !bare && attr_powers(n, &w); /* the program's own (setcap) */
+    if (!bare && !c->no_new && (n->mode & 04000)) c->euid = n->uid;
+    if (!bare && !c->no_new && (n->mode & 02010) == 02010) c->egid = n->gid;
+    bool other = c->euid != euid || c->egid != egid;
+    c->perm = (c->bound & w.perm) | (c->inh & w.inh);
+    if (w.eff && (w.perm & ~c->perm)) return -EPERM;
+    if (!(c->secure & NOROOT) && !(own && !c->euid && c->uid)) {
+        if (!c->uid || !c->euid) c->perm = c->bound | c->inh;
+        if (!c->euid) w.eff = true;
+    }
+    if (c->no_new) c->perm &= was;
+    if (own || other) c->amb = 0;
+    c->perm |= c->amb, c->eff = w.eff ? c->perm : c->amb;
     c->suid = c->fsuid = c->euid, c->sgid = c->fsgid = c->egid;
-    bool root = !(c->secure & NOROOT) && (!c->uid || !c->euid);
-    c->perm = root ? c->bound | c->inh : c->amb;
-    c->eff = root && !c->euid ? c->perm : c->amb;
     c->secure &= (uint8_t)~KEEP_CAPS;
-    c->raised = c->euid != c->uid || c->egid != c->gid;
+    c->raised = c->euid != c->uid || c->egid != c->gid || (c->uid && (c->perm & ~c->amb));
     c->hidden = c->raised || node_may(n, 4);
-    return c->raised;
+    return 0;
 }
 
 /* ---- changes ---- */

@@ -34,27 +34,27 @@ def pattern(off, n, salt, cache={}):
     return cache[0][off + salt : off + salt + n]
 
 
-class Model:  # the tree as it should be: name -> [contents], None for a directory; two names of a file have the same list
+class Model:  # the tree as it should be: name -> [contents, its attribute], None for a directory; two names of a file have the same list
     def __init__(self):
         self.t = {}
 
     def copy(self):
         m, seen = Model(), {}
-        m.t = {k: v if v is None else seen.setdefault(id(v), [v[0]]) for k, v in self.t.items()}
+        m.t = {k: v if v is None else seen.setdefault(id(v), list(v)) for k, v in self.t.items()}
         return m
 
     def step(self, s):
         op, a, *r = s.split()
         t, n = self.t, [int(x) if x.isdigit() else x for x in r]
         if op == "replace":
-            t[a] = [pattern(0, n[0], n[1])]
+            t[a] = [pattern(0, n[0], n[1]), b""]
         elif op == "rewrite":
             t[a][0] = pattern(0, n[0], n[1])
         elif op == "append":
-            f = t.setdefault(a, [b""])
+            f = t.setdefault(a, [b"", b""])
             f[0] += pattern(len(f[0]), n[0], n[1])
         elif op == "behind":
-            f = t.setdefault(a, [b""])
+            f = t.setdefault(a, [b"", b""])
             f[0] += pattern(len(f[0]), n[0] + n[1], n[2])
         elif op == "over":
             f = t[a]
@@ -69,9 +69,11 @@ class Model:  # the tree as it should be: name -> [contents], None for a directo
             t[n[0]] = t.pop(a)
         elif op == "link":
             t[n[0]] = t[a]
+        elif op == "mark":
+            t[a][1] = pattern(0, n[0], n[1])
         elif op == "many":
             for i in range(n[0]):
-                t["%s%d" % (a, i)] = [pattern(0, n[1], n[2] + i)]
+                t["%s%d" % (a, i)] = [pattern(0, n[1], n[2] + i), b""]
         elif op == "few":
             for i in range(n[0]):
                 del t["%s%d" % (a, i)]
@@ -86,7 +88,7 @@ def invent(rnd, steps):
         serial += 1
         new = rnd.choice([d + "/" for d in dirs] + [""] * 3) + "f%d" % serial
         size = rnd.choice([rnd.randrange(1, 300), rnd.randrange(1, 40000), rnd.randrange(1, 900000)])
-        salt, op = rnd.randrange(1 << 18), rnd.randrange(22)
+        salt, op = rnd.randrange(1 << 18), rnd.randrange(24)
         total = sum(len(v[0]) for v in m.t.values() if v)
         a = rnd.choice(files) if files else None
         if total > 5 << 20 or len(files) > 60:
@@ -95,6 +97,8 @@ def invent(rnd, steps):
             s = "replace %s %d %d" % (new, size, salt)
         elif op == 2:
             s = "replace %s %d %d" % (a, size, salt)
+        elif op > 21:  # an attribute, or none any more; now and then one that needs a block of its own
+            s = "mark %s %d %d" % (a, rnd.choice([0, rnd.randrange(1, 40), rnd.randrange(1, 3500)]), salt)
         elif op > 17:  # nothing but whole blocks, past the cache
             b = rnd.choice(raw) if len(raw) > 2 else "b%d" % serial
             have = len(m.t.get(b, [b""])[0]) // 4096
@@ -157,12 +161,17 @@ def excused(s, name, now, old, new):  # what a step under way may have made of o
 
 
 def compare(v, before, after, s):  # None, or what is wrong
-    tree = {}
+    tree, marks = {}, {}
     for p, f in v.tree():
+        marks[p[1:]] = f.attrs.get(b"user.mark", b"")
         tree[p[1:]] = "dir" if f.isdir() else v.data(p)
     for k in ("steps", "mark"):
         if len(tree.pop(k, b"")) == 0:
             return "%s is gone" % k
+    for k, now in marks.items():
+        might = [m.t[k][1] for m in (before, after) if m.t.get(k)]
+        if might and now not in might:
+            return "%s has an attribute of %d bytes that nobody gave it" % (k, len(now))
     flat = [{k: "dir" if c is None else c[0] for k, c in m.t.items()} for m in (before, after)]
     for k in set(tree) | set(flat[0]) | set(flat[1]):
         now, old, new = tree.get(k), flat[0].get(k), flat[1].get(k)

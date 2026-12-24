@@ -401,6 +401,7 @@ static void test_user(void)
         CHECK(run("world", "all") == 0); /* /proc, timers, orphans, limits */
         CHECK(run("pty", "all") == 0);   /* pseudo-terminals, job control */
         CHECK(run("users", "all") == 0); /* who may do what */
+        CHECK(run("attrs", "all") == 0); /* attributes with names, access lists, powers of programs */
         thread_sleep(50000000);          /* the kernel buries the last orphan */
         nprocs += 10 + (int)countof(faults) + N;
         uint64_t now = pmm_free_bytes();
@@ -443,6 +444,7 @@ static void test_volumes(void)
         if (strcmp(v->label, "test")) continue;
         CHECK(vol_check(v));
         if (atomic_load(&v->nfree) >= (long)(6 * MiB / PAGE)) CHECK(run("files", "/test") == 0 && vol_check(v));
+        for (int i = v->nblocks < 128 * MiB / PAGE ? 2 : 1; i--;) CHECK(run("attrs", "/test") == 0 && vol_check(v)); /* (what it leaves is for the next start, as with "disk"; or it goes at once) */
         if (v->nblocks >= 128 * MiB / PAGE) CHECK(run("shared", "/test") == 0 && run("disk", "/test") == 0 && vol_check(v)); /* (it wants room) */
         kprintf("test: %s ok (a volume: %lu of %lu MiB free, every block of it accounted for)\n", v->name, (uint64_t)atomic_load(&v->nfree) * PAGE / MiB,
                 v->nblocks * PAGE / MiB);

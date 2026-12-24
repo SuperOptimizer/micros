@@ -5,8 +5,9 @@ with partitions the one that holds a volume is found, or named: DISK@3. Not whil
   mfs.py mkfs DISK [--label NAME] [--force]    an empty volume on all of it; --force: whatever is there now
   mfs.py image FILE MIB [--label NAME]         a new disk image: a partition table and a volume in partition 1
   mfs.py ls DISK [PATH]                        everything under PATH
-  mfs.py put DISK SOURCE... PATH [--owners]    files and directories from here into directory PATH there; --owners: they stay whose they are, and are not root's
+  mfs.py put DISK SOURCE... PATH [--owners]    files and directories from here into directory PATH there; --owners: they stay whose they are, with their attributes, and are not root's
   mfs.py get DISK PATH OUT                     a file, or a directory with all that is in it, out of it ("-": to stdout)
+  mfs.py attrs DISK PATH                       its attributes: a name and a value in hexadecimal each
   mfs.py check DISK                            reads all of the volume's log and says whether it adds up
 """
 import os
@@ -18,7 +19,7 @@ import zlib
 
 BLOCK = 4096
 MAGIC, CHUNK_MAGIC, MORE, CHUNK_BLOCKS = 0x316C6F7673666D, 0x474F4C4D, 1, 256
-INODE, MAP, CUT, TARGET, NAME, UNNAME = range(1, 7)
+INODE, MAP, CUT, TARGET, NAME, UNNAME, ATTR, UNATTR = range(1, 9)
 SUPER, CHUNK, HEAD = struct.Struct("<QIIQQQQQ16s32s"), struct.Struct("<QQQIIIIQQQ"), struct.Struct("<HHIQ")
 
 
@@ -31,6 +32,7 @@ class File:
         self.ino, self.mode, self.size, self.mtime = ino, mode, size, mtime
         self.ext, self.target, self.names, self.nlink = [], None, {}, 0  # ext: (at, disk, count), by at
         self.uid = self.gid = self.rdev = 0
+        self.attrs = {}
 
     def isdir(self):
         return stat.S_ISDIR(self.mode)
@@ -39,6 +41,13 @@ class File:
 def rec(kind, arg, ino, body):
     body = body.ljust((len(body) + 7) & ~7, b"\0")
     return HEAD.pack(kind, 16 + len(body), arg, ino) + body
+
+
+def attrs_of(path):
+    try:
+        return {os.fsencode(k): os.getxattr(path, k, follow_symlinks=False) for k in os.listxattr(path, follow_symlinks=False)}
+    except OSError:  # a file system that has none
+        return {}
 
 
 class Volume:
@@ -166,6 +175,15 @@ class Volume:
                 if f is None or d[:arg] not in f.names:
                     raise Bad("a name gone that never was: %r" % d[:arg])
                 f.names.pop(d[:arg]).nlink -= 1
+            elif kind == ATTR:
+                n, = struct.unpack_from("<Q", d)
+                if not 0 < arg < 256 or 8 + arg + n > len(d):
+                    raise Bad("a short record")
+                if f is not None:
+                    f.attrs[d[8 : 8 + arg]] = d[8 + arg : 8 + arg + n]
+            elif kind == UNATTR:
+                if f is not None:
+                    f.attrs.pop(d[:arg], None)
             else:
                 raise Bad("a record of kind %d" % kind)
 
@@ -264,7 +282,7 @@ class Volume:
             if not f.isdir():
                 raise Bad("%s: a file is in the way" % source)
             if owners and not old:
-                f.uid, f.gid = st.st_uid, st.st_gid
+                f.uid, f.gid, f.attrs = st.st_uid, st.st_gid, attrs_of(source)
             for n in sorted(os.listdir(source)):
                 self.put(f, os.path.join(source, n), n, owners)
             return
@@ -290,7 +308,7 @@ class Volume:
             print("mfs: %s: neither a file, a directory nor a link: left out" % source, file=sys.stderr)
             return
         if owners:
-            f.uid, f.gid = st.st_uid, st.st_gid
+            f.uid, f.gid, f.attrs = st.st_uid, st.st_gid, attrs_of(source)
 
     def describe(self):
         out = []
@@ -299,6 +317,7 @@ class Volume:
             out.append(rec(INODE, f.mode, f.ino, struct.pack("<QQ", f.size if stat.S_ISREG(f.mode) else f.rdev, f.mtime) + owner))
             if f.target is not None:
                 out.append(rec(TARGET, len(f.target), f.ino, f.target))
+            out += [rec(ATTR, len(k), f.ino, struct.pack("<Q", len(v)) + k + v) for k, v in f.attrs.items()]
             out += [rec(MAP, 0, f.ino, struct.pack("<QQQ", *e)) for e in f.ext]
         out += [rec(NAME, len(n), d.ino, struct.pack("<Q", f.ino) + n) for d in self.files.values() for n, f in d.names.items()]
         return b"".join(out)
@@ -463,6 +482,9 @@ def main(a):
     elif len(a) == 4 and a[0] == "get":
         v = volume(a[1])
         get(v, v.find(a[2]), a[3])
+    elif len(a) == 3 and a[0] == "attrs":
+        for k, x in sorted(volume(a[1]).find(a[2]).attrs.items()):
+            print(k.decode(errors="replace"), x.hex())
     elif len(a) == 2 and a[0] == "check":
         v = volume(a[1])
         free = v.check()

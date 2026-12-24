@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #ifndef O_DIRECT
@@ -67,6 +68,8 @@ int main(void)
             ok = !rename(a, b) && !fsync(here);
         else if (sscanf(line, "link %199s %199s", a, b) == 2)
             ok = !link(a, b) && !fsync(here);
+        else if (sscanf(line, "mark %199s %u %u", a, &x, &y) == 3) /* an attribute with a name, or it is gone */
+            fill(0, x, y), ok = (fd = open(a, O_RDONLY)) >= 0 && (x ? !syscall(190, (long)fd, "user.mark", buf, (long)x, 0l) : !syscall(199, (long)fd, "user.mark") || errno == ENODATA) && !fsync(fd) && !close(fd);
         else if (sscanf(line, "many %199s %u %u %u", a, &x, &y, &z) == 4) { /* files that nobody waits for one by one */
             ok = 1;
             for (unsigned i = 0; i < x; i++) {

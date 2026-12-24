@@ -25,8 +25,8 @@ def mkfs(path, size, label, source, *options):
 
 
 class File:
-    def __init__(self, mode, size, extents, link):
-        self.mode, self.size, self.extents, self.link = mode, size, extents, link
+    def __init__(self, mode, size, extents, link, attrs):
+        self.mode, self.size, self.extents, self.link, self.attrs = mode, size, extents, link, attrs
 
     def isdir(self):
         return self.mode >> 12 == 4
@@ -82,9 +82,22 @@ class Volume:
         table = self.u32(self.b, BLOCK + g * self.dsize + 8)
         raw = self.b[table * BLOCK + i * self.isize :][: self.isize]
         mode, size = self.u16(raw, 0), self.u32(raw, 4) | self.u32(raw, 0x6C) << 32
+        attrs, block = {}, self.u32(raw, 0x68)
+        more = 128 + self.u16(raw, 0x80) if self.isize > 128 else 0
+        if more and self.u32(raw, more) == 0xEA020000:
+            self.attributes(attrs, raw[more + 4 :], 0)
+        if block:
+            self.attributes(attrs, self.block(block), 32)
         if mode >> 12 == 10 and size < 60:
-            return File(mode, size, [], raw[0x28 : 0x28 + size])
-        return File(mode, size, list(self.tree_at(raw[0x28:0x64])) if mode >> 12 in (4, 8, 10) else [], None)
+            return File(mode, size, [], raw[0x28 : 0x28 + size], attrs)
+        return File(mode, size, list(self.tree_at(raw[0x28:0x64])) if mode >> 12 in (4, 8, 10) else [], None, attrs)
+
+    def attributes(self, attrs, b, at):  # those that are the user's
+        while self.u32(b, at):
+            n, kind, value, _, size = struct.unpack_from("<BBHII", b, at)
+            if kind == 1:
+                attrs[b"user." + b[at + 16 : at + 16 + n]] = b[value : value + size]
+            at += 16 + n + 3 & ~3
 
     def data_of(self, f):
         if f.link is not None:

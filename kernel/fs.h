@@ -19,6 +19,13 @@ typedef struct Ent {
 typedef struct {
     uint64_t at, disk, count; /* `count` blocks of the file from block `at` on are at `disk` */
 } Ext;
+typedef struct Attr { /* attr.c: an attribute with a name */
+    struct Attr *next;
+    atomic_int refs;
+    uint32_t size; /* of the value, which comes after the name's NUL */
+    uint8_t len;
+    char name[];
+} Attr;
 struct Node {
     uint32_t uid, gid;    /* whose it is (of a process's in /proc: node_owner) */
     uint32_t mode, nlink; /* stat(2)'s; a directory's nlink is 0 once it has been removed */
@@ -41,6 +48,8 @@ struct Node {
         View *ns;            /* NS_FILE: the view that this is */
         Cgroup *cg;          /* CG_*: the group that this is of; either with a reference */
     };
+    Attr *attrs;             /* attr.c */
+    bool listed;             /* and one of them is an access list */
     struct Heard *heard;     /* inotify.c: who wants to hear of it */
     bool overheard;          /* ... or may of the directory that it is in */
     bool unnamed;            /* a pipe or a memory file that never had a name; what that file was to be called is in `link` */
@@ -70,7 +79,7 @@ struct Node {
 long node_asked(const Node *n, uint32_t want);
 static inline long node_may(const Node *n, uint32_t want) /* 4 read, 2 write, 1 run it or go through it: 0 or -EACCES */
 {
-    return (n->mode & want * 0111) == want * 0111 ? 0 : node_asked(n, want); /* mostly everybody may */
+    return (n->mode & want * 0111) == want * 0111 && !n->listed ? 0 : node_asked(n, want); /* mostly everybody may */
 }
 bool node_mine(const Node *n);
 void made_owner(const Node *n, uint32_t *uid, uint32_t *gid);
@@ -79,6 +88,25 @@ static inline void node_owner(const Node *n, uint32_t *uid, uint32_t *gid)
     *uid = n->uid, *gid = n->gid;
     if (n->made && n->pid) made_owner(n, uid, gid);
 }
+
+/* attr.c */
+typedef struct {
+    uint64_t perm, inh;
+    bool eff;
+} Powers;
+void attr_put(Attr *a);
+bool attr_load(Node *n, const char *name, size_t len, const void *v, size_t size); /* as a disk has it; size ~0: it is gone. False: no memory */
+void attrs_free(Node *n);
+long acl_may(const Node *n, uint32_t gid, uint32_t want);
+void acl_chmod(Node *n);
+uint32_t acl_new(const Node *dir, uint32_t mode, uint32_t umask, Attr **access, Attr **def);
+bool acl_give(Node *n, Attr *access, Attr *def);
+bool attr_powers(const Node *n, Powers *w);
+void attr_powers_off(Node *n);
+long attr_set(Node *n, uint64_t uname, uint64_t uvalue, uint64_t size, uint64_t flags);
+long attr_remove(Node *n, uint64_t uname);
+long attr_read(Node *n, uint64_t uname, uint64_t uvalue, uint64_t size);
+long attr_list(Node *n, uint64_t ubuf, uint64_t size);
 
 /* fs.c */
 extern Mutex tree; /* every directory's entries, and nlink and parent of every node */
@@ -349,5 +377,7 @@ bool map_put(Node *n, uint64_t at, uint64_t disk, uint64_t count); /* lock held,
 void map_cut(Node *n, uint64_t at);
 void log_inode(Node *n);
 void log_target(Node *n);
+void log_attr(Node *n, const char *name, size_t len, const void *v, size_t size); /* (lock) size ~0: it is gone */
+bool vol_attr_fits(const Node *n, const char *name, const void *v, size_t size); /* there is room for it, beside its others but for one of that name */
 void log_name(Node *dir, Ent *e, bool gone); /* takes the lock itself, being called with `tree` */
 #endif

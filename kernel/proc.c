@@ -879,9 +879,8 @@ static long image(Proc *p, char *path /* PATH_MAX bytes */, Args *a, Space **spa
         }
         Space *s = space_create();
         bool ok = s && image_load(s, n, &l);
-        cred_exec(c, n, bare);
+        err = cred_exec(c, n, bare), ok = ok && !err;
         node_put(n);
-        err = 0;
         if (ok && l.interp) {
             char *real;
             ok = (n = fs_exec(p, l.interp, &real, &bare, &err)) && image_load_linker(s, n, &l);
