@@ -827,7 +827,7 @@ enum { EPERM = 1, ENOENT = 2, ESRCH = 3, EINTR = 4, EIO = 5, ENXIO = 6, E2BIG = 
        ENOTEMPTY = 39, ELOOP = 40, EOVERFLOW = 75, ENOTSOCK = 88, EDESTADDRREQ = 89, EMSGSIZE = 90, EPROTOTYPE = 91, EPROTONOSUPPORT = 93, EOPNOTSUPP = 95,
        EAFNOSUPPORT = 97, ENOPROTOOPT = 92, ESOCKTNOSUPPORT = 94, ECANCELED = 125, EADDRINUSE = 98, EADDRNOTAVAIL = 99, ENETDOWN = 100, ENETUNREACH = 101, ECONNABORTED = 103, ECONNRESET = 104, ENOBUFS = 105,
        EISCONN = 106, ENOTCONN = 107, ETIMEDOUT = 110, ECONNREFUSED = 111, EHOSTUNREACH = 113, EALREADY = 114, EINPROGRESS = 115,
-       ERESTART = 512 };
+       ERESTART = 512, EIDRM = 43, ENOMSG = 42 };
 
 /* fs.c: files. One tree, in memory, that starts as the initrd's contents; pipes; what each process has open. */
 typedef struct Node Node; /* a file, directory, symbolic link or device in the tree */
@@ -862,6 +862,7 @@ struct File {
     Mutex lock;      /* off */
     uint64_t off;
     Node *node;      /* null: a socket and the like */
+    Node *_Atomic held; /* such a one's locks, once there have been any (locks.c) */
     Mount *mount;    /* the one it was reached by, or null */
     void *priv;
     bool given;      /* its owner has sent it to another program (vfio.c) */
@@ -956,6 +957,7 @@ typedef struct Space_ { /* an address space and what is where in it: shared by a
     Vma *vmas;          /* the ranges mmap gave out, highest first, neighbours merged */
     Vma *unforked;      /* the ranges, of all that is mapped, that a child is not to have (MADV_DONTFORK), in the same order */
     Vma *wiped;         /* and those that a child has without their contents (MADV_WIPEONFORK) */
+    struct ShmAt *shms; /* where System V's shared memory is (ipc.c) */
     DevMap *devs;       /* of them, those that are a device's */
     Image *image[2];    /* the pages it shares with others that run the same program, and the same dynamic linker, or null */
     RwLock lent;        /* held for reading while a disk writes straight into its pages or reads from them: none is given back meanwhile (after `lock`, and after a file's) */
@@ -977,6 +979,7 @@ typedef struct Ns {
     uint8_t kind;
     uint64_t ino;
     UserNs *user; /* whose it is; of a user namespace the one it was made in, null for the first */
+    struct Ns *later; /* nses.c: waits to be taken away */
 } Ns;
 typedef struct {
     uint32_t in, out, n; /* out: as the kernel knows them */
@@ -1009,12 +1012,27 @@ typedef struct {
     Ns ns;
     Cgroup *root; /* what "/" is to it */
 } CgNs;
+typedef struct IpcNs IpcNs;
 typedef struct Nses { /* what a thread sees; many have the same */
     atomic_int refs;
     Uts *uts;
     PidNs *kids; /* where its children go */
     CgNs *cg;
+    IpcNs *ipc;
 } Nses;
+/* ipc.c: System V's shared memory, semaphores and messages, and POSIX's queues */
+extern IpcNs ipc0;
+extern const size_t ipc_size;
+void ipc_new(IpcNs *ns);
+void ipc_gone(IpcNs *ns);
+void nses_init(void);
+bool ipc_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r); /* false: not a call about these */
+void sem_exit(Proc *p);
+void shm_drop(Space *s, uint64_t start, uint64_t end);
+bool shm_fork(Space *to, const Space *from);
+void shm_mapped(Space *s, void *at, void *m, uint64_t addr, uint64_t len);
+long file_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64_t flags, File *file, uint64_t off, void *at, void *m); /* sys.c */
+long mem_unmap(Space *s, uint64_t addr, uint64_t len);
 extern UserNs user0;
 extern PidNs pids0;
 extern Nses nses0;
@@ -1059,6 +1077,7 @@ struct Proc {
     uint64_t billed[2]; /* (the same) of its time, what its group has been told of */
     Place cwd, root; /* (sig, tree) the directory it is in, and what "/" is for it */
     char *exe; /* (sig) the path of its program (/proc/self/exe), or null */
+    struct Undone *undo; /* (ipc.c) */
     uint64_t born; /* when it was made (now_ns) */
     uint32_t loginuid; /* only kept, as */
     int adj;       /* oom_score_adj: only kept */

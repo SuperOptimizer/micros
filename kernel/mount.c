@@ -43,8 +43,15 @@ Node *super_only(const char *type, uint32_t mode)
     only[i] = s;
     return s->root;
 }
+Super *super_own(const char *type, uint32_t mode)
+{
+    Super *s = super_new(type, node_new(S_IFDIR | mode, nullptr), type, nullptr);
+    if (s) s->mounts = 1;
+    return s;
+}
 static Super *super_of(const char *type)
 {
+    if (!strcmp(type, "mqueue")) return ipc_queues();
     for (unsigned i = 0; only[i]; i++)
         if (!strcmp(only[i]->type, type)) return only[i];
     return nullptr;
@@ -62,6 +69,14 @@ static void super_free(Super *s)
     clear(s->root), s->root->nlink = 0;
     mutex_unlock(&tree);
     node_put(s->root), kfree(s->opts), ns_put(s->user ? &s->user->ns : nullptr), kfree(s);
+}
+
+void super_let(Super *s) /* it is his no more; who has mounted it may have it still */
+{
+    mutex_lock(&tree);
+    bool last = !--s->mounts;
+    mutex_unlock(&tree);
+    if (last) super_free(s);
 }
 
 /* ---- mounts ---- */
@@ -753,7 +768,7 @@ uint32_t mount_magic(const Mount *m, uint64_t *size)
     static const struct {
         const char *type;
         uint32_t magic;
-    } known[] = {{"proc", 0x9fa0}, {"sysfs", 0x62656572}, {"devpts", 0x1cd1}, {"cgroup2", 0x63677270}, {"ramfs", 0x858458f6}, {"nsfs", 0x6e736673}};
+    } known[] = {{"proc", 0x9fa0}, {"sysfs", 0x62656572}, {"devpts", 0x1cd1}, {"cgroup2", 0x63677270}, {"ramfs", 0x858458f6}, {"nsfs", 0x6e736673}, {"mqueue", 0x19800202}};
     *size = m ? m->sb->size : 0;
     for (unsigned i = 0; m && i < countof(known); i++)
         if (!strcmp(m->sb->type, known[i].type)) return known[i].magic;

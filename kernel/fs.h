@@ -51,6 +51,7 @@ struct Node {
     Attr *attrs;             /* attr.c */
     bool listed;             /* and one of them is an access list */
     struct Heard *heard;     /* inotify.c: who wants to hear of it */
+    struct Mq *mq;           /* ipc.c: a queue of messages, or null */
     bool overheard;          /* ... or may of the directory that it is in */
     bool unnamed;            /* a pipe or a memory file that never had a name; what that file was to be called is in `link` */
     struct Pipe *pipe;       /* a pipe: what flows through it, while somebody has it open */
@@ -232,6 +233,15 @@ long inotify_make(Proc *p, uint32_t flags);
 long inotify_watch(File *f, Node *n, uint32_t mask);
 long inotify_unwatch(File *f, int wd);
 
+/* ipc.c, and what it is made of */
+typedef struct Mq Mq;
+void mq_free(Mq *q); /* or null */
+extern const FileOps mq_ops;
+Super *ipc_queues(void); /* the running process's, or null */
+File *mem_file(Node *n, bool write);
+long node_open(Proc *p, Node *n /* the reference is taken */, uint64_t flags, bool new);
+Super *super_own(const char *type, uint32_t mode); /* (tree) one that is somebody's before it is mounted anywhere */
+void super_let(Super *s);
 /* cgroup.c */
 void cgroup_init(void);
 void cgroup_start(void); /* threads are there */

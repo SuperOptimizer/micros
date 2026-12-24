@@ -1,5 +1,5 @@
-/* Namespaces: what a process sees of what there is one of. Of six kinds there may be several, each process being in one of each: names of the machine (Uts),
-   numbers of processes (PidNs; proc.c), what is mounted where (View; mount.c), users (UserNs), control groups (CgNs), and the network and what programs share by a key, of which there is one yet.
+/* Namespaces: what a process sees of what there is one of. Of seven kinds there may be several, each process being in one of each: names of the machine (Uts),
+   numbers of processes (PidNs; proc.c), what is mounted where (View; mount.c), users (UserNs), control groups (CgNs), what programs share by a key (IpcNs; ipc.c), and the network, of which there is one yet.
    The kernel itself knows everybody by one number, and users by one, too; what a program says or is told is translated on the way (pid_real, pid_said; id_in, id_out).
    A user namespace is what the others belong to: who has a capability has it over what belongs to his own, or to one below that. So anybody may have a new one, be root there,
    and then have others of the other kinds, without a right to anything outside. */
@@ -13,7 +13,7 @@ UserNs user0 = {.ns = {.refs = 1, .kind = NS_USER, .ino = 0xeffffffd}};
 PidNs pids0 = {.ns = {.refs = 1, .kind = NS_PID, .ino = 0xeffffffc, .user = &user0}, .next = 1};
 static Uts uts0 = {.ns = {.refs = 1, .kind = NS_UTS, .ino = 0xeffffffe, .user = &user0}, .host = "micros", .domain = "(none)"};
 static CgNs cg0 = {.ns = {.refs = 1, .kind = NS_CGROUP, .ino = 0xeffffffb, .user = &user0}};
-Nses nses0 = {.refs = 1, .uts = &uts0, .kids = &pids0, .cg = &cg0};
+Nses nses0 = {.refs = 1, .uts = &uts0, .kids = &pids0, .cg = &cg0, .ipc = &ipc0};
 static Spin lock; /* maps while they are set, and names */
 
 uint64_t ns_number(void)
@@ -26,11 +26,35 @@ Ns *ns_ref(Ns *s)
     atomic_fetch_add(&s->refs, 1);
     return s;
 }
+/* What is much to take away, or needs the tree: a thread does that, as whoever lets go of the last may hold anything. */
+static Spin over_lock;
+static WaitQ over_wait;
+static Ns *over;
+static void undertaker(void *)
+{
+    for (;;) {
+        uint64_t f = spin_lock(&over_lock);
+        while (!over) wq_sleep(&over_wait, &over_lock);
+        Ns *s = over;
+        over = s->later;
+        spin_unlock(&over_lock, f);
+        UserNs *u = s->user;
+        ipc_gone((IpcNs *)s);
+        kfree(s), ns_put(&u->ns);
+    }
+}
+void nses_init(void) { ipc_new(&ipc0), thread_spawn(undertaker, nullptr, "spaces", -1); }
 void ns_put(Ns *s) /* or null */
 {
     while (s && atomic_fetch_sub(&s->refs, 1) == 1) {
         UserNs *u = s->user;
         if (s->kind == NS_MNT) return view_free((View *)s); /* (later: whoever lets go may have the tree) */
+        if (s->kind == NS_IPC) {
+            uint64_t f = spin_lock(&over_lock);
+            s->later = over, over = s, wq_wake(&over_wait, 1);
+            spin_unlock(&over_lock, f);
+            return;
+        }
         if (s->kind == NS_PID) ns_put(&((PidNs *)s)->parent->ns);
         if (s->kind == NS_CGROUP) cgroup_put(((CgNs *)s)->root);
         if (s->kind == NS_USER) kfree(((UserNs *)s)->map[0]), kfree(((UserNs *)s)->map[1]);
@@ -56,12 +80,12 @@ Nses *nses_ref(Nses *s)
 void nses_put(Nses *s)
 {
     if (!s || atomic_fetch_sub(&s->refs, 1) != 1) return;
-    ns_put(&s->uts->ns), ns_put(&s->kids->ns), ns_put(&s->cg->ns), kfree(s);
+    ns_put(&s->uts->ns), ns_put(&s->kids->ns), ns_put(&s->cg->ns), ns_put((Ns *)s->ipc), kfree(s);
 }
 static Nses *nses_copy(const Nses *s)
 {
     Nses *n = kmalloc(sizeof *n);
-    if (n) *n = (Nses){1, s->uts, s->kids, s->cg}, ns_ref(&n->uts->ns), ns_ref(&n->kids->ns), ns_ref(&n->cg->ns);
+    if (n) *n = (Nses){1, s->uts, s->kids, s->cg, s->ipc}, ns_ref((Ns *)n->ipc), ns_ref(&n->uts->ns), ns_ref(&n->kids->ns), ns_ref(&n->cg->ns);
     return n;
 }
 
@@ -202,7 +226,7 @@ long uts_set(bool domain, const char *t, size_t n)
 
 /* ---- new ones, and into others ---- */
 
-#define OTHERS (NEWCGROUP | NEWUTS | NEWPID)
+#define OTHERS (NEWCGROUP | NEWUTS | NEWPID | NEWIPC)
 /* Of what `flags` ask for p gets its own: a process that is just being made, or the caller. *s: what its thread sees besides. */
 long spaces_own(Proc *p, uint64_t flags, Nses **s)
 {
@@ -228,6 +252,11 @@ long spaces_own(Proc *p, uint64_t flags, Nses **s)
         if (g) g->root = cgroup_of(this_thread()->proc), ns_put(&n->cg->ns), n->cg = g;
         else r = -ENOMEM;
     }
+    if (!r && (flags & NEWIPC)) {
+        IpcNs *i = ns_new(ipc_size, NS_IPC, c.user);
+        if (i) ipc_new(i), ns_put((Ns *)n->ipc), n->ipc = i;
+        else r = -ENOMEM;
+    }
     if (!r && (flags & NEWPID)) {
         PidNs *k = n->kids, *g = k->level + 1 == PID_DEEP ? nullptr : ns_new(sizeof *g, NS_PID, c.user);
         if (g) g->level = k->level + 1, g->parent = k /* with the reference */, g->next = 1, n->kids = g;
@@ -251,10 +280,10 @@ long spaces_own(Proc *p, uint64_t flags, Nses **s)
         nses_put(n);
     return r;
 }
-static const uint64_t flag_of[NS_KINDS] = {[NS_MNT] = NEWNS, [NS_UTS] = NEWUTS, [NS_USER] = NEWUSER, [NS_PID] = NEWPID, [NS_CGROUP] = NEWCGROUP};
+static const uint64_t flag_of[NS_KINDS] = {[NS_MNT] = NEWNS, [NS_UTS] = NEWUTS, [NS_USER] = NEWUSER, [NS_PID] = NEWPID, [NS_CGROUP] = NEWCGROUP, [NS_IPC] = NEWIPC};
 bool spaces_asked(uint64_t *flags) /* takes those away that are not here */
 {
-    bool ok = !(*flags & (NEWIPC | NEWNET));
+    bool ok = !(*flags & NEWNET);
     return ok;
 }
 long sys_unshare(Proc *p, uint64_t flags)
@@ -263,6 +292,7 @@ long sys_unshare(Proc *p, uint64_t flags)
     if ((flags & ~(uint64_t)(VM | FS | FILES | SIGHAND | THREAD | SYSVSEM | NEWNS | NEWUSER | OTHERS)) || !spaces_asked(&flags)) return -EINVAL;
     if ((flags & (VM | SIGHAND | THREAD | NEWNS | NEWUSER)) && p->nthreads > 1) return -EINVAL;
     long r = flags & FILES ? files_own(p) : 0;
+    if (flags & (SYSVSEM | NEWIPC)) sem_exit(p);
     return r ? r : spaces_own(p, flags, &this_thread()->nses);
 }
 static long enter(Proc *p, Ns *s)
@@ -294,6 +324,7 @@ static long enter(Proc *p, Ns *s)
     if (s->kind == NS_UTS) was = &n->uts->ns, n->uts = (Uts *)s;
     if (s->kind == NS_PID) was = &n->kids->ns, n->kids = (PidNs *)s;
     if (s->kind == NS_CGROUP) was = &n->cg->ns, n->cg = (CgNs *)s;
+    if (s->kind == NS_IPC) was = (Ns *)n->ipc, n->ipc = (IpcNs *)s, sem_exit(p);
     ns_put(was);
     Nses *old = t->nses;
     uint64_t f = spin_lock(&p->sig);

@@ -50,6 +50,7 @@ void node_put(Node *n)
     image_stale(n);
     if (n->vol) vol_node_gone(n);
     if (n->heard) inotify_gone(n);
+    if (n->mq) mq_free(n->mq);
     attrs_free(n);
     if (n->made == NS_FILE || n->made == PROC_TOP) ns_put(n->ns);
     else if (n->cg) cgroup_put(n->cg);
@@ -936,6 +937,7 @@ void file_put(File *f)
     locks_drop(f, f);
     if (f->node && f->ops != &path_ops) inotify_did(f->node, f->flags & O_ACCMODE ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE);
     place_put((Place){f->mount, f->node});
+    if (f->held) node_put(f->held);
     kfree(f);
 }
 
@@ -1090,7 +1092,7 @@ static long open_place(Proc *p, Place at /* the references are taken */, uint64_
 {
     uint32_t acc = flags & O_ACCMODE;
     Node *n = at.n;
-    const FileOps *ops = TYPE(n) == S_IFREG ? (n->made == NS_FILE ? &ns_ops : n->made == PID_PAGEMAP ? &pagemap_ops : n->made == SYS_BAR ? &vfio_bar_ops : n->made == PROC_KMSG ? &kmsg_text_ops : n->made == SYS_PCI ? &pci_ops : n->made == SYS_VT ? &vt_ops : n->made == PID_MOUNTS || n->made == PID_MOUNTINFO || n->made == PROC_SWAPS ? &mounts_ops : n->made ? &made_ops : &reg_ops) : TYPE(n) == S_IFDIR ? &dir_ops : TYPE(n) == S_IFIFO ? &pipe_ops : TYPE(n) == S_IFBLK ? &blk_ops : nullptr;
+    const FileOps *ops = TYPE(n) == S_IFREG ? (n->mq ? &mq_ops : n->made == NS_FILE ? &ns_ops : n->made == PID_PAGEMAP ? &pagemap_ops : n->made == SYS_BAR ? &vfio_bar_ops : n->made == PROC_KMSG ? &kmsg_text_ops : n->made == SYS_PCI ? &pci_ops : n->made == SYS_VT ? &vt_ops : n->made == PID_MOUNTS || n->made == PID_MOUNTINFO || n->made == PROC_SWAPS ? &mounts_ops : n->made ? &made_ops : &reg_ops) : TYPE(n) == S_IFDIR ? &dir_ops : TYPE(n) == S_IFIFO ? &pipe_ops : TYPE(n) == S_IFBLK ? &blk_ops : nullptr;
     for (unsigned i = 0; TYPE(n) == S_IFCHR && i < countof(devs); i++)
         if (devs[i].rdev == n->rdev) ops = devs[i].ops;
     if (TYPE(n) == S_IFCHR && n->rdev >> 8 == VFIO_GROUP_MAJOR) ops = &vfio_group_ops;
@@ -1200,6 +1202,8 @@ static long sys_openat2(Proc *p, uint64_t dirfd, uint64_t upath, uint64_t uhow, 
     return r;
 }
 
+File *mem_file(Node *n, bool write) { return file_new(&reg_ops, write ? 2 : 0, node_ref(n)); }
+long node_open(Proc *p, Node *n, uint64_t flags, bool new) { return open_place(p, (Place){.n = n}, flags, new); }
 static long sys_memfd(Proc *p, uint64_t uname, uint64_t flags) /* memfd_create: a file in memory, without a name in the tree */
 {
     enum { CLOEXEC = 1, SEALING = 2 /* (there are no seals: fcntl says so) */, EXEC = 16 };

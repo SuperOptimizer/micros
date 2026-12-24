@@ -93,9 +93,17 @@ static long set(Node *n, const Lock *as, bool none, bool wait)
     kfree(spare);
     return r;
 }
+static Node *node_of(File *f) /* whose locks are asked for; null: no memory */
+{
+    if (f->node) return f->node;
+    Node *n = atomic_load(&f->held), *new = n ? nullptr : node_new(S_IFREG, nullptr);
+    if (new && atomic_compare_exchange_strong(&f->held, &n, new)) return new;
+    if (new) node_put(new);
+    return n;
+}
 void locks_drop(File *file, const void *owner) /* the owner has closed it: a File all numbers, a process one */
 {
-    Node *n = file->node;
+    Node *n = file->node ? file->node : atomic_load(&file->held);
     if (!n || !atomic_load(&n->locks)) return;
     uint64_t f = spin_lock(&spin);
     change(n, &(Lock){.owner = owner, .to = END, .flock = true}, nullptr, true);
@@ -108,8 +116,8 @@ long sys_flock(Proc *p, uint64_t fd, uint64_t how)
     enum { SHARED = 1, EXCLUSIVE = 2, NOWAIT = 4, UNLOCK = 8 };
     uint64_t what = how & ~(uint64_t)NOWAIT;
     File *f = fd_get(p, fd);
-    long r = !f ? -EBADF : (what != SHARED && what != EXCLUSIVE && what != UNLOCK) || !f->node ? -EINVAL : 0;
-    if (!r) r = set(f->node, &(Lock){.owner = f, .to = END, .pid = -1, .flock = true, .write = what == EXCLUSIVE}, what == UNLOCK, !(how & NOWAIT));
+    long r = !f ? -EBADF : what != SHARED && what != EXCLUSIVE && what != UNLOCK ? -EINVAL : !node_of(f) ? -ENOMEM : 0;
+    if (!r) r = set(node_of(f), &(Lock){.owner = f, .to = END, .pid = -1, .flock = true, .write = what == EXCLUSIVE}, what == UNLOCK, !(how & NOWAIT));
     if (f) file_put(f);
     return r;
 }
@@ -123,10 +131,11 @@ long locks_fcntl(Proc *p, File *f, uint64_t fd, uint64_t cmd, uint64_t arg)
     enum { GET = 5, SET, SETW, OFD = 31 /* the same three */ };
     bool ofd = cmd >= OFD + GET;
     Flock q;
-    Node *n = f->node;
+    Node *n = node_of(f);
     if (ofd) cmd -= OFD;
     if (copy_in(&q, arg, sizeof q)) return -EFAULT;
-    if (!n || q.type < READ || q.type > NONE || q.whence < 0 || q.whence > 2 || (ofd && q.pid)) return -EINVAL;
+    if (!n) return -ENOMEM;
+    if (q.type < READ || q.type > NONE || q.whence < 0 || q.whence > 2 || (ofd && q.pid)) return -EINVAL;
     uint32_t acc = f->flags & 3;
     if (cmd != GET && ((q.type == READ && acc == 1) || (q.type == WRITE && acc == 0))) return -EBADF;
     int64_t base = q.whence == 1 ? (int64_t)f->off : q.whence == 2 ? (int64_t)n->size : 0, from, to;

@@ -11,6 +11,7 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -244,6 +245,9 @@ int main(void)
     CHECK(word != MAP_FAILED && f >= 0);
     close(f);
     flocks(), ranges(), waits(), many();
+    int s = socket(1 /* AF_UNIX */, 2, 0), t = dup(s); /* what has no name can be locked, too */
+    struct flock l = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    CHECK(s >= 0 && !flock(s, 2) && !flock(t, 2) && !fcntl(s, F_SETLK, &l) && !fcntl(t, F_SETLKW, &l) && !close(s) && !close(t));
     CHECK(!unlink(path));
     printf("locks: ok\n");
     return 0;

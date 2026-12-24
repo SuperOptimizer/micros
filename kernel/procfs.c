@@ -452,7 +452,7 @@ static void of_process(Node *dir, int pid, int tid) /* a process's directory, or
     if (net && !net->link && (net->link = kmalloc(strlen(to) + 1))) memcpy(net->link, to, strlen(to) + 1), net->size = strlen(to);
     if ((dir = find_in(dir, "ns")))
         for (int k = 0; k <= NS_KIDS; k++)
-            if (k != NS_IPC && k != NS_NET) put(dir, k == NS_KIDS ? "pid_for_children" : ns_kind(k), S_IFLNK | 0777, PID_NS, pid, (uint64_t)tid << 8 | (uint64_t)k);
+            if (k != NS_NET) put(dir, k == NS_KIDS ? "pid_for_children" : ns_kind(k), S_IFLNK | 0777, PID_NS, pid, (uint64_t)tid << 8 | (uint64_t)k);
 }
 /* The numbers that are to be in dir now, and nothing else: those that are not there come, the others go. */
 static const PidNs *numbered(const Node *dir) /* the namespace that this /proc has the numbers of */
@@ -522,9 +522,10 @@ Node *proc_files_init(Node *(*make)(Node *dir, const char *name, uint32_t mode),
     } files[] = {{"cpuinfo", PROC_CPUINFO}, {"meminfo", PROC_MEMINFO}, {"partitions", PROC_PARTITIONS}, {"stat", PROC_STAT}, {"vmstat", PROC_VMSTAT}, {"uptime", PROC_UPTIME}, {"loadavg", PROC_LOADAVG}};
     static const struct {
         const char *dir, *name, *text;
-    } fixed[] = {{nullptr, "cgroups", "#subsys_name\thierarchy\tnum_cgroups\tenabled\ncpu\t0\t1\t1\nmemory\t0\t1\t1\npids\t0\t1\t1\n"}, {nullptr, "version", "Linux version 6.6.0-micros (micros) #1 SMP\n"}, {nullptr, "filesystems", "nodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\tsysfs\nnodev\tcgroup2\n\tmfs\n\text4\n"},
+    } fixed[] = {{nullptr, "cgroups", "#subsys_name\thierarchy\tnum_cgroups\tenabled\ncpu\t0\t1\t1\nmemory\t0\t1\t1\npids\t0\t1\t1\n"}, {nullptr, "version", "Linux version 6.6.0-micros (micros) #1 SMP\n"}, {nullptr, "filesystems", "nodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\tsysfs\nnodev\tcgroup2\nnodev\tmqueue\n\tmfs\n\text4\n"},
                  {"kernel", "ostype", "Linux\n"}, {"kernel", "osrelease", "6.6.0-micros\n"}, {"kernel", "version", "micros\n"}, {"kernel", "ngroups_max", "65536\n"},
-                 {"kernel", "cap_last_cap", "40\n"}, {"kernel", "overflowuid", "65534\n"}, {"kernel", "overflowgid", "65534\n"}, {"kernel", "threads-max", "65536\n"}, {"vm", "overcommit_memory", "0\n"},
+                 {"kernel", "cap_last_cap", "40\n"}, {"kernel", "overflowuid", "65534\n"}, {"kernel", "overflowgid", "65534\n"}, {"kernel", "threads-max", "65536\n"}, {"kernel", "shmmax", "18446744073692774399\n"}, {"kernel", "shmall", "18446744073692774399\n"}, {"kernel", "shmmni", "4096\n"}, {"kernel", "sem", "32000\t131072000\t500\t4096\n"}, {"kernel", "msgmax", "8192\n"}, {"kernel", "msgmnb", "16384\n"}, {"kernel", "msgmni", "4096\n"},
+                 {"fs/mqueue", "msg_max", "10\n"}, {"fs/mqueue", "msgsize_max", "8192\n"}, {"fs/mqueue", "msg_default", "10\n"}, {"fs/mqueue", "msgsize_default", "8192\n"}, {"fs/mqueue", "queues_max", "256\n"}, {"vm", "overcommit_memory", "0\n"},
                  {"fs", "file-max", "9223372036854775807\n"}, {"fs", "nr_open", "65536\n"}, {"fs", "pipe-max-size", "65536\n"}, {"net/unix", "max_dgram_qlen", "512\n"}, {"net/core", "somaxconn", "4096\n"}};
     /* These may be written, and then say what was written: it changes nothing. What they would ask for is so here already (links and files of others
        are not followed or opened by accident any more than there), or is about what is not here (a way to trace, keys for the console). */

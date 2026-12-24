@@ -405,8 +405,9 @@ static void test_user(void)
         CHECK(run("rules", "all") == 0); /* calls given up for good (seccomp) */
         CHECK(run("apart", "all") == 0); /* namespaces */
         CHECK(run("limits", "all") == 0); /* control groups with bounds */
+        CHECK(run("ipc", "all") == 0);   /* what is shared by a number */
         thread_sleep(50000000);          /* the kernel buries the last orphan */
-        nprocs += 13 + (int)countof(faults) + N;
+        nprocs += 14 + (int)countof(faults) + N;
         uint64_t now = pmm_free_bytes();
         settled = rounds++ && now >= before;
         before = now;

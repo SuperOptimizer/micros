@@ -148,6 +148,7 @@ void space_put(Space *s) /* not the one this processor is on, if it is the last 
     if (atomic_fetch_sub(&s->refs, 1) != 1) return;
     vfio_gone(s);
     share_unmap(s, 0, USER_END);
+    if (s->shms) shm_drop(s, 0, USER_END);
     space_free(s->root), library_trim();
     for (DevMap *m = s->devs, *n; m; m = n) n = m->next, file_put(m->f), kfree(m);
     for (int i = 0; i < 2; i++)
@@ -175,7 +176,7 @@ static Space *space_clone(Space *from) /* the caller's own, copied: fork */
     }
     for (const Vma *v = from->wiped; ok && v; v = v->next) ok = vma_add(&s->wiped, v->start, v->end) && !uvm_forget(s->root, v->start, v->end - v->start);
     for (const Vma *v = from->unforked; ok && v; v = v->next) ok = vma_remove(&s->wiped, v->start, v->end);
-    ok = ok && share_copy(s, from, from->unforked);
+    ok = ok && share_copy(s, from, from->unforked) && shm_fork(s, from);
     if (!ok) space_put(s), s = nullptr;
     return s;
 }
@@ -225,7 +226,7 @@ static void reaper(void *)
         spin_unlock(&p->sig, f);
     }
 }
-void proc_init(void) { thread_spawn(reaper, nullptr, "reaper", 0), cgroup_start(); }
+void proc_init(void) { thread_spawn(reaper, nullptr, "reaper", 0), cgroup_start(), nses_init(); }
 
 void proc_kill_threads(Proc *p, Thread *survivor, int status)
 {
@@ -280,6 +281,8 @@ void thread_die(int status)
     spin_unlock(&p->sig, f);
     alarm_cancel(p, true);
     tty_leave(p, true);
+    sem_exit(p);
+    if (p->space->shms && atomic_load(&p->space->refs) == 1) shm_drop(p->space, 0, USER_END); /* (while it is known who that is) */
     thread_leave_user();
     space_put(p->space), files_put(p->files), place_put(p->cwd), place_put(p->root), ns_put((Ns *)p->ns), kfree(p->exe);
     nses_put(t->nses), t->nses = nullptr;
@@ -518,7 +521,7 @@ Ns *proc_ns(int pid, int tid, int kind)
         Thread *t = p->threads;
         while (tid && t && t->tid != tid) t = t->pnext;
         const Nses *s = t ? t->nses : nullptr;
-        if (s) r = kind == NS_MNT ? (Ns *)p->ns : kind == NS_USER ? &p->cred.user->ns : kind == NS_PID ? &p->pids->ns : kind == NS_KIDS ? &s->kids->ns : kind == NS_UTS ? &s->uts->ns : kind == NS_CGROUP ? &s->cg->ns : nullptr;
+        if (s) r = kind == NS_MNT ? (Ns *)p->ns : kind == NS_USER ? &p->cred.user->ns : kind == NS_PID ? &p->pids->ns : kind == NS_KIDS ? &s->kids->ns : kind == NS_UTS ? &s->uts->ns : kind == NS_CGROUP ? &s->cg->ns : kind == NS_IPC ? (Ns *)s->ipc : nullptr;
         if (r) ns_ref(r);
         spin_release(&p->sig);
     }

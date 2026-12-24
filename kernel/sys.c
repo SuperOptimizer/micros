@@ -104,24 +104,22 @@ static void give_back(Space *s, uint64_t addr, uint64_t len) /* memory, but not 
     uvm_free(s->root, addr, len);
     rw_unlock(&s->lent);
     devs_drop(s, addr, addr + len);
+    if (s->shms) shm_drop(s, addr, addr + len);
 }
 static bool forget(Space *s, uint64_t start, uint64_t end) /* nothing is mapped there any more, say the lists. False: no memory to say that, and all of it still is */
 {
     return share_split(s, start) && share_split(s, end) && vma_remove(&s->unforked, start, end) && vma_remove(&s->wiped, start, end) && vma_remove(&s->vmas, start, end);
 }
-static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64_t flags, uint64_t fd, uint64_t off)
+/* file: or null, the reference is taken; at, m: what ipc.c has it noted by */
+long file_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64_t flags, File *file, uint64_t off, void *at, void *m)
 {
     enum { SHARED = 1, FIXED = 0x10, ANON = 0x20, LOCKED = 0x2000, NORESERVE = 0x4000, POPULATE = 0x8000, NOREPLACE = 0x100000 };
     Space *s = p->space;
-    File *file = nullptr;
     DevMap *dm = nullptr;
     uint64_t pa = 0;
     bool shares = false;
-    if (!len || len > USER_END || (addr & (PAGE - 1))) return -EINVAL;
     len = UP(len, PAGE);
-    if (!(flags & ANON)) {
-        if (off & (PAGE - 1)) return -EINVAL;
-        if (!(file = fd_get(p, fd))) return -EBADF;
+    if (file) {
         if ((file->flags & 3) == 1) return file_put(file), -EACCES; /* what is not to be read */
         if (file->ops->map) {
             long e = (flags & 3) != SHARED || (prot & 4) || !(prot & 3) ? -EINVAL : file->ops->map(file, off, len, prot & 2, &pa);
@@ -180,11 +178,20 @@ static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64
             uvm_protect(s->root, addr, len, prot_flags(prot));
         if (!r && (flags & (LOCKED | POPULATE))) uvm_populate(s->root, addr, len); /* (as much as there is) */
     }
+    if (!r && at) shm_mapped(s, at, m, addr, len);
     mutex_unlock(&s->lock);
     if (file) file_put(file);
     return r ? r : (long)addr;
 }
-static long sys_munmap(Space *s, uint64_t addr, uint64_t len)
+static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64_t flags, uint64_t fd, uint64_t off)
+{
+    enum { ANON = 0x20 };
+    File *f = nullptr;
+    if (!len || len > USER_END || (addr & (PAGE - 1)) || (!(flags & ANON) && (off & (PAGE - 1)))) return -EINVAL;
+    if (!(flags & ANON) && !(f = fd_get(p, fd))) return -EBADF;
+    return file_mmap(p, addr, len, prot, flags, f, off, nullptr, nullptr);
+}
+long mem_unmap(Space *s, uint64_t addr, uint64_t len)
 {
     if ((addr & (PAGE - 1)) || !len || !urange(addr, len)) return -EINVAL;
     len = UP(len, PAGE);
@@ -641,7 +648,7 @@ static void call(Frame *f)
     switch (nr) {
     case 9: r = sys_mmap(p, a, b, c, d, arg[4], arg[5]); break;
     case 10: r = sys_mprotect(s, a, b, c); break;
-    case 11: r = sys_munmap(s, a, b); break;
+    case 11: r = mem_unmap(s, a, b); break;
     case 12: r = sys_brk(s, a); break;
     case 13: case 14: case 34: case 36: case 37: case 38: case 62: case 127: case 128: case 129: case 297: case 130: case 131: case 200: case 222: case 223: case 224: case 225: case 226: case 234: case 282: case 283: case 286: case 287: case 289:
         r = sig_syscall(t, f, nr, arg);                                        /* signals and alarms */
@@ -747,7 +754,7 @@ static void call(Frame *f)
         break;
     }
     default:
-        if (fs_syscall(p, nr, arg, &r) || sock_syscall(p, nr, arg, &r) || epoll_syscall(p, nr, arg, &r)) break;
+        if (fs_syscall(p, nr, arg, &r) || sock_syscall(p, nr, arg, &r) || epoll_syscall(p, nr, arg, &r) || ipc_syscall(p, nr, arg, &r)) break;
         /* said once a call: what a program wanted that is not here. Not for the two every program tries and none needs. */
         if (nr != 334 /* rseq */ && nr != 250 /* keyctl */ &&
             !(atomic_fetch_or(&warned[nr >> 6 & 7], 1ul << (nr & 63)) >> (nr & 63) & 1))
