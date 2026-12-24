@@ -175,7 +175,7 @@ static long send(File *f, Where *w, uint64_t total, const void *to) /* to: a Lin
                 d[at] = (uint8_t)(sum >> 8), d[at + 1] = (uint8_t)sum;
             }
         }
-        if (!r && total - skip > net_mtu(dst) - il) r = -EMSGSIZE;
+        if (!r && (total - skip > 65515 || (s->whole && total > net_mtu(dst)))) r = -EMSGSIZE; /* (what has a head already does not go in pieces) */
         if (!r && net_proto(src, dst, proto, ttl, d + skip, total - skip)) r = -EHOSTUNREACH;
     }
     kfree(t);

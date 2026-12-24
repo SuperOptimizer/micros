@@ -58,7 +58,7 @@ int net_to(Ip dst) /* what comes for that address is for: 2 us, 1 everybody on a
     if (dst == ip4(~0u)) return 1;
     if (ip_self(dst)) return 2;
     bool wide = ip_wide(dst), asks = (ip_bare(dst) >> 24) == ((Ip)0xff02 << 88 | 0x1ff) /* ff02::1:ffXX:XXXX: about whoever has an address that ends so */;
-    if (ip_bare(dst) == ((Ip)0xff02 << 112 | 1)) return 1;
+    if (ip_bare(dst) == ((Ip)0xff02 << 112 | 1) || dst == ip4(0xe0000001)) return 1;
     for (;;) {
         unsigned t = look();
         int r = 0, n = MIN(now.naddr, ADDRS);
@@ -135,6 +135,26 @@ bool net_way(Ip dst, NetWay *w) /* false: there is none */
         if (w->card >= 2 && w->card - 2 < atomic_load(&nnics)) w->nic = nics[w->card - 2];
         else if (w->card != 1) return false;
         return true;
+    }
+}
+bool net_way_by(int card, Ip dst, NetWay *w)
+{
+    for (;;) {
+        unsigned t = look();
+        *w = (NetWay){.hop = dst, .card = card, .src = card == 1 ? ip4(0x7f000001) : source(card, 0)};
+        if (stale(t)) continue;
+        if (card >= 2 && card - 2 < atomic_load(&nnics)) w->nic = nics[card - 2];
+        return w->nic || card == 1;
+    }
+}
+uint32_t net_card_ip4(int card)
+{
+    for (;;) {
+        unsigned t = look();
+        uint32_t r = 0;
+        for (int i = 0, n = MIN(now.naddr, ADDRS); i < n && !r; i++)
+            if (is4(now.addr[i].ip) && now.addr[i].card == card) r = (uint32_t)now.addr[i].ip;
+        if (!stale(t)) return r;
     }
 }
 Ip net_src(Ip dst)
@@ -389,7 +409,7 @@ long net_join(Ip group, int index, bool in)
         now.group[at].times += in ? 1 : -1, told = now.group[at].times == in;
         end(f);
     }
-    if (told) ndp_member(index, group, in);
+    if (told) ndp_member(index, group, in), igmp_member(index, group, in);
     mutex_unlock(&change);
     return at >= 0 ? 0 : in ? -ENOBUFS : -EADDRNOTAVAIL;
 }

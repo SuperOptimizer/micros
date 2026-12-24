@@ -12,6 +12,7 @@ guest meets is this machine's kernel's. It runs until it is killed.
   7001  everything back with every byte changed, as it comes
   7002  nothing read for three seconds; then all of it, and how much it was
   7003  four megabytes of the pattern
+  7005  (UDP) back with every byte changed, however long; "join" and "group": what is said below. Pieces of datagrams go in another order, each way
   7004  twenty connections to the guest's port 5000 at once, 100000 bytes there and back on each; then how many went well
 """
 import fcntl
@@ -49,6 +50,8 @@ if big:
     cable.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUFFORCE if hasattr(socket, "SO_RCVBUFFORCE") else 33, 1 << 24)
     cable.bind(("tap1", 3))
 else:
+    with open("/proc/sys/net/unix/max_dgram_qlen", "w") as f:  # (this namespace's; ten frames, else, and the pieces of a long datagram come all at once)
+        f.write("512")
     cable = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
     cable.bind(path + ".peer")
 cable.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 22)
@@ -56,9 +59,24 @@ cable.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 22)
 
 class Way:  # one direction, and what goes wrong on it
     def __init__(self, name, put):
-        self.name, self.put, self.held, self.after, self.told = name, put, None, 0, False
+        self.name, self.put, self.held, self.after, self.told, self.part = name, put, None, 0, False, None
 
     def carry(self, f):
+        if f[HEAD + 12 : HEAD + 14] == b"\x08\0" and len(f) > HEAD + 34:
+            if f[HEAD + 23] == 2:
+                heard(f[HEAD + 14 :])
+            part = struct.unpack(">H", f[HEAD + 20 : HEAD + 22])[0] & 0x3FFF
+            if part:  # each two of them the other way round; and the first twice
+                if self.part is None and part & 0x2000:
+                    self.part = f
+                    return
+                self.put(f)
+                if self.part is not None:
+                    self.put(self.part)
+                    if part & 0x1FFF < 400:
+                        self.put(self.part)
+                self.part = None
+                return
         if len(f) > 2000 and not self.told:
             self.told = True
             print(f"linux: large frames {self.name} the guest", flush=True)
@@ -75,6 +93,52 @@ class Way:  # one direction, and what goes wrong on it
             if self.after <= 0:
                 f, self.held = self.held, None
                 self.put(f)
+
+
+GROUP = socket.inet_aton("239.1.2.3")
+said = []
+
+
+def heard(ip):
+    """What the guest says of its groups (IGMP): third version's reports of the one that peer.c joins and leaves, or what the second version has for that."""
+    m = ip[(ip[0] & 15) * 4 :]
+    if m[0] == 0x22 and ip[16:20] == b"\xe0\0\0\x16" and ip[8] == 1 and m[12:16] == GROUP:
+        said.append(m[8])
+    if m[0] in (0x16, 0x17) and m[4:8] == GROUP:
+        said.append(m[0])
+
+
+def echo():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("192.0.2.2", 7005))
+    s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton("192.0.2.2"))
+    s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 0)
+    g = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)  # in the group itself
+    g.bind(("239.1.2.3", 7006))
+    g.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, GROUP + socket.inet_aton("192.0.2.2"))
+    g.settimeout(3)
+    raw = socket.socket(socket.AF_INET, socket.SOCK_RAW, 2)
+    raw.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton("192.0.2.2"))
+    while True:
+        d, who = s.recvfrom(70000)
+        if d == b"send":  # something to the group
+            s.sendto(b"to all", ("239.1.2.3", 7006))
+        elif d == b"hear":  # and what the guest has sent there
+            try:
+                s.sendto(g.recv(100), who)
+            except TimeoutError:
+                s.sendto(b"nothing", who)
+        elif d == b"ask":  # as a router does, in the third version and then in the second
+            for q in (struct.pack(">BBHIBBH", 0x11, 1, 0, 0, 2, 10, 0), struct.pack(">BBHI", 0x11, 1, 0, 0)):
+                c = sum(struct.unpack(">%dH" % (len(q) // 2), q))
+                c = ~((c & 0xFFFF) + (c >> 16)) & 0xFFFF
+                raw.sendto(q[:2] + struct.pack(">H", c) + q[4:], ("224.0.0.1", 0))
+                time.sleep(0.3)
+        elif d == b"said":
+            s.sendto(" ".join(map(str, said)).encode(), who)
+            said.clear()
+        else:
+            s.sendto(d.translate(CHANGE), who)
 
 
 def to_guest(f):
@@ -173,5 +237,6 @@ def serve(port, what):
 
 for port, what in ((7001, changed), (7002, slow), (7003, much), (7004, calls)):
     threading.Thread(target=serve, args=(port, what), daemon=True).start()
+threading.Thread(target=echo, daemon=True).start()
 print("linux: ready", flush=True)
 carry()

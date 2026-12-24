@@ -1,7 +1,7 @@
 /* The network, as much of it as gets a machine with no keyboard and no serial port talked to: Ethernet, ARP, IPv4, ICMP
    echo and UDP over one card, an address by DHCP or from the command line, and on top of them the console over UDP.
    IPv6 goes the same ways, with addresses that are kept as one kind of number for both (k.h's Ip); what is its own is in ndp.c.
-   TCP is in tcp.c and what a process opens in sock.c. No fragments either way.
+   TCP is in tcp.c and what a process opens in sock.c. What is too long for the way goes in pieces, and pieces.c puts together what comes so.
 
    Frames come in from the card's interrupt and are dealt with there: an ARP question or an echo request is answered on
    the spot, a UDP datagram goes to whoever listens on its port. Everything is big-endian on the wire and is read and
@@ -295,7 +295,41 @@ static int loop_in(const Piece *p, int np, size_t len, int card, unsigned queue,
 }
 /* One datagram: the protocol's own header (60 bytes at most), then its data in np pieces (2). To `via` if given, else to wherever the routes and ARP say.
    TCP's checksum is done here, or by the card, which can also make several segments of one with more data than mss. 0, or -1. */
-enum { WAIT = 1, MORE = 2 };
+enum { WAIT = NET_WAIT, MORE = NET_MORE };
+static size_t part_of(uint8_t *to, size_t n, const Piece *p, int np, size_t off) /* n bytes of them all from `off` on */
+{
+    size_t done = 0;
+    for (; np-- && done < n; p++) {
+        if (off >= p->n) {
+            off -= p->n;
+            continue;
+        }
+        size_t c = MIN(p->n - off, n - done);
+        memcpy(to + done, (const uint8_t *)p->p + off, c), done += c, off = 0;
+    }
+    return done;
+}
+/* A datagram that is too long for the way, in pieces. f: Ethernet's head and IP's; p: what follows them, `len` bytes. */
+static int parts_out(Nic *n, const uint8_t *f, size_t il, const Piece *p, int np, size_t len, uint32_t mtu, int how)
+{
+    const bool four = il == 20;
+    const size_t head = il + (four ? 0 : 8), most = (mtu - head) & ~7ull;
+    const uint32_t id = (uint32_t)rand64();
+    uint8_t *b = kmalloc(14 + head + most), *ip = b + 14;
+    int r = b ? 0 : -1;
+    for (size_t off = 0, k; !r && off < len; off += k) {
+        const bool more = len - off > most;
+        k = more ? most : len - off;
+        memcpy(b, f, 14 + il);
+        if (four) put16(ip + 2, (uint32_t)(20 + k)), put16(ip + 6, (uint32_t)(off / 8) | (more ? 0x2000 : 0)), put16(ip + 10, 0), put16(ip + 10, fold(sum(ip, 20, 0)));
+        else ip[40] = ip[6], ip[41] = 0, ip[6] = 44, put16(ip + 4, (uint32_t)(8 + k)), put16(ip + 42, (uint32_t)off | more), put32(ip + 44, id);
+        part_of(ip + head, k, p, np, off);
+        if (atomic_load_explicit(&packet_taps, memory_order_relaxed)) packet_frame(n, b, 14 + head + k, false, true);
+        r = n->send(n, &(Piece){b, 14 + head + k}, 1, nullptr, more || (how & MORE));
+    }
+    kfree(b);
+    return r;
+}
 static int ip_out(Ip src, Ip dst, const Via *via, uint8_t proto, uint8_t ttl, const uint8_t *hdr, size_t hlen, const Piece *data, int np, uint32_t mss, int how)
 {
     bool four = is4(dst);
@@ -304,12 +338,15 @@ static int ip_out(Ip src, Ip dst, const Via *via, uint8_t proto, uint8_t ttl, co
     Piece p[3] = {{f, 14 + il + hlen}};
     size_t len = 0;
     NetWay w = {.nic = via ? via->nic : nullptr, .card = via ? via->nic->index : 0};
-    if (hlen > 60 || np > 2 || is4(src) != four || (!via && !net_way(dst, &w))) return -1;
+    if (hlen > 60 || np > 2 || is4(src) != four || (!via && !(four && how >= NET_CARD && ip_wide(dst) ? net_way_by(how / NET_CARD, dst, &w) : net_way(dst, &w)))) return -1;
     Nic *n = w.nic;
     bool self = !n;
     for (int i = 0; i < np; i++) p[i + 1] = data[i], len += data[i].n;
     bool cut = proto == 6 && len > mss, card = proto == 6 && !self && n->sums && (four || n->six) && 14 + il + hlen + len >= 60;
-    if (cut ? !card || len > n->most : hlen + len > (self ? 65515 : n->mtu - il)) return -1;
+    uint32_t mtu = self ? 65535 : n->mtu;
+    if (!self && proto != 6 && il + hlen + len > 576) mtu = MIN(mtu, net_mtu(dst)); /* (what a router said) */
+    const bool parts = proto != 6 && !self && il + hlen + len > mtu;
+    if (cut ? !card || len > n->most : hlen + len > (self || parts ? 65515 : mtu - il)) return -1;
     if (four) {
         ip[0] = 0x45, ip[1] = 0, put16(ip + 2, (uint32_t)(20 + hlen + len));
         put16(ip + 4, atomic_fetch_add(&ip_id, 1)), put16(ip + 6, 0x4000); /* not to be fragmented */
@@ -339,8 +376,9 @@ static int ip_out(Ip src, Ip dst, const Via *via, uint8_t proto, uint8_t ttl, co
         return -1;
     memcpy(f + 6, n->mac, 6);
     put16(f + 12, four ? 0x0800 : 0x86dd);
-    if (!four && ip_wide(dst) && (proto == 17 || (proto == 58 && hdr[0] < 130)) && net_to(dst) == 1) /* whoever here is in that group hears it, too */
+    if (ip_wide(dst) && !(how & NET_QUIET) && (proto == 17 || (proto == 58 && hdr[0] < 130)) && net_to(dst) == 1) /* whoever here is in that group hears it, too */
         p[0] = (Piece){ip, il + hlen}, loop_in(p, np + 1, il + hlen + len, w.card, queue, false), p[0] = (Piece){f, 14 + il + hlen};
+    if (parts) return p[0] = (Piece){hdr, hlen}, parts_out(n, f, il, p, np + 1, hlen + len, mtu, how);
     Rest rest = {(uint16_t)(14 + il), 16, (uint16_t)(14 + il + hlen), cut ? (uint16_t)mss : 0};
     if (atomic_load_explicit(&packet_taps, memory_order_relaxed)) { /* somebody watches: as it would look if the card did nothing */
         size_t all = 14 + il + hlen + len;
@@ -431,19 +469,20 @@ static bool udp_tell(Ip at, uint16_t port, bool all, Ip src, uint16_t sport, con
     return told;
 }
 void net_refused(Ip src, uint16_t sport, Ip dst, uint16_t dport) { udp_tell(src, sport, false, dst, dport, nullptr, 0); }
-static int udp_out(Ip src, Ip dst, const Via *via, uint16_t sport, uint16_t dport, const void *data, size_t len, uint8_t ttl, bool wait)
+static int udp_out(Ip src, Ip dst, const Via *via, uint16_t sport, uint16_t dport, const void *data, size_t len, uint8_t ttl, int how)
 {
     uint8_t u[8];
     if (len > 65507) return -1;
     put16(u, sport), put16(u + 2, dport), put16(u + 4, (uint32_t)(8 + len)), put16(u + 6, 0);
     uint16_t c = fold(sum(data, len, sum(u, 8, net_pseudo(src, dst, 17, 8 + len))));
     put16(u + 6, c ? c : 0xffff); /* (0 would say "no checksum") */
-    return ip_out(src, dst, via, 17, ttl, u, 8, &(Piece){data, len}, 1, 0, wait ? WAIT : 0);
+    return ip_out(src, dst, via, 17, ttl, u, 8, &(Piece){data, len}, 1, 0, how);
 }
-int udp_send(Ip src, Ip dst, uint16_t sport, uint16_t dport, const void *data, size_t len, uint8_t ttl, bool wait) /* src any: the address we would speak to it from */
+int udp_send(Ip src, Ip dst, uint16_t sport, uint16_t dport, const void *data, size_t len, uint8_t ttl, int how) /* src any: the address we would speak to it from */
 {
-    if (ip_any(src)) src = net_src(dst);
-    return src ? udp_out(src, dst, nullptr, sport, dport, data, len, ttl, wait) : -1;
+    NetWay w;
+    if (ip_any(src)) src = how >= NET_CARD && is4(dst) && ip_wide(dst) ? net_way_by(how / NET_CARD, dst, &w) ? w.src : 0 : net_src(dst);
+    return src ? udp_out(src, dst, nullptr, sport, dport, data, len, ttl, how) : -1;
 }
 static void udp_in(Ip src, Ip dst, const uint8_t *ip, const Via *from, const uint8_t *u, size_t len, bool ours, bool one /* it is to us, and not to everybody */, bool good)
 {
@@ -505,9 +544,19 @@ static void ip6_in(const uint8_t *ip, size_t len, const Via *from, int card, boo
     if (total > len || is4(src) || is4(dst) || ip_wide(src) || (from && (ip_self(src) || ip_self(dst)))) return;
     int to = net_to(dst);
     if (!to) return;
+    size_t said = 6; /* where it says what is next */
     while (what == 0 || what == 60 || what == 43 || what == 44) { /* what may be said between the two heads: nothing of it matters here, but for a piece of a datagram, and a way on */
-        if (at + 8 > total || (what == 43 && ip[at + 3]) || (what == 44 && (get16(ip + at + 2) & 0xfff9))) return;
-        what = ip[at], at += ip[at + 1] * (what == 44 ? 0u : 8u) + 8;
+        if (at + 8 > total || (what == 43 && ip[at + 3])) return;
+        if (what == 44 && (get16(ip + at + 2) & 0xfff9)) { /* the whole looks as if it had never been in pieces */
+            uint8_t head[128], *whole;
+            size_t n;
+            if (at > sizeof head) return;
+            memcpy(head, ip, at), head[said] = ip[at];
+            if (!(whole = pieces_add(src, dst, get32(ip + at + 4), 0, head, at, ip + at + 8, get16(ip + at + 2) & 0xfff8, total - at - 8, ip[at + 3] & 1, &n))) return;
+            if (n - 40 <= 65535) put16(whole + 4, (uint32_t)(n - 40)), ip6_in(whole, n, from, card, false);
+            return kfree(whole);
+        }
+        said = at, what = ip[at], at += ip[at + 1] * (what == 44 ? 0u : 8u) + 8;
         good = false;
     }
     if (at > total) return;
@@ -525,13 +574,23 @@ static void ip_in(const uint8_t *ip, size_t len, const Via *from /* null: oursel
     if (len < 20 || ip[0] >> 4 != 4) return;
     size_t hl = (ip[0] & 15) * 4u, total = get16(ip + 2);
     if (hl < 20 || total < hl || total > len || fold(sum(ip, hl, 0))) return;
-    if (get16(ip + 6) & 0x3fff) return; /* a piece of a datagram: nothing here puts them together */
     Ip src = ip4(get32(ip + 12)), dst = ip4(get32(ip + 16));
     int to = from && ip_self(dst) ? 0 : net_to(dst);
     bool mine = to == 2, all = to == 1;
+    if (get16(ip + 6) & 0x3fff) { /* a piece of a datagram */
+        size_t n;
+        uint8_t *whole = to ? pieces_add(src, dst, get16(ip + 4), ip[9], ip, hl, ip + hl, (get16(ip + 6) & 0x1fffu) * 8, total - hl, ip[6] & 0x20, &n) : nullptr;
+        if (whole && n <= 65535) {
+            const size_t h = (whole[0] & 15) * 4u;
+            put16(whole + 2, (uint32_t)n), put16(whole + 6, 0), put16(whole + 10, 0), put16(whole + 10, fold(sum(whole, h, 0)));
+            ip_in(whole, n, from, card, false);
+        }
+        return kfree(whole);
+    }
     if (mine && atomic_load_explicit(&packet_raws, memory_order_relaxed)) packet_ip(src, dst, ip[9], ip[8], ip, hl, total);
     if (ip[9] == 17) udp_in(src, dst, ip, from, ip + hl, total - hl, mine || all, mine, good);
     if (ip[9] == 1 && mine) icmp_in(src, dst, from, ip + hl, total - hl);
+    if (ip[9] == 2 && all && from && ip[8] == 1) igmp_in(from->nic, ip + hl, total - hl);
     if (ip[9] == 6 && mine) tcp_in(src, dst, ip + hl, total - hl, good);
 }
 void net_rx(Nic *n, const uint8_t *f, size_t len, bool good) /* from the card, in its interrupt */
@@ -851,6 +910,7 @@ void net_init(void)
         loops[nloops].tail = &loops[nloops].head;
         thread_spawn(looper, &loops[nloops], "loop", -1);
     }
+    pieces_init();
     net_ifs_init();
     tcp_init();
     rtl8126_init();

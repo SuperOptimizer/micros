@@ -60,7 +60,7 @@ real machine" is how to try, and what it will and will not do to the machine.
   one-shot timer. A machine check is reported like any other fault.
 - **Threads:** kernel threads on per-processor run queues, preemptive, with sleep, join and wait queues; no timer tick
   while a processor has at most one runnable thread. A processor with nothing to do takes a process's thread that waits its turn
-  on another. Niceness is the length of a turn.
+  on another. A thread can be bound to some of them (`sched_setaffinity`). Niceness is the length of a turn.
 - **PCI Express:** every function, from ACPI's MCFG; BARs, capabilities, MSI-X.
 - **Devices for programs:** a program can drive a PCI device itself, which is how the GPUs are to be driven. The interface is Linux's
   (VFIO, the kind without an I/O MMU): `/dev/vfio`, the device as an open file, its BARs read and written or mapped (a card's memory also with
@@ -169,8 +169,9 @@ real machine" is how to try, and what it will and will not do to the machine.
   (`dns=192.0.2.1,192.0.2.2`), unless the initrd brings a file of its own. With a volume as `/` (`root=`) the network is left to the programs on it, unless
   `ip=` is given (`ip=dhcp` for DHCP by the kernel), too. **Set up by programs,** as on Linux: addresses (some for a time only), routes with metrics, cards' names, up and
   down, by netlink or `ioctl`, several cards at once (`kernel/ifaces.c`); packets as they come and go with a BPF filter (`AF_PACKET`), raw IP and echo sockets
-  (`kernel/packet.c`); `/proc/net` and `sock_diag`, for `ss` and `ip`. There are no fragments (over the loopback address a datagram may have all of its 65507 bytes), and nothing joins a
-  group of IPv4's. **IPv6** (`kernel/ndp.c`): a card in use has a link-local address, asks for a router, and makes itself an address of each network that the router
+  (`kernel/packet.c`); `/proc/net` and `sock_diag`, for `ss` and `ip`. A datagram may have all of its 65507 bytes: what is too long for the way
+  goes in pieces and is put together again (`kernel/pieces.c`; 4 MiB at most wait for the rest). Groups of IPv4's are joined by socket, and switches and routers told (IGMP, version 3, and 2 or 1 if asked so;
+  `kernel/igmp.c`); from chosen senders only, that is not there. **IPv6** (`kernel/ndp.c`): a card in use has a link-local address, asks for a router, and makes itself an address of each network that the router
   names (SLAAC; from the card's number, with no temporary ones), with routes, the MTU and, for `/proc/net/pnp`, whom to ask for names; an address is tried for a second before
   it is used, and not used if another machine has it. Groups are joined and switches told (MLDv2); a router that says "too big" is believed, for IPv4 as well. `/proc/sys/net/ipv6` has
   Linux's settings, of which `disable_ipv6`, `accept_ra` and a few others do something, and systemd-networkd sees to all of it itself. Redirects are not followed.
@@ -259,11 +260,8 @@ On Linux `MCC=../microc/build/stage0/mcc microbuild` uses mcc for the kernel and
 do. The code is about a third larger than clang's; how fast it is has not been measured. No linker for Windows executables is needed,
 though firmware wants one of those: the loader is linked like any other program, and its first bytes are the headers, by hand (`boot/head.S`).
 
-Not there yet: choosing a thread's processor
-(`sched_setaffinity` is accepted and ignored),
-fragments of datagrams, groups of IPv4's, memory that a forked child has without its contents (`MADV_WIPEONFORK` is accepted and ignored), changing the partitions
+Not there yet: changing the partitions
 of a disk that has a volume mounted. What is not under a volume's name is gone at reboot.
-System calls return through `iretq`; the `sysretq` fast path is not written.
 
 ## On a real machine
     microbuild :usb                                         # build/micros.img, 64 MiB
@@ -411,7 +409,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/entry.S       kernel entry, interrupt stubs, context switch; tramp.S: where the other processors start
     kernel/*.c           main, cpu, trap, apic, time, smp, sched; pmm, vm, kmalloc; acpi, pci, nvme; uart, fbcon, printk;
                          power (off, restart, the button), iommu, vfio (devices for programs), report (what the machine is; the pager)
-    kernel/net.c         Ethernet, ARP, IP, ICMP, UDP, DHCP and the console over UDP; ndp.c: IPv6's neighbours, routers and ICMP; rtl8126.c, virtio.c: the cards
+    kernel/net.c         Ethernet, ARP, IP, ICMP, UDP, DHCP and the console over UDP; ndp.c: IPv6's neighbours, routers and ICMP; pieces.c: what comes in pieces; igmp.c: IPv4's groups; rtl8126.c, virtio.c: the cards
     kernel/ifaces.c      cards, addresses, routes; packet.c: packets for programs; netstat.c: /proc/net; sysdev.c: devices in /sys
     kernel/tcp.c         TCP; sock.c: sockets, as Linux's calls see it and UDP
     kernel/local.c       sockets within the machine; netlink.c: those to the kernel

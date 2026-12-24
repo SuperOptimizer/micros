@@ -172,7 +172,7 @@ static void start(Rtl *n)
     w32(n, RXCFG, 8u << 27 | 7 << 8 | 1 << 11);
     w32(n, TXCFG, 7 << 8 | 3 << 24);
     w32(n, MAR0, ~0u), w32(n, MAR0 + 4, ~0u);
-    w32(n, RXCFG, (r32(n, RXCFG) & ~(0x3fu | 3 << 22)) | 2 | 8); /* frames to this address and to everybody; no error frames, VLAN tags left in */
+    w32(n, RXCFG, (r32(n, RXCFG) & ~(0x3fu | 3 << 22)) | 2 | 4 | 8); /* frames to this address, to groups (all of them: MAR0) and to everybody; no error frames, VLAN tags left in */
     w32(n, IMR, n->poll ? 0 : RX_OK | RX_ERR | TX_OK | TX_ERR | LINK_CHG);
 }
 

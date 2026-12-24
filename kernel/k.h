@@ -668,6 +668,8 @@ typedef struct {
     int card;
     bool all; /* to everybody there */
 } NetWay;
+bool net_way_by(int card, Ip dst, NetWay *w); /* for a group of IPv4's: by that card */
+uint32_t net_card_ip4(int card); /* its first address, or 0 */
 bool net_way(Ip dst, NetWay *w); /* false: none leads there. From anywhere, as are the next five */
 int net_to(Ip dst);
 uint32_t net_primary(void); /* of IPv4's */
@@ -740,7 +742,8 @@ uint32_t net_most(Ip dst);                              /* so much data goes the
 void ip_push(void);
 uint32_t net_sum(const uint8_t *p, size_t n, uint32_t s); /* the Internet checksum: summed, */
 uint16_t net_fold(uint32_t s);                          /* ... and folded and inverted */
-int udp_send(Ip src /* any: the one we would use */, Ip dst, uint16_t sport, uint16_t dport, const void *data, size_t len, uint8_t ttl, bool wait); /* wait: a thread, which may sleep
+enum { NET_WAIT = 1, NET_MORE = 2, NET_QUIET = 4 /* what goes to a group is not heard here */, NET_CARD = 8 /* times the card's number: what goes to a group of IPv4's goes there */ };
+int udp_send(Ip src /* any: the one we would use */, Ip dst, uint16_t sport, uint16_t dport, const void *data, size_t len, uint8_t ttl, int how); /* WAIT: a thread, which may sleep
                                                            until it is known whose the address is; 0, or -1 */
 void netcon_flush(void);                                /* the rest of the log to the network console, now */
 void rtl8126_init(void);
@@ -784,10 +787,17 @@ void tcp_close(Tcp *c);                                           /* the process
 uint32_t tcp_poll(Tcp *c, uint32_t stamp[2]);
 int tcp_error(Tcp *c);                                            /* what went wrong, once */
 void tcp_names(Tcp *c, Ip *lip, uint16_t *lport, Ip *rip, uint16_t *rport);
+/* pieces.c: a piece of a datagram, of which `more` follow it, has come. The whole, if that was the last of it, with the head that was before the first: to be freed */
+uint8_t *pieces_add(Ip src, Ip dst, uint32_t id, uint8_t proto, const uint8_t *head, size_t hn, const uint8_t *data, size_t off, size_t n, bool more, size_t *len);
+void pieces_init(void);
+/* igmp.c: the groups of IPv4's, as routers and switches hear of them */
+void igmp_member(int card, Ip group, bool in);
+void igmp_in(Nic *n, const uint8_t *m, size_t len);
 typedef struct { /* the groups a socket is in: sock.c */
-    int n, card[8];
-    Ip ip[8];
+    int n, card[20];
+    Ip ip[20];
 } Joined;
+long joined_one(Joined *j, bool in, Ip ip, int card);
 long joined_set(Joined *j, uint64_t opt, uint64_t uval, uint64_t ulen, int card);
 void joined_end(Joined *j);
 long inet_in(int family, int card, uint64_t uaddr, uint64_t len, Ip *ip, uint16_t *port), inet_out(int family, uint64_t uaddr, uint64_t ulen, Ip ip, uint16_t port); /* struct sockaddr_in, sockaddr_in6 */

@@ -22,6 +22,7 @@ typedef struct Sock {
     Joined joined;
     int card;       /* the one it is about: SO_BINDTODEVICE; 0: any */
     int wide;       /* ... that what goes to a group leaves by */
+    bool quiet, strict, uncut; /* what it sends to a group is not heard here; it hears only its own groups; what it sends does not go in pieces */
     uint8_t ttl, ttl_wide; /* how far what it sends may go, to one and to a group */
     /* a datagram socket: */
     Spin lock;
@@ -108,7 +109,10 @@ long joined_set(Joined *j, uint64_t opt, uint64_t uval, uint64_t ulen, int card)
         if (n.on) card = i;
     if (is4(ip) || !ip_wide(ip)) return -EINVAL;
     if (!card || !net_if(card, &n)) return -ENODEV;
-    ip = ip_on(ip, card);
+    return joined_one(j, in, ip_on(ip, card), card);
+}
+long joined_one(Joined *j, bool in, Ip ip, int card)
+{
     int at = 0;
     while (at < j->n && !(j->ip[at] == ip && j->card[at] == card)) at++;
     if (in ? at < j->n : at == j->n) return in ? -EADDRINUSE : -EADDRNOTAVAIL;
@@ -118,6 +122,54 @@ long joined_set(Joined *j, uint64_t opt, uint64_t uval, uint64_t ulen, int card)
     if (in) j->ip[at] = ip, j->card[at] = card, j->n++;
     else j->n--, j->ip[at] = j->ip[j->n], j->card[at] = j->card[j->n];
     return 0;
+}
+static int card_of(Ip ip) /* whose address that is; 0: none's */
+{
+    NetAddr a;
+    if (ip_self(ip)) return 1;
+    for (int i = 0; net_addr(i, &a); i++)
+        if (a.ip == ip) return a.card;
+    return 0;
+}
+/* IP_ADD_MEMBERSHIP and IP_DROP_MEMBERSHIP; IP_MULTICAST_IF, with *card: struct ip_mreq, ip_mreqn, or for the last an address alone */
+static long group4(Joined *j, uint64_t opt, uint64_t uval, uint64_t ulen, int *card)
+{
+    uint8_t q[12] = {0};
+    int32_t at = 0;
+    if (ulen < (opt == 32 ? 4 : 8)) return -EINVAL;
+    if (copy_in(q, uval, MIN(ulen, sizeof q))) return -EFAULT;
+    const uint8_t *a = opt == 32 && ulen < 8 ? q : q + 4;
+    Ip group = ip4((uint32_t)q[0] << 24 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 8 | q[3]), ip = ip4((uint32_t)a[0] << 24 | (uint32_t)a[1] << 16 | (uint32_t)a[2] << 8 | a[3]);
+    if (ulen >= 12) memcpy(&at, q + 8, 4);
+    NetIf i;
+    if (at) {
+        if (!net_if(at, &i)) return -ENODEV;
+    } else if (!ip_any(ip) && !(at = card_of(ip))) return opt == 32 ? -EADDRNOTAVAIL : -ENODEV;
+    if (opt == 32) return *card = at, 0;
+    if (!ip_wide(group)) return -EINVAL;
+    NetWay w;
+    if (!at) at = *card;
+    if (!at && net_way(group, &w)) at = w.card;
+    return at ? joined_one(j, opt == 35, group, at) : -ENODEV;
+}
+static long group_any(Joined *j, bool in, int family, uint64_t uval, uint64_t ulen, int card) /* MCAST_JOIN_GROUP, MCAST_LEAVE_GROUP: struct group_req */
+{
+    uint32_t at;
+    Ip ip;
+    uint16_t port;
+    NetIf i;
+    NetWay w;
+    if (ulen < 136) return -EINVAL;
+    if (copy_in(&at, uval, 4)) return -EFAULT;
+    if (at) card = (int)at;
+    if (!card && family == AF_INET6)
+        for (int k = 2; !card && net_if(k, &i); k++)
+            if (i.on) card = k;
+    long r = inet_in(family, card, uval + 8, 128, &ip, &port);
+    if (r) return r;
+    if (!ip_wide(ip)) return -EINVAL;
+    if (!card && net_way(ip, &w)) card = w.card;
+    return card && net_if(card, &i) ? joined_one(j, in, ip_on(ip, card), card) : -ENODEV;
 }
 void joined_end(Joined *j)
 {
@@ -135,6 +187,11 @@ static void udp_arrived(void *arg, Ip src, uint16_t sport, const uint8_t *data, 
         return;
     }
     if (s->card && ip_card(src) && ip_card(src) != s->card) return;
+    if (s->strict && ip_wide(dst)) {
+        int i = 0;
+        while (i < s->joined.n && s->joined.ip[i] != dst) i++;
+        if (i == s->joined.n) return;
+    }
     Dgram *d = s->queued + len <= UDP_QUEUE ? kmalloc(sizeof *d + len) : nullptr;
     if (!d) return;
     d->next = nullptr, d->src = src, d->dst = dst, d->sport = sport, d->len = (uint32_t)len;
@@ -173,11 +230,11 @@ static long udp_tx(Sock *s, Where *w, uint64_t n, Ip ip, uint16_t port, Ip from 
     if (!port) return -EDESTADDRREQ;
     if (ip_any(ip)) ip = ip ? ip4(0x7f000001) : 1;
     if (ip_any(from)) from = s->ip;
-    if (n > UDP_MAX || n > net_mtu(ip) - (is4(ip) ? 28 : 48)) return -EMSGSIZE;
+    if (n > UDP_MAX || (s->uncut && n > net_mtu(ip) - (is4(ip) ? 28 : 48))) return -EMSGSIZE;
     if (!net_src(ip) || (s->only && is4(ip)) || (!ip_any(from) && is4(from) != is4(ip))) return -ENETUNREACH;
     if (n > sizeof few && !(data = kmalloc(n))) return -ENOBUFS;
     long r = where_move(w, data, n, false) ? -EFAULT : s->refused ? refusal(s) : s->port ? 0 : udp_bind(s, any(s), 0);
-    if (!r) r = udp_send(from, ip, s->port, port, data, n, ip_wide(ip) ? s->ttl_wide : s->ttl, true) ? -EHOSTUNREACH : (long)n;
+    if (!r) r = udp_send(from, ip, s->port, port, data, n, ip_wide(ip) ? s->ttl_wide : s->ttl, NET_WAIT | (s->quiet ? NET_QUIET : 0) | (s->wide ? s->wide : s->card) * NET_CARD) ? -EHOSTUNREACH : (long)n;
     if (data != few) kfree(data);
     return r;
 }
@@ -402,8 +459,9 @@ static long option6(Sock *s, uint64_t opt, uint64_t uval, uint64_t ulen) /* sets
 {
     int v = 0;
     if (opt == 20 || opt == 21) return joined_set(&s->joined, opt, uval, ulen, s->wide ? s->wide : s->card);
+    if (opt == 42 || opt == 45) return group_any(&s->joined, opt == 42, AF_INET6, uval, ulen, s->wide ? s->wide : s->card);
     if (ulen >= 4 && copy_in(&v, uval, 4)) return -EFAULT;
-    bool known = opt == 26 || opt == 16 || opt == 17 || opt == 18 || opt == 49 || opt == 78;
+    bool known = opt == 19 || opt == 29 || opt == 23 || opt == 62 || opt == 26 || opt == 16 || opt == 17 || opt == 18 || opt == 49 || opt == 78;
     if (known && ulen < 4) return -EINVAL;
     NetIf i;
     switch (opt) {
@@ -420,6 +478,10 @@ static long option6(Sock *s, uint64_t opt, uint64_t uval, uint64_t ulen) /* sets
         if (v && !net_if(v, &i)) return -ENODEV;
         s->wide = v;
         break;
+    case 19: s->quiet = !v; break; /* MULTICAST_LOOP */
+    case 29: s->strict = !v; break; /* MULTICAST_ALL */
+    case 23: s->uncut = v == 2 || v == 3; break; /* MTU_DISCOVER: DO, PROBE */
+    case 62: s->uncut = v; break; /* DONTFRAG */
     case 49: s->says_where6 = v; break; /* RECVPKTINFO */
     case 78: s->early = v; break; /* FREEBIND */
     }
@@ -533,6 +595,10 @@ bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
         }
         if (a[1] == 1 && a[2] == 62 && a[4] >= 4 && !(*r = copy_in(&v, a[3], 4) ? -EFAULT : 0)) s->card = v; /* BINDTOIFINDEX */
         if (a[1] == 0 && (a[2] == 2 || a[2] == 33) && a[4] && !(*r = copy_in(&v, a[3], MIN(a[4], 4)) ? -EFAULT : v < -1 || v > 255 || (!v && a[2] == 2) ? -EINVAL : 0)) *(a[2] == 2 ? &s->ttl : &s->ttl_wide) = (uint8_t)(v < 0 ? a[2] == 2 ? 64 : 1 : v); /* IP_TTL, IP_MULTICAST_TTL */
+        if (a[1] == 0 && (a[2] == 32 || a[2] == 35 || a[2] == 36)) v = s->wide ? s->wide : s->card, *r = group4(&s->joined, a[2], a[3], a[4], a[2] == 32 ? &s->wide : &v); /* IP_MULTICAST_IF, ADD_, DROP_MEMBERSHIP */
+        if (a[1] == 0 && (a[2] == 42 || a[2] == 45)) *r = group_any(&s->joined, a[2] == 42, AF_INET, a[3], a[4], s->wide ? s->wide : s->card);
+        if (a[1] == 0 && (a[2] == 37 || a[2] == 38 || a[2] == 39 || a[2] == 40)) *r = -ENOPROTOOPT; /* (from some and not from others: not here) */
+        if (a[1] == 0 && (a[2] == 34 || a[2] == 49 || a[2] == 10) && a[4] && !(*r = copy_in(&v, a[3], MIN(a[4], 4)) ? -EFAULT : 0)) *(a[2] == 34 ? &s->quiet : a[2] == 49 ? &s->strict : &s->uncut) = a[2] == 10 ? v == 2 || v == 3 : !v; /* IP_MULTICAST_LOOP, IP_MULTICAST_ALL, IP_MTU_DISCOVER */
         if (a[1] == 41) *r = s->six ? option6(s, a[2], a[3], a[4]) : -ENOPROTOOPT;
         if (a[1] == 0 && a[2] == 8 && !tcp && a[4] >= 4 && !(*r = copy_in(&v, a[3], 4) ? -EFAULT : 0)) s->says_where = v; /* IP_PKTINFO */
         break;
@@ -545,11 +611,14 @@ bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
         if (a[1] == 1 && a[2] == 39) v = family(s);
         if (a[1] == 0 && a[2] == 2) v = s->ttl;
         if (a[1] == 0 && a[2] == 33) v = s->ttl_wide;
+        if (a[1] == 0 && a[2] == 32) v = s->wide ? (int)swap32(net_card_ip4(s->wide)) : 0;
+        if (a[1] == 0 && a[2] == 34) v = !s->quiet;
+        if (a[1] == 0 && a[2] == 49) v = !s->strict;
         if (a[1] == 41 && !s->six) {
             *r = -ENOPROTOOPT;
             break;
         }
-        if (a[1] == 41) v = a[2] == 26 ? s->only : a[2] == 16 ? s->ttl : a[2] == 18 ? s->ttl_wide : a[2] == 17 ? s->wide : a[2] == 19 ? 1 : a[2] == 49 ? s->says_where6 : a[2] == 78 ? s->early : 0;
+        if (a[1] == 41) v = a[2] == 26 ? s->only : a[2] == 16 ? s->ttl : a[2] == 18 ? s->ttl_wide : a[2] == 17 ? s->wide : a[2] == 19 ? !s->quiet : a[2] == 29 ? !s->strict : a[2] == 62 ? s->uncut : a[2] == 49 ? s->says_where6 : a[2] == 78 ? s->early : 0;
         if (a[1] == 0 && a[2] == 15) v = s->early;
         if ((a[1] == 0 && a[2] == 14) || (a[1] == 41 && a[2] == 24)) { /* IP_MTU, on the way to its other end */
             if (tcp) tcp_names(s->tcp, &lip, &lport, &rip, &rport);

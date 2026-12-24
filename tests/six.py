@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """six.py BUILD_DIR: IPv6 on a wire. Micros in QEMU with tests/glibc/six.c as its first program, and here the rest of the network, made
 of frames alone (the machine that runs this needs no IPv6): a router that says what the network is called and whom to ask for names, a machine beside
-it, 2001:db8:6::2, and one far away, 2001:db8:ffff::1, on the way to which nothing longer than 1300 bytes goes.
+it, 2001:db8:6::2, and two far away, 2001:db8:ffff::1 and ::2, on the way to which nothing longer than 1300 bytes goes.
+  7781 (UDP)  sends back what comes, turned round, in pieces that come in any order, one of them twice; and before that a datagram whose pieces contradict each other
   7777 (TCP)  sends back what comes, every byte turned round; any other port refuses
   7778 (UDP)  answers "polo"; 7779: nobody is there; 7780: sends "group" to ff02::1:7 port 5007
 Three times: over QEMU's plain wire; over a TAP device, where segments go uncut, with their checksums still to be made, each way (root; left
@@ -10,6 +11,7 @@ Every checksum that comes is looked at, and at the end whether the guest asked b
 import fcntl
 import multiprocessing
 import os
+import random
 import select
 import shutil
 import socket
@@ -23,7 +25,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 build = os.path.abspath(sys.argv[1])
 A = lambda t: socket.inet_pton(socket.AF_INET6, t)
 MAC, GUEST = bytes.fromhex("020000000001"), bytes.fromhex("02006d656d75")
-ROUTER, NEAR, FAR, ALL = A("fe80::1"), A("2001:db8:6::2"), A("2001:db8:ffff::1"), A("ff02::1")
+ROUTER, NEAR, FAR, FARTHER, ALL = A("fe80::1"), A("2001:db8:6::2"), A("2001:db8:ffff::1"), A("2001:db8:ffff::2"), A("ff02::1")
 HOST = bytes([GUEST[0] ^ 2]) + GUEST[1:3] + b"\xff\xfe" + GUEST[3:]
 LINK, GLOBAL = A("fe80::")[:8] + HOST, A("2001:db8:6::")[:8] + HOST
 NARROW = 1300
@@ -191,7 +193,7 @@ TURNED = bytes(i ^ 0x5A for i in range(256))
 class Net:
     def __init__(self, wire, taken):
         self.wire, self.taken, self.streams, self.seen, self.bad, self.used = wire, taken, {}, set(), [], {}
-        self.last = 0
+        self.last, self.parts = 1, {}
         self.uncut = 0
 
     def ip(self, src, dst, proto, m, hops=64, cut=0):
@@ -210,6 +212,20 @@ class Net:
     def udp(self, src, dst, sport, dport, data):
         self.ip(src, dst, 17, summed(src, dst, 17, struct.pack(">HHHH", sport, dport, 8 + len(data), 0) + data, 6))
 
+    def udp_parts(self, src, dst, sport, dport, data):
+        m = summed(src, dst, 17, struct.pack(">HHHH", sport, dport, 8 + len(data), 0) + data, 6)
+        size = 1232 if src == FARTHER else 1448
+        for ident, bad in ((self.last, True), (self.last + 1, False)):
+            parts = [struct.pack(">BBHI", 17, 0, i | (i + size < len(m)), ident) + m[i : i + size] for i in range(0, len(m), size)]
+            if bad:  # what comes last says something else about a part of the first, and nothing is to come of it
+                parts = parts[:-1] + [struct.pack(">BBHI", 17, 0, 8 | 1, ident) + bytes(16)] + parts[-1:]
+            else:
+                random.shuffle(parts)
+                parts.insert(1, parts[0])
+            for p in parts:
+                self.ip(src, dst, 44, p)
+        self.last += 2
+
     def came(self, head, f):
         if f[12:14] != b"\x86\xdd" or f[6:12] != GUEST:
             return
@@ -220,6 +236,20 @@ class Net:
         routed = 0
         if proto == 0:
             proto, m, routed = m[0], m[8 * m[1] + 8 :], m[2:4] == b"\x05\x02"
+        if proto == 44:  # a piece of a datagram
+            self.seen.add("pieces")
+            if dst == FARTHER and len(m) + 40 > NARROW:
+                self.seen.add("narrow for pieces")
+                return self.icmp(A("2001:db8:6::1"), src, struct.pack(">BBHI", 2, 0, 0, NARROW) + (f[14:54] + m)[: 1280 - 48])
+            proto, at, ident = struct.unpack_from(">BxHI", m)
+            w = self.parts.setdefault((src, dst, ident), {})
+            w[at & ~7] = m[8:]
+            if not at & 1:
+                w["all"] = (at & ~7) + len(m) - 8
+            if sum(len(d) for k, d in w.items() if k != "all") != w.get("all"):
+                return
+            del w["all"], self.parts[src, dst, ident]
+            m = b"".join(w[k] for k in sorted(w))
         cut = head[3] if head and head[1] else 0
         if head and head[0] & 1:  # its checksum is still to be made
             if (head[4], head[5]) != (54, 16) or fold(pseudo(src, dst, proto, len(m))) != struct.unpack_from(">H", m, 16)[0]:
@@ -242,6 +272,8 @@ class Net:
             sport, dport = struct.unpack_from(">HH", m)
             if dport == 7778:
                 self.udp(dst, src, 7778, sport, b"polo")
+            elif dport == 7781:
+                self.udp_parts(dst, src, 7781, sport, bytes(m[8:]).translate(TURNED))
             elif dport == 7780:
                 self.udp(NEAR, A("ff02::1:7"), 7780, 5007, b"group")
                 self.icmp(NEAR, src, struct.pack(">BBHHH", 128, 0, 0, 7, 7) + b"are you there", 64)
@@ -333,7 +365,7 @@ def boot(name, kind, taken, words):
         for w in ("six: wire ok", "six: ok"):
             if w not in said:
                 bad.append(f"no '{w}'")
-        for w in ("narrow", "router asked for", "answers", "refuses", ("in", A("ff02::1:7")), ("out", A("ff02::1:7")), ("in", A("ff02::1:ff00:0")[:13] + HOST[5:])):
+        for w in ("narrow", "pieces", "narrow for pieces", "router asked for", "answers", "refuses", ("in", A("ff02::1:7")), ("out", A("ff02::1:7")), ("in", A("ff02::1:ff00:0")[:13] + HOST[5:])):
             if w not in net.seen:
                 bad.append(f"it was not seen: {w}")
         for a in (LINK, GLOBAL):

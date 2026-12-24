@@ -225,6 +225,22 @@ static void wire(void)
     to.sin6_port = htons(7779); /* nobody there, says ICMP */
     CHECK(!connect(u, SA(to)) && send(u, "x", 1, 0) == 1 && poll(&(struct pollfd){u, POLLIN, 0}, 1, 3000) == 1 && recv(u, b, 1, 0) < 0 && errno == ECONNREFUSED);
 
+    /* datagrams that go in pieces, there and back; on the way beyond the router in smaller ones, once it has said so */
+    static unsigned char big[20000], back[sizeof big + 1];
+    for (size_t i = 0; i < sizeof big; i++) big[i] = (unsigned char)(i * 7 + (i >> 8));
+    for (int far = 0; far < 2; far++) {
+        struct sockaddr_in6 peer = at(far ? "2001:db8:ffff::2" : "2001:db8:6::2", 7781, 0);
+        static const int sizes[] = {1453, 3000, 20000};
+        for (int k = 0; k < 3; k++) {
+            int p = sock(AF_INET6, SOCK_DGRAM), n = sizes[k], tries = 0;
+            do CHECK(sendto(p, big, (size_t)n, 0, SA(peer)) == n);
+            while (poll(&(struct pollfd){p, POLLIN, 0}, 1, 1000) != 1 && ++tries < 5);
+            CHECK(recv(p, back, sizeof back, 0) == n);
+            for (int i = 0; i < n; i++) CHECK(back[i] == (big[i] ^ 0x5a));
+            CHECK(poll(&(struct pollfd){p, POLLIN, 0}, 1, 50) == 0 && !close(p));
+        }
+    }
+
     /* a group: nothing before it is joined; the peer sends to it what it is asked to */
     int g = sock(AF_INET6, SOCK_DGRAM), g2 = sock(AF_INET6, SOCK_DGRAM);
     struct sockaddr_in6 any = at("::", 5007, 0), group = at("ff02::1:7", 5007, card), ask = at("2001:db8:6::2", 7780, 0);
