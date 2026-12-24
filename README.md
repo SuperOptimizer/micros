@@ -144,8 +144,8 @@ real machine" is how to try, and what it will and will not do to the machine.
   (`MS_BIND`, with what is mounted below it or not), one moved, read-only or without devices, programs or setuid; what is mounted at one place showing up at others
   (shared, slave, private), `umount` of what is still in use (`MNT_DETACH`), `pivot_root`. A process may have mounts of its own (`unshare`, `clone` and `setns` with
   `CLONE_NEWNS`). `root=nvme0n1p2`, or `root=LABEL=name`, on the command line makes a volume `/`, and `init=` says which program on it is first.
-- **For a service manager:** control groups (`cgroup2`: what belongs together, whether any of it still runs, ending all of it; no controllers, so nothing is held to an
-  amount), `inotify`, netlink (events of devices, among programs as well; the cards, addresses and routes, to be asked for, set and heard about; which sockets there are), what the kernel has said
+- **For a service manager:** control groups (`cgroup2`: what belongs together, whether any of it still runs, ending all of it; and how much it may have, of memory, of threads, of a
+  processor's time: `memory.max`, `pids.max`, `cpu.max` and what goes with them. `cpu.weight` is the length of its threads' turns, not a share for all of them together; what files on disks have in the cache is on nobody's account), `inotify`, netlink (events of devices, among programs as well; the cards, addresses and routes, to be asked for, set and heard about; which sockets there are), what the kernel has said
   (`/dev/kmsg`, `/proc/kmsg`, `syslog`), timers that say when the clock is set.
 - **Files in memory:** a tree filled from the initrd (a tar archive inside the loader, read in place until a file is
   written): directories, symbolic and hard links, rename, truncate, stat, the `*at` calls; descriptors with dup, fcntl

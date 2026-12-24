@@ -180,6 +180,7 @@ void irq_free(int vec);              /* its handler runs nowhere any more, on re
 #define ORDER_1G  18
 #define MAX_ORDER ORDER_1G
 void pmm_init(void);
+uint64_t page_alloc_for(unsigned order, bool file); /* the same, on the account of the running process's control group, if that has one: 0 as well if that may have no more; file: one in memory */
 uint64_t page_alloc(unsigned order); /* a physical address, or 0; not zeroed */
 uint64_t page_zalloc(unsigned order);
 void page_free(uint64_t pa, unsigned order);
@@ -396,6 +397,9 @@ struct Thread {
     bool in_kernel;               /* for a system call: whose time it is */
     int tid;
     int nice; /* -20 to 19: how long its turns are */
+    uint32_t share; /* its control group's part in that, in 1024ths; 0: all of it (proc->sig) */
+    uint32_t cap;   /* so many ns of its time at once until its group's account is looked at (cgroup.c); 0: that has no bounds */
+    bool tight, squeezed; /* its group may have no more memory: it was refused some; it has more than it should */
     bool bound; /* only to run on these processors (cpu->lock): */
     uint64_t may[MAX_CPUS / 64];
     atomic_uint attention; /* ATT_ bits: something to see to before it goes back to its program, or sleeps on */
@@ -419,6 +423,7 @@ struct Thread {
 };
 #define ATT_SIG  1u /* a signal it does not block is pending */
 #define ATT_STOP 4u /* its process is to stand still (SIGSTOP) */
+#define ATT_CPU  8u /* its control group has used up its time for now */
 #define ATT_KILL 2u /* its process is ending, or another thread's exec is taking it over */
 enum { WOKEN, TIMEDOUT, INTERRUPTED }; /* how a sleep ended */
 typedef struct {
@@ -1050,7 +1055,8 @@ struct Proc {
     Space *space;
     Files *files;
     View *ns; /* (sig, tree) */
-    Cgroup *cg; /* (cgroup.c's lock) null once it has ended */
+    Cgroup *_Atomic cg; /* (cgroup.c's lock) null once it has ended */
+    uint64_t billed[2]; /* (the same) of its time, what its group has been told of */
     Place cwd, root; /* (sig, tree) the directory it is in, and what "/" is for it */
     char *exe; /* (sig) the path of its program (/proc/self/exe), or null */
     uint64_t born; /* when it was made (now_ns) */
@@ -1148,6 +1154,7 @@ typedef struct { /* what /proc tells of one, or of its thread `tid` */
     uint32_t umask, cpu;
     uint64_t born, spent[2], kids[2], blocked, mine, pending, ignored, caught; /* signals; mine: sent to the thread */
     uint32_t loginuid;
+    uint64_t may[MAX_CPUS / 64]; /* the processors it may run on */
 } ProcInfo;
 bool proc_info(int pid, int tid /* 0: the process */, const PidNs *ns, ProcInfo *i); /* false: it is no more */
 enum { PART_SPACE, PART_CGROUP, PART_EXE /* a copy, to be freed */ };
@@ -1184,6 +1191,14 @@ Cgroup *cgroup_named(Proc *p, uint64_t fd, long *err);
 Cgroup *cgroup_of(Proc *p); /* with a reference */
 void cgroup_join(Proc *p, Cgroup *g /* or null: the first */);
 void cgroup_leave(Proc *p);
+bool cgroup_tasks(Cgroup *g, int by, bool force); /* so many threads more or fewer in it; false: it may have no more */
+void cgroup_settle(Proc *p); /* (sig) its threads run as its group is allowed to */
+void cgroup_spend(Thread *t, uint64_t ns); /* interrupts off: a thread with a `cap` has run for so long */
+void cgroup_rest(Thread *t); /* the running thread: until there is time for its group again, or it is wanted for something else */
+uint32_t cgroup_charge(uint32_t pages, bool file); /* an account's number, 0: nobody's; ~0: it may have no more */
+void cgroup_uncharge(uint32_t account, uint32_t pages);
+bool cgroup_tight(void); /* a thread was refused memory: somebody of its group ends for that. True: it may try again; false: it is itself the one */
+void cgroup_squeeze(void); /* a thread about to return to its program, whose group has more than it should: it waits */
 bool cgroup_has(Proc *p, const Cgroup *g, bool deep); /* is it in that, or, deep, in one below? */
 Place proc_cwd(Proc *p);      /* its working directory, with references */
 bool proc_place(int pid, bool root, Place *at); /* or another's, or its root */

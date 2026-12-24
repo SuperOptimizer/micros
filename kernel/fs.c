@@ -498,7 +498,12 @@ static long grow(Node *n, uint64_t npages) /* room in the page list */
     n->pages = a, n->npages = cap;
     return 0;
 }
-static uint64_t fresh_page(void) { return pmm_free_bytes() < RESERVE ? 0 : page_zalloc(0); }
+static uint64_t fresh_page(void)
+{
+    uint64_t pa = pmm_free_bytes() < RESERVE ? 0 : page_alloc_for(0, true);
+    if (pa) memset(P2V(pa), 0, PAGE);
+    return pa;
+}
 static long own(Node *n) /* the initrd's contents become pages of the file's own */
 {
     if (!n->ro) return 0;

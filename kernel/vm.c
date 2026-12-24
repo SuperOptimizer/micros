@@ -545,7 +545,7 @@ static int keep(uint64_t *r, uint64_t va, uint64_t n)
             while (n < MOST && !(end & (2 * n * PAGE - 1)) && there(r, end + (n - 1) * PAGE)) n *= 2, at = end - n * PAGE;
     }
     for (; n && !pa; n /= 2) /* as much of that as there is in one piece */
-        if (pmm_free_bytes() >= RESERVE + n * PAGE && (pa = page_alloc((unsigned)__builtin_ctzll(n)))) break;
+        if (pmm_free_bytes() >= RESERVE + n * PAGE && (pa = page_alloc_for((unsigned)__builtin_ctzll(n), false))) break;
     spin_unlock(&lock, f);
     if (!pa) return -1;
     at = DOWN(va, n * PAGE);
@@ -612,7 +612,7 @@ static int own(uint64_t root, uint64_t va, bool wait)
     if (n == 1)
         for (unsigned end = me + 1; n < MOST && !(end & (2 * n - 1)) && end + n <= MOST && OWNED(t[end + n - 1]);) n *= 2, lo = end - (unsigned)n;
     for (; n && !pa; n /= 2)
-        if (pmm_free_bytes() >= RESERVE + n * PAGE && (pa = page_alloc((unsigned)__builtin_ctzll(n)))) break;
+        if (pmm_free_bytes() >= RESERVE + n * PAGE && (pa = page_alloc_for((unsigned)__builtin_ctzll(n), false))) break;
     lo = me & ~((unsigned)n - 1);
     for (unsigned i = 0; pa && i < n; i++) { /* held, so that they stay what they are while they are copied */
         src[i] = FORKED(t[lo + i]) ? t[lo + i] & PTE_ADDR : 0;
@@ -798,7 +798,7 @@ int uvm_alloc(uint64_t root, uint64_t va, uint64_t len, uint64_t flags)
             ret = -1;
             break;
         }
-        if (!(va & (2 * MiB - 1)) && end - va >= 2 * MiB && (e = entry(r, va, 1, true)) && !(*e & PTE_P) && (pa = page_alloc(ORDER_2M))) {
+        if (!(va & (2 * MiB - 1)) && end - va >= 2 * MiB && (e = entry(r, va, 1, true)) && !(*e & PTE_P) && (pa = page_alloc_for(ORDER_2M, false))) {
             spin_unlock(&lock, f); /* zeroing 2 MiB is long enough to let interrupts in */
             memset(P2V(pa), 0, 2 * MiB);
             f = spin_lock(&lock);
@@ -806,10 +806,11 @@ int uvm_alloc(uint64_t root, uint64_t va, uint64_t len, uint64_t flags)
             va += 2 * MiB;
             continue;
         }
-        if (!(e = entry(r, va, 0, true)) || !(pa = page_zalloc(0))) {
+        if (!(e = entry(r, va, 0, true)) || !(pa = page_alloc_for(0, false))) {
             ret = -1;
             break;
         }
+        memset(P2V(pa), 0, PAGE);
         *e = pa | flags | PTE_P;
         va += PAGE;
     }
@@ -891,7 +892,7 @@ static int uvm_each(uint64_t root, uint64_t va, uint64_t len, int op, uint64_t f
         if (op == PROTECT && (*e & PTE_FILE))
             *e = (*e & (PTE_ADDR | KIND)) | (flags & ~PTE_W) | (flags & PTE_W ? *e & PTE_W ? PTE_W : PTE_COW : 0) | PTE_P;
         else if (op == PROTECT && (flags & PTE_W) && (*e & PTE_SHARED)) {
-            uint64_t old = *e & PTE_ADDR & ~(SIZE(level) - 1), pa = pmm_free_bytes() < RESERVE ? 0 : page_alloc(9 * (unsigned)level);
+            uint64_t old = *e & PTE_ADDR & ~(SIZE(level) - 1), pa = pmm_free_bytes() < RESERVE ? 0 : page_alloc_for(9 * (unsigned)level, false);
             if (!pa && level == 1 && split(e, 1)) continue; /* in small ones, then */
             if (!pa) {
                 ret = -1, va += SIZE(level);

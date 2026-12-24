@@ -234,6 +234,7 @@ long inotify_unwatch(File *f, int wd);
 
 /* cgroup.c */
 void cgroup_init(void);
+void cgroup_start(void); /* threads are there */
 long cgroup_mkdir(Node *dir, const char *name, uint32_t mode);
 long cgroup_rmdir(Node *n);
 
@@ -255,6 +256,9 @@ Node *ns_node(Ns *s);
 const char *ns_kind(int kind);
 long ns_ioctl(File *f, uint64_t cmd, uint64_t arg);
 void cgroup_text(Text *x, const Node *n);
+void procs_each(const Cgroup *g, void (*fn)(Proc *p, void *arg), void *arg);
+void proc_spent(Proc *p, uint64_t t[2]);
+int proc_heaviest(const Cgroup *g, uint64_t all);
 void cgroup_path(Text *x, int pid);
 long cgroup_write(const Node *n, const char *t);
 void mounts_text(Text *x, View *ns, Place root, bool info); /* what is mounted where: as in mounts, or as in mountinfo */
@@ -339,7 +343,7 @@ enum { /* Node.made */
     NET_TCP, NET_UDP, NET_UNIX, NET_DEV, NET_ROUTE, NET_ARP, NET_SOCKSTAT, NET_TCP6, NET_UDP6, NET_ADDR6, NET_ROUTE6, /* netstat.c */
     NET_KNOB6 /* `rdev`: the card and which */,
     SYS_TEXT /* `link` */, SYS_UEVENT, SYS_NET, SYS_SEQNUM, SYS_VT, SYS_PCI, /* sysdev.c */
-    CG_DIR, CG_PROCS, CG_THREADS, CG_CONTROLLERS, CG_CONTROL, CG_STAT, CG_MAX, CG_EVENTS, CG_TYPE, CG_KILL, /* cgroup.c */
+    CG_DIR, CG_PROCS, CG_THREADS, CG_CONTROLLERS, CG_CONTROL, CG_STAT, CG_MAX, CG_EVENTS, CG_TYPE, CG_KNOB /* a controller's; rdev: which */, CG_KILL, /* cgroup.c */
     PROC_TOP, PROC_PID, PID_FDS, PID_FDINFOS, PID_TASKS, PID_TASK, /* directories */
 };
 char *proc_text(const Node *n, const PidNs *ns /* the one its /proc is of, or null: the first */, size_t *len);

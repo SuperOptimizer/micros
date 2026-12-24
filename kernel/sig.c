@@ -266,6 +266,7 @@ void sig_deliver(Frame *f, long nr)
         irq_off(); /* from the last look until the thread is back in its program, where an interrupt brings it here again */
         if (!atomic_load(&t->attention)) break;
         irq_on();
+        if (atomic_fetch_and(&t->attention, ~ATT_CPU) & ATT_CPU) cgroup_rest(t);
         uint64_t fl = spin_lock(&p->sig);
         if (p->exiting && p->survivor != t) {
             spin_unlock(&p->sig, fl);

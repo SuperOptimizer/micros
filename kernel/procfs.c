@@ -243,7 +243,19 @@ static void pid_status(Text *x, const ProcInfo *i)
     if (i->state != 'Z') say(x, "VmPeak:\t%8lu kB\nVmSize:\t%8lu kB\nVmLck:\t%8u kB\nVmHWM:\t%8lu kB\nVmRSS:\t%8lu kB\nVmSwap:\t%8u kB\n", all, all, 0, there, there, 0);
     say(x, "Threads:\t%d\nSigQ:\t0/0\nSigPnd:\t%016lx\nShdPnd:\t%016lx\nSigBlk:\t%016lx\nSigIgn:\t%016lx\nSigCgt:\t%016lx\n", i->nthreads, i->mine, i->pending, i->blocked, i->ignored, i->caught);
     say(x, "CapInh:\t%016lx\nCapPrm:\t%016lx\nCapEff:\t%016lx\nCapBnd:\t%016lx\nCapAmb:\t%016lx\n", c.inh, c.perm, c.eff, c.bound, c.amb);
-    say(x, "NoNewPrivs:\t%d\nSeccomp:\t%d\nSeccomp_filters:\t%d\nCpus_allowed:\t%lx\nCpus_allowed_list:\t0-%d\n", c.no_new, i->rules ? 2 : 0, i->rules, ncpu < 64 ? (1ul << ncpu) - 1 : ~0ul, ncpu - 1);
+    say(x, "NoNewPrivs:\t%d\nSeccomp:\t%d\nSeccomp_filters:\t%d\n", c.no_new, i->rules ? 2 : 0, i->rules);
+    say(x, "Cpus_allowed:\t");
+    for (int k = (ncpu - 1) / 32; k >= 0; k--) say(x, k ? "%08x," : "%08x\n", (uint32_t)(i->may[k / 2] >> k % 2 * 32));
+    say(x, "Cpus_allowed_list:\t");
+    bool any = false;
+#define MAY(c) ((c) < ncpu && (i->may[(c) / 64] >> (c) % 64 & 1))
+    for (int a = 0, b; a < ncpu; a = b + 1) {
+        for (b = a; MAY(b + 1) && MAY(a); b++) {}
+        if (!MAY(a)) continue;
+        say(x, a == b ? "%s%d" : "%s%d-%d", any ? "," : "", a, b), any = true;
+    }
+#undef MAY
+    say(x, "\n");
     cred_put(&c);
 }
 static void limits(Text *x, int pid)
@@ -510,7 +522,7 @@ Node *proc_files_init(Node *(*make)(Node *dir, const char *name, uint32_t mode),
     } files[] = {{"cpuinfo", PROC_CPUINFO}, {"meminfo", PROC_MEMINFO}, {"partitions", PROC_PARTITIONS}, {"stat", PROC_STAT}, {"vmstat", PROC_VMSTAT}, {"uptime", PROC_UPTIME}, {"loadavg", PROC_LOADAVG}};
     static const struct {
         const char *dir, *name, *text;
-    } fixed[] = {{nullptr, "version", "Linux version 6.6.0-micros (micros) #1 SMP\n"}, {nullptr, "filesystems", "nodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\tsysfs\nnodev\tcgroup2\n\tmfs\n\text4\n"},
+    } fixed[] = {{nullptr, "cgroups", "#subsys_name\thierarchy\tnum_cgroups\tenabled\ncpu\t0\t1\t1\nmemory\t0\t1\t1\npids\t0\t1\t1\n"}, {nullptr, "version", "Linux version 6.6.0-micros (micros) #1 SMP\n"}, {nullptr, "filesystems", "nodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\tsysfs\nnodev\tcgroup2\n\tmfs\n\text4\n"},
                  {"kernel", "ostype", "Linux\n"}, {"kernel", "osrelease", "6.6.0-micros\n"}, {"kernel", "version", "micros\n"}, {"kernel", "ngroups_max", "65536\n"},
                  {"kernel", "cap_last_cap", "40\n"}, {"kernel", "overflowuid", "65534\n"}, {"kernel", "overflowgid", "65534\n"}, {"kernel", "threads-max", "65536\n"}, {"vm", "overcommit_memory", "0\n"},
                  {"fs", "file-max", "9223372036854775807\n"}, {"fs", "nr_open", "65536\n"}, {"fs", "pipe-max-size", "65536\n"}, {"net/unix", "max_dgram_qlen", "512\n"}, {"net/core", "somaxconn", "4096\n"}};

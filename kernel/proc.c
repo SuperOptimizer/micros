@@ -225,7 +225,7 @@ static void reaper(void *)
         spin_unlock(&p->sig, f);
     }
 }
-void proc_init(void) { thread_spawn(reaper, nullptr, "reaper", 0); }
+void proc_init(void) { thread_spawn(reaper, nullptr, "reaper", 0), cgroup_start(); }
 
 void proc_kill_threads(Proc *p, Thread *survivor, int status)
 {
@@ -258,6 +258,7 @@ void thread_die(int status)
     while (*pp != t) pp = &(*pp)->pnext;
     *pp = t->pnext;
     bool last = !--p->nthreads;
+    cgroup_tasks(p->cg, -1, true);
     thread_charge(t, now_ns());
     if (!last) p->spent[0] += t->spent[0], p->spent[1] += t->spent[1];
     wq_wake(&p->thread_wait, ALL);
@@ -282,9 +283,9 @@ void thread_die(int status)
     thread_leave_user();
     space_put(p->space), files_put(p->files), place_put(p->cwd), place_put(p->root), ns_put((Ns *)p->ns), kfree(p->exe);
     nses_put(t->nses), t->nses = nullptr;
-    cgroup_leave(p);
     thread_charge(t, now_ns()); /* giving everything back was its work too */
     p->spent[0] += t->spent[0], p->spent[1] += t->spent[1];
+    cgroup_leave(p);
     f = spin_lock(&procs);
     PidNs *ns = p->pids;
     if (ns->first == p) { /* the first of a namespace: nobody in it outlives it */
@@ -478,6 +479,7 @@ bool proc_info(int pid, int tid, const PidNs *ns, ProcInfo *i)
             if (tid && t->tid != tid) continue;
             thread_times(t, i->spent);
             if (i->state != 'R') i->state = thread_waits(t) ? 'S' : 'R';
+            thread_may(t, i->may);
             i->rules = (int)rules_count(t->rules), i->nice = t->nice, i->cpu = atomic_load(&t->cpu)->id, i->blocked = t->sigmask, i->mine = t->sigpending;
             if (tid) memcpy(i->name, t->name, sizeof i->name), i->tid = t->nr[l], nr = t->nr;
         }
@@ -607,6 +609,56 @@ size_t procs_in(const Cgroup *g, int *v, size_t cap, bool threads)
     }
     spin_unlock(&procs, f);
     return n;
+}
+void procs_each(const Cgroup *g, void (*fn)(Proc *p, void *arg), void *arg) /* all in it and below, each with its lock held */
+{
+    uint64_t f = spin_lock(&procs);
+    for (Proc *p = all; p; p = p->next) {
+        if (!cgroup_has(p, g, true)) continue;
+        spin_acquire(&p->sig);
+        fn(p, arg);
+        spin_release(&p->sig);
+    }
+    spin_unlock(&procs, f);
+}
+void proc_spent(Proc *p, uint64_t t[2]) /* (sig) */
+{
+    t[0] = p->spent[0], t[1] = p->spent[1];
+    for (Thread *o = p->threads; o; o = o->pnext) thread_times(o, t);
+}
+/* Whose end gives most memory back, of those in g: by what it has of `all` pages in thousandths, and what it was said to be worth (oom_score_adj). 0: nobody's */
+int proc_heaviest(const Cgroup *g, uint64_t all_pages)
+{
+    size_t n = 0, cap = 0;
+    int *v = nullptr, who = 0;
+    long most = -1;
+    do {
+        kfree(v);
+        if (!(v = kmalloc((cap = n + 16) * sizeof *v))) return 0;
+        n = 0;
+        uint64_t f = spin_lock(&procs);
+        for (Proc *p = all; p; p = p->next)
+            if (!p->exited && p->nthreads && !p->exiting && p->adj > -1000 && cgroup_has(p, g, true) && n++ < cap) v[n - 1] = p->pid;
+        spin_unlock(&procs, f);
+    } while (n > cap);
+    for (size_t i = 0; i < n; i++) {
+        uint64_t there = 0, f = spin_lock(&procs);
+        Proc *p = of(v[i]);
+        const int adj = p ? p->adj : 0;
+        spin_unlock(&procs, f);
+        Space *s = proc_part(v[i], PART_SPACE);
+        if (!s) continue;
+        for (uint64_t va = 0; (va = uvm_next(s->root, va, USER_END, true)) < USER_END;) {
+            UvmRun r = uvm_run(s->root, va);
+            if (!(r.flags & PTE_FILE)) there += r.there;
+            va = r.end;
+        }
+        space_put(s);
+        long worth = (long)(there * 1000 / MAX(all_pages, 1ul)) + adj;
+        if (worth >= most) most = worth, who = v[i];
+    }
+    kfree(v);
+    return who;
 }
 void procs_kill(const Cgroup *g)
 {
@@ -932,6 +984,10 @@ bool proc_trap(Frame *f)
         if ((!(f->err & 1) || (f->err & 0xb) == 3) && addr < USER_END && ((f->cs & 3) || copying)) { /* nothing there, or not to be written to: is something promised, or a fork's? */
             if (f->rflags & 0x200) irq_on(); /* (off if the kernel copies with a lock held) */
             there = touch(s, addr, f->err & 2 ? PTE_W : 0, f->err & 16);
+            Thread *t = me();
+            while (there == -1 && t->tight && (f->rflags & 0x200) && cgroup_tight()) there = touch(s, addr, f->err & 2 ? PTE_W : 0, f->err & 16);
+            t->tight = false;
+            if (t->squeezed && (f->cs & 3)) cgroup_squeeze();
             irq_off();
             if (there > 0) return true;
             if (there == -1 && (f->rflags & 0x200)) { /* (a copy with a lock held just fails) */
@@ -1122,7 +1178,7 @@ Proc *proc_spawn(const char *path, const char *const argv[], int cpu)
         return nullptr;
     }
     t->tid = p->pid, memcpy(t->nr, p->nr, sizeof t->nr), p->threads = t, p->nthreads = 1;
-    cgroup_join(p, nullptr), p->loginuid = ~0u;
+    cgroup_join(p, nullptr), cgroup_tasks(p->cg, 1, true), p->loginuid = ~0u;
     tty_console(p); /* what the kernel starts has the console */
     uint64_t f = spin_lock(&procs);
     list(p);
@@ -1181,8 +1237,10 @@ long proc_clone(Frame *f, const Clone *a)
         long err = c->files ? spaces_own(c, flags, &s) : -ENOMEM;
         if (!err) c->cg = flags & INTO_CGROUP ? cgroup_named(p, a->cgroup, &err) : cgroup_of(p);
         if (!err && s->kids->over) err = -ENOMEM; /* nobody is born there any more */
+        if (!err && !cgroup_tasks(c->cg, 1, false)) err = -EAGAIN;
         /* A child that borrows our memory while we sleep starts where the memory's translations already are. */
         n = !err ? user_thread(c, &start, c->name, flags & VFORK ? (int)this_cpu()->id : -1) : nullptr;
+        if (!n && !err) cgroup_tasks(c->cg, -1, true);
         if (!n) return clone_drop(c, s), err ? err : -ENOMEM;
         nses_put(n->nses), n->nses = s;
         c->pids = (PidNs *)ns_ref(&s->kids->ns), numbered(c->nr, c->pids), c->pid = c->nr[0], memcpy(n->nr, c->nr, sizeof n->nr);
@@ -1212,7 +1270,8 @@ long proc_clone(Frame *f, const Clone *a)
         if (p->stopped) atomic_fetch_or(&n->attention, ATT_STOP);
         Rules *was = n->rules;
         n->rules = rules_ref(t->rules), rules_put(was); /* (another may have given all threads more of them meanwhile) */
-        if (!dying) n->pnext = p->threads, p->threads = n, p->nthreads++;
+        if (!dying) dying = !cgroup_tasks(p->cg, 1, false); /* (or there may be no more) */
+        if (!dying) n->pnext = p->threads, p->threads = n, p->nthreads++, n->share = t->share, n->cap = t->cap;
         spin_unlock(&p->sig, fl);
         if (dying) { /* the process is ending under us: no new thread, and we are about to find out why */
             user_thread_drop(n);
@@ -1229,6 +1288,7 @@ long proc_clone(Frame *f, const Clone *a)
     else c->detached = true;
     list(c);
     if (c->pids->level && !c->pids->first && c->nr[c->pids->level] == 1) c->pids->first = c;
+    spin_acquire(&c->sig), cgroup_settle(c), spin_release(&c->sig);
     bool late = c->pids->over; /* its namespace has just ended */
     spin_unlock(&procs, fl);
     if (late) sig_send(c, 0, 9, nullptr);

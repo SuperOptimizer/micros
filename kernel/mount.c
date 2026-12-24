@@ -612,7 +612,8 @@ long mount_do(Proc *p, const char *source, Place from, Place to, const char *typ
         if (memory && s && u != &user0) s->user = (UserNs *)ns_ref(&u->ns);
         if (memory && !proc && !pts && s && opts) options(s, opts, true);
         if (s && !strcmp(s->type, "cgroup2")) part = cgroup_dir(nses()->cg->root);
-        if (!s) r = proc && !root && !can_in(p->pids->ns.user, CAP_SYS_ADMIN) ? -EPERM : memory ? -ENOMEM : -ENODEV;
+        if (s && !strcmp(s->type, "cgroup2") && !part) r = -ENOENT; /* (it has been removed) */
+        else if (!s) r = proc && !root && !can_in(p->pids->ns.user, CAP_SYS_ADMIN) ? -EPERM : memory ? -ENOMEM : -ENODEV;
         else if (!memory && (!strcmp(s->type, "devtmpfs") || !strcmp(s->type, "nsfs")) && !can(CAP_SYS_ADMIN)) r = -EPERM;
         else if (!memory && to.n == s->root) r = -EBUSY; /* it is there */
         else {

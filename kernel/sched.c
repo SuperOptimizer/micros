@@ -52,7 +52,8 @@ static uint64_t slice(const Thread *t)
     uint64_t ns = SLICE_NS;
     for (int i = t->nice; i > 0; i--) ns = ns * 4 / 5;
     for (int i = t->nice; i < 0 && ns < SLICE_MAX; i++) ns = ns * 5 / 4;
-    return MIN(ns, SLICE_MAX);
+    ns = MIN(ns, SLICE_MAX);
+    return t->share ? MAX(ns * t->share / 1024, 200000ull) : ns;
 }
 
 /* A processor that has nothing to do has to know whether there is something for it before it looks for that. */
@@ -265,6 +266,7 @@ void thread_charge(Thread *t, uint64_t now)
     atomic_store_explicit(&t->counting, n + 1, memory_order_relaxed);
     atomic_thread_fence(memory_order_release);
     if (now > since) {
+        if (t->cap) cgroup_spend(t, now - since);
         atomic_store_explicit(to, atomic_load_explicit(to, memory_order_relaxed) + now - since, memory_order_relaxed);
         atomic_store_explicit(&t->since, now, memory_order_relaxed);
     }
@@ -309,8 +311,10 @@ void sched(void)
     /* The timer: the next sleeper's wake-up, or sooner the end of this slice if another thread is waiting to run. */
     uint64_t t = c->sleepers ? c->sleepers->wake_ns : 0;
     if (c->rq_head && (!t || t > now + slice(next))) t = now + slice(next);
+    if (next->cap && next->xsave && (!t || t > now + next->cap)) t = now + next->cap;
     if (t != c->timer_ns) timer_set(c, t);
     if (next == prev) {
+        if (prev->cap && prev->xsave) thread_charge(prev, now);
         spin_release(&c->lock);
         return;
     }
