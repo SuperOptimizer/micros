@@ -96,6 +96,8 @@ real machine" is how to try, and what it will and will not do to the machine.
   wake, requeue, with times), so the C library's mutexes, condition variables, barriers, semaphores and joins work; a
   change to shared memory's mapping reaches every processor that has the address space loaded before the call
   returns; exit, exec and a fatal signal take all of a process's threads.
+- **Debuggers** (`ptrace`, `kernel/trace.c`): what `gdb` and `strace` do works, for programs with threads and children too: stops at signals, system calls (which may be changed or
+  left out), new children and programs, single steps, breakpoints, the processor's debug registers for watchpoints, all registers, memory (`/proc/PID/mem`, `process_vm_readv`).
 - **Signals:** handlers called on the program's stack or one of its own, with Linux's frame layout (registers, vector
   state, siginfo) and return through `rt_sigreturn`; masks, pending and waiting (`sigsuspend`, `sigtimedwait`); kill to
   a process, a group or one thread; SIGCHLD, SIGPIPE, faults a handler can catch; calls cut short with `EINTR` or made
@@ -423,6 +425,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/ipc.c         System V's shared memory, semaphores and messages, POSIX's queues
     kernel/nses.c        namespaces: users and what they are called in each, the machine's names, and how one gets into another
     kernel/seccomp.c     which system calls a thread may still make; bpf.c: the programs that say so, and which packets a socket gets
+    kernel/trace.c       ptrace: one process looks after another's threads
     kernel/sig.c         signals and alarms; futex.c: what the C library's locks sleep on
     kernel/fs.c          the file tree, descriptors, pipes and the file system calls; initrd.c: the archive it starts as;
                          mount.c: what is mounted where, and for whom; inotify.c: who hears of what happens to files; kmsg.c: what the kernel has said

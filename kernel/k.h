@@ -25,6 +25,7 @@
 
 typedef struct Cpu Cpu;
 typedef struct Thread Thread;
+typedef struct Trace Trace;
 typedef struct Proc Proc;
 /* what an interrupt, an exception or a system call leaves on the stack (entry.S) */
 typedef struct {
@@ -132,7 +133,7 @@ struct Cpu {
     Thread *fpu; /* whose vector and floating-point registers the processor holds: the last process thread to run here */
     _Atomic uint64_t user_root; /* the process address space in CR3 (its top-level table), or 0: whose translations may be cached here */
     atomic_bool online, call_pending;
-    bool need_resched;
+    bool need_resched, dr_on; /* dr_on: the debug registers watch something for the thread that runs */
     uint64_t gdt[7];
     Tss tss;
     /* sched.c: this processor's run queue; `lock` guards all of it and the state of every thread that lives here */
@@ -417,6 +418,17 @@ struct Thread {
     int still;         /* it has a file locked: a fault may not wait for one (share.c) */
     bool as_real;      /* access: what the real user may is asked for */
     uint32_t walk_how; /* openat2: what the way to the file may not be (fs.c, walk) */
+    /* ptrace (trace.c; procs) */
+    struct Trace *trace; /* what it is traced with */
+    bool traced;         /* somebody does (or trace is only left for it to clear away) */
+    bool stepping;       /* the trap flag it has in its program is the tracer's */
+    bool poked;          /* it is to stop, and say so */
+    uint32_t passed;     /* its process has stopped so many times when it was let go on nevertheless; 0: it was not */
+    WaitQ halt;          /* it, stopped */
+    Frame *uf;           /* its registers in its program */
+    uint64_t *dr;        /* the debug registers it is to have, 0 to 7; or null: none */
+    uint64_t due;        /* when the call is to end that it was in, if it is made again (due_nr); 0: nothing is known of that */
+    long due_nr;
     Rules *rules;  /* (its own to read; proc->sig) or null: it may make any call */
     SigInfo fault; /* what goes with the signal an instruction of its own raised */
     uint64_t alt_sp, alt_size; /* sigaltstack */
@@ -866,7 +878,7 @@ typedef struct {
 } InitrdFile;
 bool initrd_next(uint64_t *pos, InitrdFile *f); /* the file at *pos (0 at first), and *pos moved past it; false at the end */
 
-/* What Linux's system calls answer when they fail, negated. ERESTART is ours alone and never reaches a program: a call
+/* What Linux's system calls answer when they fail, negated. ERESTART, ENOHAND and EREST never reach a program, but who traces it sees them, by Linux's numbers: a call
    that a signal interrupted before it did anything, to be made again or to fail with EINTR (sig.c). */
 enum { EPERM = 1, ENOENT = 2, ESRCH = 3, EINTR = 4, EIO = 5, ENXIO = 6, E2BIG = 7, ENOEXEC = 8, EBADF = 9, ECHILD = 10, EAGAIN = 11, ENOMEM = 12,
        EACCES = 13, EFAULT = 14, ENOTBLK = 15, EBUSY = 16, EEXIST = 17, EXDEV = 18, EROFS = 30, ENODEV = 19, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ENFILE = 23,
@@ -874,7 +886,7 @@ enum { EPERM = 1, ENOENT = 2, ESRCH = 3, EINTR = 4, EIO = 5, ENXIO = 6, E2BIG = 
        ENOTEMPTY = 39, ELOOP = 40, EOVERFLOW = 75, ENOTSOCK = 88, EDESTADDRREQ = 89, EMSGSIZE = 90, EPROTOTYPE = 91, EPROTONOSUPPORT = 93, EOPNOTSUPP = 95,
        EAFNOSUPPORT = 97, ENOPROTOOPT = 92, ESOCKTNOSUPPORT = 94, ECANCELED = 125, EADDRINUSE = 98, EADDRNOTAVAIL = 99, ENETDOWN = 100, ENETUNREACH = 101, ECONNABORTED = 103, ECONNRESET = 104, ENOBUFS = 105,
        EISCONN = 106, ENOTCONN = 107, ETIMEDOUT = 110, ECONNREFUSED = 111, EHOSTUNREACH = 113, EALREADY = 114, EINPROGRESS = 115,
-       ERESTART = 512, EIDRM = 43, ENOMSG = 42 };
+       ERESTART = 512, ENOHAND = 514 /* the same, but if a handler has run it fails with EINTR whatever that one says */, EREST = 516 /* and it goes on for the time that was left */, EIDRM = 43, ENOMSG = 42 };
 
 /* fs.c: files. One tree, in memory, that starts as the initrd's contents; pipes; what each process has open. */
 typedef struct Node Node; /* a file, directory, symbolic link or device in the tree */
@@ -1000,6 +1012,7 @@ typedef struct Space_ { /* an address space and what is where in it: shared by a
     uint64_t root;      /* the top-level page table (vm.c) */
     Mutex lock;         /* what is below; held by whoever maps, unmaps or copies */
     uint64_t brk0, brk; /* the heap after the image: where it began, where it ends */
+    uint64_t aux[20][2]; /* what else its program was told there (auxv) */
     uint64_t args[3];   /* on its stack: where the arguments begin, where they end and the environment begins, and where that ends */
     Vma *vmas;          /* the ranges mmap gave out, highest first, neighbours merged */
     Vma *unforked;      /* the ranges, of all that is mapped, that a child is not to have (MADV_DONTFORK), in the same order */
@@ -1140,10 +1153,14 @@ struct Proc {
     bool stopped;  /* (sig) it stands still until SIGCONT */
     uint8_t news;  /* (procs) what its parent has not been told by wait: it has STOPPED, or CONTINUED */
     int stopsig;
+    uint32_t halts; /* (sig) how many times it has been */
+    bool killed;    /* SIGKILL has come */
+    int execing;    /* (sig) threads of it that are just starting a program: whom it may be traced by is settled then */
+    struct Trace *trace, *tracees; /* (procs) its first thread's; those that its threads trace */
     WaitQ stop_wait; /* its threads, meanwhile */
     bool heir;     /* what its descendants leave behind becomes its children (PR_SET_CHILD_SUBREAPER) */
     uint64_t lim[16][2]; /* setrlimit's, soft and hard; of them only the number of open files is held to (sig) */
-    uint32_t umask;
+    uint32_t umask, persona; /* personality's: only kept (nothing here is at random addresses anyway) */
     /* its threads and its signals: under `sig` */
     Spin sig;
     Thread *threads;
@@ -1224,6 +1241,7 @@ typedef struct { /* what /proc tells of one, or of its thread `tid` */
     int num;                                                            /* and that */
     int nr[PID_DEEP], nrs;                                              /* the thread's in all of them, from ns on */
     char state, name[16];
+    int tracer;
     uint32_t umask, cpu;
     uint64_t born, spent[2], kids[2], blocked, mine, pending, ignored, caught; /* signals; mine: sent to the thread */
     uint32_t loginuid;
@@ -1233,7 +1251,9 @@ bool proc_info(int pid, int tid /* 0: the process */, const PidNs *ns, ProcInfo 
 enum { PART_SPACE, PART_CGROUP, PART_EXE /* a copy, to be freed */ };
 void *proc_part(int pid, int which); /* with a reference; null: it is no more */
 bool proc_with(int pid, void (*fn)(Proc *p, void *arg), void *arg); /* with p->sig held and p not yet at its end; false: it is */
+void proc_spent(Proc *p, uint64_t t[2]);
 bool proc_there(int pid);
+int proc_with_tid(int tid); /* whose thread that is; or a number that no process has */
 int proc_called(const PidNs *ns, int n); /* the process that is called that there; 0: there is none */
 size_t proc_pids(const PidNs *ns, int *v, size_t cap);          /* how many there are, and the numbers there of as many of them as fit */
 size_t proc_tids(int pid, const PidNs *ns, int *v, size_t cap); /* the same for a process's threads */
@@ -1249,6 +1269,8 @@ long proc_rename(int pid, int tid, const char *name);
 long proc_prctl(Proc *p, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e);
 long proc_waitid(Proc *p, int which, long id, uint64_t uinfo, uint64_t options, uint64_t rusage);
 int pidfd_pid(File *f); /* or -1 */
+long space_write(Space *s, uint64_t va, const void *buf, uint64_t n); /* into it, even where the process itself may only read (it gets a page of its own): 0 or -EFAULT */
+long space_read_as(Space *s, uint64_t va, void *buf, uint64_t n), space_write_as(Space *s, uint64_t va, const void *buf, uint64_t n); /* the same, where it could do it itself */
 long space_read(Space *s, uint64_t va, void *buf, uint64_t n); /* what is in another's memory: 0 or -EFAULT */
 void clock_was_set(void); /* sig.c: who asked to hear of it does */
 long proc_nice(Proc *p, int which, int who, const int *set); /* getpriority, as the system call gives it (20 - nice), or setpriority */
@@ -1303,18 +1325,56 @@ bool sig_unasked(Proc *p, int sig); /* it has not said what is to happen then */
 bool sig_stops(int sig); /* it is one of those that stop a process */
 int sig_halt(Proc *p, int sig, bool orphans); /* p->sig held: such a one has come; 1: p stands still now; 0: it is dropped; -1: p has something else to do about it */
 bool sig_go(Proc *p); /* p->sig held: SIGCONT has come; true: p had been standing still */
-void sig_news(Proc *parent, Proc *child, int code, int status); /* SIGCHLD for that */
+void sig_news(Proc *parent, Proc *child, int num /* the child's, as the parent calls it */, int code, int status); /* SIGCHLD for that */
 bool sig_child(Proc *parent, Proc *child); /* SIGCHLD for a child's end; true: the parent wants no zombie of it */
 bool sig_fault_with(int sig, SigInfo with);
 bool sig_fault(int sig, int code, uint64_t addr); /* the running thread's own fault: true if a handler of its will take it */
 void sig_retarget(Proc *p);                /* p->sig held: the process's pending signals offered to its threads again */
 void sig_exec(Proc *p, Thread *t);         /* handlers do not survive an exec */
+bool cut_short(const Frame *f); /* the call that f comes back from was, by a signal, before it did anything */
 void sig_deliver(Frame *f, long nr);       /* on the way back into a program, with something needing attention; nr: the call
                                               being returned from, or -1. Returns with interrupts off. */
 long sig_syscall(Thread *t, Frame *f, uint64_t nr, const uint64_t a[6]); /* the calls about signals and alarms */
 long sig_mask_swap(Thread *t, uint64_t umask, uint64_t size); /* ppoll's and pselect's temporary mask; umask 0: none */
+void proc_halt(Proc *p, int sig); /* the caller's process stands still, for that */
 void sig_mask_back(Thread *t, bool interrupted);
 void alarm_cancel(Proc *p, bool all); /* its timers go; all: and its alarm */
+
+/* trace.c: ptrace. `procs` (proc.c) is over all of it: who is whose child, who traces whom, how each one ended */
+extern Spin procs;
+#define FLAGS_USER 0x50dd5ull /* the flags a program may set: the arithmetic ones, trap, direction, resume, alignment check */
+Thread *thread_of(int tid, Proc **p); /* procs held; null: there is none */
+void proc_announce(Proc *p);          /* procs held: its parent hears of its end; p is the parent's from here, or gone */
+void fp_sanitize(uint8_t *x);
+void sig_mask_set(Thread *t, uint64_t mask);
+void sig_info_out(int32_t v[32], int sig, const SigInfo *info); /* siginfo_t, and back */
+void sig_info_in(const int32_t v[32], int sig, SigInfo *info);
+uint64_t call_due(uint64_t until); /* when a call that waits until then is to end (sys.c) */
+long sys_ptrace(Proc *p, uint64_t req, int tid, uint64_t addr, uint64_t data);
+long sys_process_vm(int pid, uint64_t lv, uint64_t ln, uint64_t rv, uint64_t rn, uint64_t flags, bool write);
+void trace_switch(Cpu *c, Thread *next); /* the debug registers as next is to have them */
+/* the traced thread itself, on its way: */
+bool trace_enter(Frame *f, long *nr);
+void trace_leave(long *nr);
+int trace_signal(long *nr, int sig, SigInfo *info);
+void trace_look(long *nr);
+void trace_handler(void);
+bool trace_seccomp(Frame *f, uint32_t data, long *result);
+void trace_exec(void);
+bool trace_weak(const Proc *p);
+Trace *trace_room(void); /* or null */
+void trace_drop(Trace *room);
+int trace_born(Thread *n, Proc *of, uint64_t flags, uint64_t signal, Trace *room); /* procs held, and of's sig */
+void trace_made(int ev /* trace_born's; 0: the child of a vfork has let go of the memory */, const PidNs *ns, const int nr[PID_DEEP]);
+void trace_exit(int status);
+/* all these with procs held: */
+void trace_ended(Thread *t, Proc *p, int status);
+bool trace_over(Proc *p);
+int trace_wait(Proc *p, long pid, bool stay, int *status, int *code, uint64_t t[2], bool *any);
+int trace_find(const Proc *p, int num);
+bool trace_told(const Proc *c, const Proc *p);
+int trace_who(const Thread *t, const PidNs *ns, bool *stopped);
+void trace_goes(Proc *p);
 
 /* share.c: files on volumes, mapped shared. The space is locked, but for share_touch, share_file and share_place */
 enum { SHARE_BUS = -2, TOUCH_FILE = 2 /* uvm_touch's: ask share_touch */ };

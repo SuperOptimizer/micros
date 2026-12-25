@@ -10,7 +10,7 @@ void syscall_entry(void);
 
 #define IST_SIZE (16 * KiB)
 static Cpu cpu0; /* the boot processor's: needed before there is an allocator */
-alignas(16) static uint8_t ist0[3][IST_SIZE];
+alignas(16) static uint8_t ist0[4][IST_SIZE];
 
 typedef struct [[gnu::packed]] {
     uint16_t limit;
@@ -23,7 +23,7 @@ Cpu *cpu_alloc(uint32_t apic_id)
     Cpu *c = ncpu ? kzalloc(sizeof *c) : &cpu0;
     if (!c || ncpu == MAX_CPUS) return nullptr;
     c->self = c, c->id = (uint32_t)ncpu, c->apic_id = apic_id;
-    for (int i = 0; i < 3; i++) /* NMI, double fault, machine check: stacks of their own, whatever state the thread's is in */
+    for (int i = 0; i < 4; i++) /* NMI, double fault, machine check, debug: stacks of their own, whatever state the thread's is in */
         c->tss.ist[i] = (uint64_t)(ncpu ? vm_alloc_stack(IST_SIZE) : ist0[i]) + IST_SIZE;
     cpus[ncpu++] = c;
     return c;

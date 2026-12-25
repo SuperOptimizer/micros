@@ -404,11 +404,12 @@ static void test_user(void)
         CHECK(run("attrs", "all") == 0); /* attributes with names, access lists, powers of programs */
         CHECK(run("rules", "all") == 0); /* calls given up for good (seccomp) */
         CHECK(run("apart", "all") == 0); /* namespaces */
+        CHECK(run("traced", "all") == 0); /* ptrace */
         CHECK(run("limits", "all") == 0); /* control groups with bounds */
         CHECK(run("ipc", "all") == 0);   /* what is shared by a number */
         CHECK(run("nets", "all") == 0);  /* networks of one's own */
         thread_sleep(50000000);          /* the kernel buries the last orphan */
-        nprocs += 15 + (int)countof(faults) + N;
+        nprocs += 16 + (int)countof(faults) + N;
         uint64_t now = pmm_free_bytes();
         settled = rounds++ && now >= before;
         before = now;

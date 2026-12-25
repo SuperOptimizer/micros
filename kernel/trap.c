@@ -1,7 +1,7 @@
 /* Exceptions and interrupts: the IDT, and the C side of entry.S's isr_common. */
 #include "k.h"
 
-extern char isr_stubs[];
+extern char isr_stubs[], isr_debug[];
 typedef struct [[gnu::packed]] {
     uint16_t off0, sel;
     uint8_t ist, attr;
@@ -30,7 +30,10 @@ void trap_init(void)
         uint64_t a = (uint64_t)isr_stubs + 16 * (uint64_t)i;
         idt[i] = (Gate){(uint16_t)a, 0x08, 0, 0x8e, (uint16_t)(a >> 16), (uint32_t)(a >> 32), 0}; /* interrupt gates: IF off on entry */
     }
-    idt[2].ist = 1, idt[8].ist = 2, idt[18].ist = 3; /* cpu.c's three stacks */
+    const uint64_t db = (uint64_t)isr_debug;
+    idt[1] = (Gate){(uint16_t)db, 0x08, 4, 0x8e, (uint16_t)(db >> 16), (uint32_t)(db >> 32), 0};
+    idt[3].attr = 0xee; /* a program may have its own breakpoints */
+    idt[2].ist = 1, idt[8].ist = 2, idt[18].ist = 3; /* cpu.c's stacks */
     irq_set(VEC_HALT, halt_ipi, nullptr);
 }
 void trap_load(void)

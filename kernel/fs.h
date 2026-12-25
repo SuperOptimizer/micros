@@ -267,7 +267,6 @@ const char *ns_kind(int kind);
 long ns_ioctl(File *f, uint64_t cmd, uint64_t arg);
 void cgroup_text(Text *x, const Node *n);
 void procs_each(const Cgroup *g, void (*fn)(Proc *p, void *arg), void *arg);
-void proc_spent(Proc *p, uint64_t t[2]);
 int proc_heaviest(const Cgroup *g, uint64_t all);
 void cgroup_path(Text *x, int pid);
 long cgroup_write(const Node *n, const char *t);
@@ -347,7 +346,7 @@ void disk_stir(bool now); /* there is something to write: in a few seconds, or n
 enum { /* Node.made */
     PROC_CPUINFO = 1, PROC_MEMINFO, PROC_PNP, PROC_PARTITIONS, PROC_STAT, PROC_VMSTAT, PROC_UPTIME, PROC_LOADAVG, PROC_BOOT_ID, PROC_UUID, PROC_HOSTNAME, PROC_DOMAINNAME, PROC_SWAPS, PROC_KNOB, PROC_KMSG, PID_FDINFO /* of file `rdev` */, /* text about the machine */
     PID_STAT, PID_STATM, PID_STATUS, PID_COMM, PID_CMDLINE, PID_ENVIRON, PID_MAPS, PID_LIMITS, PID_CGROUP, PID_MOUNTS, PID_MOUNTINFO, PID_OOM, PID_LOGINUID, PID_UIDS, PID_GIDS, PID_SETGROUPS, /* and about process `pid`, or its thread `rdev` */
-    PID_PAGEMAP, SYS_BAR /* a device's memory: vfio.c */, NS_FILE,
+    PID_PAGEMAP, PID_MEM, PID_AUXV, SYS_BAR /* a device's memory: vfio.c */, NS_FILE,
     PROC_SELF, PROC_THREAD_SELF, PID_EXE, PID_CWD, PID_ROOT, PID_FD /* number `rdev` */, /* links */
     PID_NS, PID_NSS,
     NET_TCP, NET_UDP, NET_UNIX, NET_DEV, NET_ROUTE, NET_ARP, NET_SOCKSTAT, NET_TCP6, NET_UDP6, NET_ADDR6, NET_ROUTE6, /* netstat.c */

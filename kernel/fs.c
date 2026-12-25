@@ -659,6 +659,25 @@ static long pagemap_read(File *f, uint64_t buf, uint64_t n, uint64_t off)
     space_put(s);
     return bad && !done ? -EFAULT : (long)done;
 }
+/* Another's memory as a file: where it is there is where it is here. */
+static long mem_rw(File *f, uint64_t buf, uint64_t n, uint64_t off, bool write)
+{
+    Space *s = proc_part(f->node->pid, PART_SPACE);
+    if (!s) return 0;
+    char *b = proc_sees(f->node->pid) ? kmalloc(PAGE) : nullptr;
+    long done = 0, e = b ? 0 : -EACCES;
+    for (uint64_t c; n && !e; n -= c, buf += c, off += c, done += (long)c) {
+        c = MIN(n, PAGE - off % PAGE);
+        if (off >= USER_END) e = -EIO;
+        else if (write) e = copy_in(b, buf, c) ? -EFAULT : space_write(s, off, b, c) ? -EIO : 0;
+        else e = space_read(s, off, b, c) ? -EIO : copy_out(buf, b, c) ? -EFAULT : 0;
+        if (e) break;
+    }
+    kfree(b), space_put(s);
+    return done ? done : e;
+}
+static long mem_read(File *f, uint64_t buf, uint64_t n, uint64_t off) { return mem_rw(f, buf, n, off, false); }
+static long mem_write(File *f, uint64_t buf, uint64_t n, uint64_t off) { return mem_rw(f, buf, n, off, true); }
 static void events_of(Proc *p, void *arg) { *(uint32_t *)arg = view_events(p->ns); }
 static uint32_t mounts_poll(File *f, uint32_t *stamp) /* POLLERR and POLLPRI: something has been mounted or unmounted since it was last read from its start */
 {
@@ -705,7 +724,7 @@ static long random_read(File *, uint64_t buf, uint64_t n, uint64_t)
 }
 static long pci_read(File *f, uint64_t buf, uint64_t n, uint64_t off) { return sys_pci_read(f->node, buf, n, off); }
 static const FileOps pci_ops = {.seek = true, .read = pci_read};
-static const FileOps reg_ops = {.seek = true, .read = reg_read, .write = reg_write}, dir_ops = {.seek = true, .read = dir_read}, made_ops = {.seek = true, .read = made_read, .write = made_write}, path_ops = {0}, pagemap_ops = {.seek = true, .read = pagemap_read},
+static const FileOps reg_ops = {.seek = true, .read = reg_read, .write = reg_write}, dir_ops = {.seek = true, .read = dir_read}, made_ops = {.seek = true, .read = made_read, .write = made_write}, path_ops = {0}, pagemap_ops = {.seek = true, .read = pagemap_read}, mem_ops = {.seek = true, .read = mem_read, .write = mem_write},
                      null_ops = {.read = null_read, .write = null_write}, zero_ops = {.read = zero_read, .write = null_write}, full_ops = {.read = zero_read, .write = full_write},
                      random_ops = {.read = random_read, .write = null_write}, ns_ops = {.ioctl = ns_ioctl}, mounts_ops = {.seek = true, .read = mounts_read, .write = made_write, .poll = mounts_poll}, vt_ops = {.seek = true, .read = vt_read, .write = made_write, .poll = vt_poll};
 static const struct {
@@ -1092,7 +1111,7 @@ static long open_place(Proc *p, Place at /* the references are taken */, uint64_
 {
     uint32_t acc = flags & O_ACCMODE;
     Node *n = at.n;
-    const FileOps *ops = TYPE(n) == S_IFREG ? (n->mq ? &mq_ops : n->made == NS_FILE ? &ns_ops : n->made == PID_PAGEMAP ? &pagemap_ops : n->made == SYS_BAR ? &vfio_bar_ops : n->made == PROC_KMSG ? &kmsg_text_ops : n->made == SYS_PCI ? &pci_ops : n->made == SYS_VT ? &vt_ops : n->made == PID_MOUNTS || n->made == PID_MOUNTINFO || n->made == PROC_SWAPS ? &mounts_ops : n->made ? &made_ops : &reg_ops) : TYPE(n) == S_IFDIR ? &dir_ops : TYPE(n) == S_IFIFO ? &pipe_ops : TYPE(n) == S_IFBLK ? &blk_ops : nullptr;
+    const FileOps *ops = TYPE(n) == S_IFREG ? (n->mq ? &mq_ops : n->made == NS_FILE ? &ns_ops : n->made == PID_PAGEMAP ? &pagemap_ops : n->made == PID_MEM ? &mem_ops : n->made == SYS_BAR ? &vfio_bar_ops : n->made == PROC_KMSG ? &kmsg_text_ops : n->made == SYS_PCI ? &pci_ops : n->made == SYS_VT ? &vt_ops : n->made == PID_MOUNTS || n->made == PID_MOUNTINFO || n->made == PROC_SWAPS ? &mounts_ops : n->made ? &made_ops : &reg_ops) : TYPE(n) == S_IFDIR ? &dir_ops : TYPE(n) == S_IFIFO ? &pipe_ops : TYPE(n) == S_IFBLK ? &blk_ops : nullptr;
     for (unsigned i = 0; TYPE(n) == S_IFCHR && i < countof(devs); i++)
         if (devs[i].rdev == n->rdev) ops = devs[i].ops;
     if (TYPE(n) == S_IFCHR && n->rdev >> 8 == VFIO_GROUP_MAJOR) ops = &vfio_group_ops;
@@ -1102,7 +1121,7 @@ static long open_place(Proc *p, Place at /* the references are taken */, uint64_
     if (!r && !new && ops != &path_ops) r = node_may(n, (acc == O_RDONLY ? 4 : acc == O_WRONLY ? 2 : 6) | (flags & O_TRUNC ? 2 : 0));
     if (!r && TYPE(n) == S_IFREG && (acc || (flags & O_TRUNC)) && !new) r = mount_ro(at.m);
     if (!r && (TYPE(n) == S_IFCHR || TYPE(n) == S_IFBLK) && ops != &path_ops && at.m && (at.m->flags & MOUNT_NODEV)) r = -EACCES;
-    if (!r && (n->made == PID_ENVIRON || n->made == PID_MAPS || n->made == PID_PAGEMAP) && ops != &path_ops && !proc_sees(n->pid)) r = -EACCES;
+    if (!r && (n->made == PID_ENVIRON || n->made == PID_MAPS || n->made == PID_PAGEMAP || n->made == PID_MEM || n->made == PID_AUXV) && ops != &path_ops && !proc_sees(n->pid)) r = -EACCES;
     if (!r && TYPE(n) == S_IFREG && (flags & O_TRUNC) && acc) ids_off(n);
     if (!r && TYPE(n) == S_IFREG && (flags & O_TRUNC) && acc && !(n->made && (n->mode & 0200))) r = node_truncate(n, 0);
     File *f = r ? nullptr : file_new(ops, (uint32_t)flags & ~(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC), n);
@@ -1879,6 +1898,7 @@ static long poll_wait_for(Proc *p, PollFd *fds, uint64_t n, uint64_t deadline /*
         }
         if (ready || deadline == 1) return ready;
         int why = poll_sleep(gen, deadline);
+        if (why == INTERRUPTED) this_thread()->due = deadline;
         if (why != WOKEN) return why == TIMEDOUT ? 0 : -EINTR;
     }
 }
@@ -1890,6 +1910,7 @@ static long sys_poll(Proc *p, uint64_t ufds, uint64_t n, long ms, uint64_t uts, 
     if (n > FD_MAX) return -EINVAL;
     if (uts && copy_in(ts, uts, 16)) return -EFAULT;
     if (uts) deadline = poll_deadline(ts[0] * 1000000000 + ts[1]);
+    if (deadline > 1) deadline = call_due(deadline);
     PollFd *fds = kmalloc(n * sizeof *fds + 8);
     long r = !fds ? -ENOMEM : copy_in(fds, ufds, n * sizeof *fds);
     if (!r) r = sig_mask_swap(t, umask, masksize);
@@ -2037,7 +2058,7 @@ bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
     case 23:  /* select: the time in seconds and microseconds */
     case 270: /* pselect6: in seconds and nanoseconds, and a pointer to a mask's address and size */
         *r = (a[4] && copy_in(t, a[4], 16)) || (nr == 270 && a[5] && copy_in(m, a[5], 16)) ? -EFAULT :
-             sys_select(p, a[0], &a[1], a[4] ? poll_deadline(t[0] * 1000000000 + t[1] * (nr == 23 ? 1000 : 1)) : 0, m[0], m[1]);
+             sys_select(p, a[0], &a[1], !a[4] ? 0 : t[0] | t[1] ? call_due(poll_deadline(t[0] * 1000000000 + t[1] * (nr == 23 ? 1000 : 1))) : 1, m[0], m[1]);
         break;
     case 0: *r = rw(p, a[0], a[1], a[2], false, nullptr); break;
     case 1: *r = rw(p, a[0], a[1], a[2], true, nullptr); break;

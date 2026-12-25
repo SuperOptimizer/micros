@@ -48,7 +48,10 @@ bool rules_stop(Frame *f, long *r)
     switch (what & 0xffff0000) {
     case ALLOW: case LOGGED: return false;
     case ERRNO: return *r = -MIN(data, 4095), true;
-    case TRACE: case USER_NOTIF: return *r = -ENOSYS, true;
+    case TRACE:
+        if (trace_seccomp(f, (uint32_t)data, r)) return (int32_t)f->rax < 0;
+        return *r = -ENOSYS, true;
+    case USER_NOTIF: return *r = -ENOSYS, true;
     case TRAP:
         *r = c.nr; /* the handler finds the registers as they were, and says in them what the call returns */
         if (!sig_fault_with(SIGSYS, (SigInfo){.code = 1, .pid = c.nr, .uid = X86_64, .val = c.at, .err = data})) proc_exit(SIGSYS);

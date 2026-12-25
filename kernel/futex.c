@@ -83,7 +83,7 @@ long futex(Thread *t, uint64_t addr, uint64_t op, uint64_t val, uint64_t arg, ui
         if (arg && copy_in(ts, arg, 16)) return -EFAULT;
         if (arg) { /* WAIT's is from now, the other's a time by one clock or the other */
             uint64_t ns = ts[0] * 1000000000 + ts[1], base = op & 0x100 ? wall_base : 0;
-            deadline = MAX(cmd == WAIT ? ns + now_ns() : ns > base ? ns - base : 0, 1);
+            deadline = MAX(cmd == WAIT ? call_due(ns + now_ns()) : ns > base ? ns - base : 0, 1);
         }
         Waiter w = {.key = k, .bits = (uint32_t)val3};
     again:
@@ -98,6 +98,7 @@ long futex(Thread *t, uint64_t addr, uint64_t op, uint64_t val, uint64_t arg, ui
         int why = wq_wait(&w.q, &lock, deadline, ATT_SIG | ATT_KILL);
         if (!w.woken) take(&w);
         spin_unlock(&lock, f);
+        if (why == INTERRUPTED && cmd == WAIT) t->due = deadline;
         /* Interrupted: one without a time, or with a time on the clock, can simply be made again. */
         return w.woken ? 0 : why == TIMEDOUT ? -ETIMEDOUT : arg && cmd == WAIT ? -EINTR : -ERESTART;
     }

@@ -31,9 +31,10 @@ isr_stubs:
 
 isr_common:
     testb $3, 24(%rsp)          /* from user mode: its gs out, ours in */
-    jz 1f
+    jz isr_save
     swapgs
-1:  push %r15
+isr_save:
+    push %r15
     push %r14
     push %r13
     push %r12
@@ -73,6 +74,32 @@ isr_return:
     swapgs
 1:  add $16, %rsp
     iretq
+
+/* Vector 1: a step, or the debug registers. It has a stack of its own, for it can come where there is none yet: a process may have a word watched, load ss
+   from it (which puts the trap off by an instruction) and make a system call, and it is here before that has done anything, gs neither theirs nor ours. In the
+   kernel it means only that the kernel touched something watched: nobody is told. From a process it goes on on the thread's stack, as any other. */
+    .globl isr_debug
+isr_debug:
+    testb $3, 8(%rsp)
+    jnz 1f
+    push %rax
+    mov $0xffff0ff0, %eax
+    mov %rax, %dr6
+    pop %rax
+    iretq
+1:  swapgs
+    push %rax
+    mov %rsp, %rax              /* there: rax, rip, cs, rflags, rsp, ss */
+    mov %gs:8, %rsp
+    pushq 40(%rax)
+    pushq 32(%rax)
+    pushq 24(%rax)
+    pushq 16(%rax)
+    pushq 8(%rax)
+    pushq $0
+    pushq $1
+    mov (%rax), %rax
+    jmp isr_save
 
 /* A process's `syscall`: rcx = where it goes on, r11 = its flags, interrupts off (FMASK), everything else still its own.
    We build the same Frame an interrupt leaves, on the thread's kernel stack. If the process goes on just where it was, with rcx and r11 as `syscall` left

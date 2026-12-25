@@ -7,7 +7,7 @@
 #include "fs.h"
 
 #define ARG_MAX (1 * MiB) /* argv's and envp's strings together */
-static Spin procs; /* who is whose child, and how each one ended */
+Spin procs; /* who is whose child, and how each one ended */
 static Proc *all;
 static Proc *dead; /* ended and nobody's to wait for: the reaper's */
 static Thread *dead_threads; /* threads that ended before their process: the reaper's too, linked by pnext */
@@ -19,6 +19,17 @@ static Proc *of(int pid) /* procs held */
     Proc *p = all;
     while (p && p->pid != pid) p = p->next;
     return p;
+}
+Thread *thread_of(int tid, Proc **at)
+{
+    for (Proc *p = all; p; p = p->next) {
+        Thread *t;
+        spin_acquire(&p->sig);
+        for (t = p->threads; t && t->tid != tid;) t = t->pnext;
+        spin_release(&p->sig);
+        if (t) return *at = p, t; /* (it is not freed before its end has come by here) */
+    }
+    return nullptr;
 }
 static Thread *me(void) { return this_thread(); }
 
@@ -46,7 +57,7 @@ static int find(const PidNs *ns, int n) /* procs held */
         spin_release(&p->sig);
         if (r) return r;
     }
-    return -1;
+    return this_thread()->proc ? trace_find(this_thread()->proc, n) : -1;
 }
 int pid_find(const PidNs *ns, int n)
 {
@@ -165,7 +176,7 @@ static Space *space_clone(Space *from) /* the caller's own, copied: fork */
     if (!s) return nullptr;
     for (int i = 0; i < 2; i++)
         if (from->image[i]) s->image[i] = image_ref(from->image[i]);
-    s->brk0 = from->brk0, s->brk = from->brk, s->looks = from->looks, memcpy(s->args, from->args, sizeof s->args);
+    s->brk0 = from->brk0, s->brk = from->brk, s->looks = from->looks, memcpy(s->args, from->args, sizeof s->args), memcpy(s->aux, from->aux, sizeof s->aux);
     for (Vma *v = from->vmas; v && (c = kmalloc(sizeof *c)); v = v->next, pp = &c->next) *c = (Vma){v->start, v->end, nullptr}, *pp = c;
     bool ok = c || !from->vmas;
     for (const Vma *v = from->unforked; ok && v; v = v->next) ok = vma_remove(&s->vmas, v->start, v->end);
@@ -230,7 +241,11 @@ void proc_init(void) { thread_spawn(reaper, nullptr, "reaper", 0), cgroup_start(
 
 void proc_kill_threads(Proc *p, Thread *survivor, int status)
 {
-    if (p->exiting && !p->survivor) return; /* ending already: the first reason stands */
+    if (!survivor && status == 9) p->killed = true;
+    if (p->exiting && !p->survivor) { /* ending already: the first reason stands */
+        for (Thread *o = p->threads; o && p->killed; o = o->pnext) thread_attention(o, ATT_KILL); /* (one may be stopped by who traces it) */
+        return;
+    }
     p->exiting = true, p->survivor = survivor;
     if (!survivor) p->status = status;
     for (Thread *o = p->threads; o; o = o->pnext)
@@ -250,6 +265,7 @@ void thread_die(int status)
 {
     Thread *t = me();
     Proc *p = t->proc;
+    if (t->traced) trace_exit(status);
     if (t->tid_addr) { /* pthread_join waits for this */
         uint32_t zero = 0;
         if (!copy_out(t->tid_addr, &zero, 4)) futex_wake(p->space, t->tid_addr, 1);
@@ -259,6 +275,7 @@ void thread_die(int status)
     while (*pp != t) pp = &(*pp)->pnext;
     *pp = t->pnext;
     bool last = !--p->nthreads;
+    if (p->exiting && p->survivor != t) status = p->survivor ? 0 : p->status;
     cgroup_tasks(p->cg, -1, true);
     thread_charge(t, now_ns());
     if (!last) p->spent[0] += t->spent[0], p->spent[1] += t->spent[1];
@@ -270,6 +287,7 @@ void thread_die(int status)
         thread_leave_user();
         t->arg = p;
         f = spin_lock(&procs);
+        trace_ended(t, p, status);
         t->pnext = dead_threads, dead_threads = t;
         wq_wake(&dead_wait, 1);
         spin_unlock(&procs, f);
@@ -307,18 +325,26 @@ void thread_die(int status)
         n = c->sibling;
         if (c->pdeath && !c->exited) sig_send(c, 0, c->pdeath, &(SigInfo){.pid = called(p, c->pids)});
         c->parent = heir;
-        if (heir && !(c->exited && sig_child(heir, c))) {
+        if (heir && (!c->exited || c->trace /* who traces it hears of it first */ || !sig_child(heir, c))) {
             c->sibling = heir->children, heir->children = c;
             if (c->exited) wq_wake(&heir->child_wait, ALL);
             continue;
         }
         c->parent = nullptr, c->detached = true;
-        if (c->exited) bury(c);
+        if (c->exited && !c->trace) bury(c);
     }
     p->children = nullptr;
     p->exited = true, p->last = t;
     wq_wake(&p->event, ALL);
     for (PidNs *n = ns; n->level; n = n->parent) wq_wake(&n->gone, ALL);
+    trace_ended(t, p, p->status);
+    if (!trace_over(p)) proc_announce(p);
+    spin_unlock(&procs, f); /* whoever waits for p owns it from here */
+    poll_notify();
+    thread_exit();
+}
+void proc_announce(Proc *p)
+{
     if (p->parent && sig_child(p->parent, p)) { /* a parent that has said it will not wait */
         Proc **cp = &p->parent->children;
         while (*cp != p) cp = &(*cp)->sibling;
@@ -329,9 +355,6 @@ void thread_die(int status)
         wq_wake(&p->parent->child_wait, ALL);
     else if (p->detached)
         bury(p);
-    spin_unlock(&procs, f); /* whoever waits for p owns it from here */
-    poll_notify();
-    thread_exit();
 }
 /* A process as an open file (pidfd_open), to wait for its end with poll. Numbers are used once, so the number is enough. */
 static bool lives(int pid)
@@ -396,27 +419,34 @@ long put_rusage(uint64_t to, const uint64_t t[2])
 /* A child's end, or that it stopped or goes on: its number and *status, and its time; 0: not yet, and nobody was to wait; or an error. KEEP: it stays
    to be asked about again. */
 enum { NOHANG = 1, STOPPED = 2, ENDED = 4, CONTINUED = 8, KEEP = 0x1000000 }; /* waitid(2)'s, and wait4's but for ENDED, which it always means */
-static long wait_for(Proc *p, long pid, uint32_t how, int *status, uint64_t t[2])
+static long wait_for(Proc *p, long pid, uint32_t how, int *status, uint64_t t[2], int *code /* siginfo's */)
 {
     uint64_t f = spin_lock(&procs);
     for (;;) {
         Proc **pp = &p->children, *c;
         bool any = false;
+        t[0] = t[1] = 0;
+        int id = trace_wait(p, pid, how & KEEP, status, code, t, &any);
+        if (id) {
+            spin_unlock(&procs, f);
+            return id;
+        }
         for (; (c = *pp); pp = &c->sibling) { /* pid: that child; -1: any; 0 or -group: any in the group */
             if (pid > 0 ? c->pid != pid : pid != -1 && c->pgid != (pid ? -pid : p->pgid)) continue;
             any = true;
-            if (c->exited ? how & ENDED : c->news & how) break;
+            if (c->exited ? (how & ENDED) && !c->trace : (c->news & how) && !(c->news == STOPPED && trace_told(c, p))) break;
         }
         if (c && !c->exited) {
-            int id = called(c, p->pids);
-            *status = c->news == STOPPED ? c->stopsig << 8 | 0x7f : 0xffff, t[0] = t[1] = 0;
+            id = called(c, p->pids), *code = c->news == STOPPED ? 5 : 6;
+            *status = c->news == STOPPED ? c->stopsig << 8 | 0x7f : 0xffff;
+            spin_acquire(&c->sig), proc_spent(c, t), spin_release(&c->sig);
             if (!(how & KEEP)) c->news = 0;
             spin_unlock(&procs, f);
             return id;
         }
         if (c) {
             bool keep = how & KEEP;
-            int id = called(c, p->pids);
+            id = called(c, p->pids), *code = c->status & 0x7f ? 2 : 1;
             *status = c->status;
             t[0] = c->spent[0] + c->kids[0], t[1] = c->spent[1] + c->kids[1];
             if (!keep) *pp = c->sibling, unlist(c), p->kids[0] += t[0], p->kids[1] += t[1];
@@ -436,15 +466,15 @@ static long wait_for(Proc *p, long pid, uint32_t how, int *status, uint64_t t[2]
 }
 long proc_wait4(Proc *p, long pid, uint64_t ustatus, uint64_t options, uint64_t rusage)
 {
-    int status;
+    int status, code;
     uint64_t t[2];
-    long r = wait_for(p, pid, (options & (NOHANG | STOPPED | CONTINUED)) | ENDED, &status, t);
+    long r = wait_for(p, pid, (options & (NOHANG | STOPPED | CONTINUED)) | ENDED, &status, t, &code);
     return r > 0 && ((ustatus && copy_out(ustatus, &status, 4)) || (rusage && put_rusage(rusage, t))) ? -EFAULT : r;
 }
 long proc_waitid(Proc *p, int which, long id, uint64_t uinfo, uint64_t options, uint64_t rusage)
 {
     enum { P_ALL, P_PID, P_PGID, P_PIDFD };
-    int32_t info[32] = {0}, status;
+    int32_t info[32] = {0}, status, code = 0;
     uint64_t t[2];
     if (which == P_PIDFD) {
         File *f = fd_get(p, (uint64_t)id);
@@ -453,13 +483,11 @@ long proc_waitid(Proc *p, int which, long id, uint64_t uinfo, uint64_t options, 
         if (id < 0) return -EBADF;
     }
     if (which < 0 || which > P_PIDFD || (which == P_PID && id <= 0) || id < 0 || !(options & (ENDED | STOPPED | CONTINUED))) return -EINVAL;
-    long r = wait_for(p, which == P_ALL ? -1 : which != P_PGID ? id : id ? -id : 0, (uint32_t)options, &status, t);
+    long r = wait_for(p, which == P_ALL ? -1 : which != P_PGID ? id : id ? -id : 0, (uint32_t)options, &status, t, &code);
     if (r < 0) return r;
     if (r) {
-        int low = status & 0x7f;
-        info[0] = 17, info[4] = (int)r;
-        info[2] = status == 0xffff ? 6 /* CLD_CONTINUED */ : low == 0x7f ? 5 /* CLD_STOPPED */ : low ? 2 /* CLD_KILLED */ : 1;
-        info[6] = status == 0xffff ? 18 : low && low != 0x7f ? low : status >> 8;
+        info[0] = 17, info[4] = (int)r, info[2] = code; /* 1 it ended, 2 was killed, 4 is stopped by us who trace it, 5 stopped, 6 goes on */
+        info[6] = code == 6 ? 18 : code == 2 ? status & 0x7f : status >> 8;
     }
     return (uinfo && copy_out(uinfo, info, sizeof info)) || (r && rusage && put_rusage(rusage, t)) ? -EFAULT : 0;
 }
@@ -481,14 +509,16 @@ bool proc_info(int pid, int tid, const PidNs *ns, ProcInfo *i)
         for (Thread *t = p->threads; t; t = t->pnext) {
             if (tid && t->tid != tid) continue;
             thread_times(t, i->spent);
-            if (i->state != 'R') i->state = thread_waits(t) ? 'S' : 'R';
+            bool halted = false;
+            if (t->tid == (tid ? tid : pid)) i->tracer = trace_who(t, ns, &halted);
+            if (i->state != 'R') i->state = halted ? 't' : thread_waits(t) ? 'S' : 'R';
             thread_may(t, i->may);
             i->rules = (int)rules_count(t->rules), i->nice = t->nice, i->cpu = atomic_load(&t->cpu)->id, i->blocked = t->sigmask, i->mine = t->sigpending;
             if (tid) memcpy(i->name, t->name, sizeof i->name), i->tid = t->nr[l], nr = t->nr;
         }
         for (int k = l; k <= p->pids->level; k++) i->nr[i->nrs++] = nr[k];
         i->fg = group_called(i->fg, ns);
-        if (p->stopped && i->state != 'Z') i->state = 'T';
+        if (p->stopped && i->state != 'Z' && i->state != 't') i->state = 'T';
         ok = !tid || i->state != 'Z';
         spin_release(&p->sig);
     }
@@ -578,6 +608,14 @@ int proc_called(const PidNs *ns, int n)
     int r = p ? p->pid : 0;
     spin_unlock(&procs, f);
     return r;
+}
+int proc_with_tid(int tid)
+{
+    Proc *p;
+    uint64_t f = spin_lock(&procs);
+    int pid = thread_of(tid, &p) ? p->pid : 0x7fffffff;
+    spin_unlock(&procs, f);
+    return pid;
 }
 bool proc_there(int pid)
 {
@@ -753,17 +791,30 @@ long proc_prctl(Proc *p, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_
     }
     return cred_prctl(p, a, b, c, d, e);
 }
-long space_read(Space *s, uint64_t va, void *buf, uint64_t n)
+static long space_copy(Space *s, uint64_t va, char *buf, uint64_t n, bool into, bool force)
 {
+    const uint64_t all = PTE_U | PTE_W | PTE_NX;
     if (!urange(va, n)) return -EFAULT;
     mutex_lock(&s->lock); /* nothing goes from under us */
-    for (uint64_t c; n; va += c, buf = (char *)buf + c, n -= c) {
+    for (uint64_t c; n; va += c, buf += c, n -= c) {
+        const uint64_t may = uvm_flags(s->root, va), page = DOWN(va, PAGE);
         c = MIN(n, PAGE - va % PAGE);
-        if (uvm_read(s->root, va, buf, c)) break;
+        if (!may || (may & PTE_DEVICE) || (!force && (!(may & PTE_U) || (into && !(may & PTE_W))))) break;
+        const bool lift = into && !(may & PTE_W);
+        if (lift && (may & (PTE_COMMON | PTE_FILE | PTE_LOOK))) break; /* others have it too */
+        if ((may & PTE_FILE) && share_touch(s, va, into) <= 0) break;
+        if (lift && uvm_protect(s->root, page, PAGE, (may & all) | PTE_U | PTE_W)) break;
+        const int bad = into ? uvm_write(s->root, va, buf, c) : uvm_read(s->root, va, buf, c);
+        if (lift) uvm_protect(s->root, page, PAGE, may & all);
+        if (bad) break;
     }
     mutex_unlock(&s->lock);
     return n ? -EFAULT : 0;
 }
+long space_read(Space *s, uint64_t va, void *buf, uint64_t n) { return space_copy(s, va, buf, n, false, true); }
+long space_write(Space *s, uint64_t va, const void *buf, uint64_t n) { return space_copy(s, va, (char *)(uintptr_t)buf, n, true, true); }
+long space_read_as(Space *s, uint64_t va, void *buf, uint64_t n) { return space_copy(s, va, buf, n, false, false); }
+long space_write_as(Space *s, uint64_t va, const void *buf, uint64_t n) { return space_copy(s, va, (char *)(uintptr_t)buf, n, true, false); }
 long proc_pgid(Proc *p, int pid, int set)
 {
     uint64_t f = spin_lock(&procs);
@@ -826,8 +877,8 @@ bool proc_orphans(int pgid)
 static void tell(Proc *p, int news) /* procs held: p has stopped, or goes on */
 {
     p->news = (uint8_t)news;
-    if (!p->parent) return;
-    sig_news(p->parent, p, news == STOPPED ? 5 : 6, news == STOPPED ? p->stopsig : 18);
+    if (!p->parent || (news == STOPPED && trace_told(p, p->parent))) return;
+    sig_news(p->parent, p, called(p, p->parent->pids), news == STOPPED ? 5 : 6, news == STOPPED ? p->stopsig : 18);
     wq_wake(&p->parent->child_wait, ALL);
 }
 long proc_nice(Proc *self, int which, int who, const int *set) /* which: 0 a thread, 1 a process group, 2 a user */
@@ -916,6 +967,16 @@ void procs_new_root(View *ns, Place was, Place is)
 }
 /* kill(2): pid > 0 that process, 0 the sender's group, -1 everyone but the sender and process 1, below -1 that group.
    Signal 0 only asks whether there is anyone. */
+void proc_halt(Proc *p, int sig)
+{
+    uint64_t f = spin_lock(&procs);
+    bool lone = orphans(p->pgid);
+    spin_acquire(&p->sig);
+    int halt = sig_halt(p, sig, lone);
+    spin_release(&p->sig);
+    if (halt > 0) tell(p, STOPPED);
+    spin_unlock(&procs, f);
+}
 long proc_kill(Proc *from, long pid, int tid, int sig) { return proc_kill_with(from, pid, tid, sig, nullptr); }
 long proc_kill_with(Proc *from, long pid, int tid, int sig, const SigInfo *with)
 {
@@ -942,13 +1003,18 @@ long proc_kill_with(Proc *from, long pid, int tid, int sig, const SigInfo *with)
         if (from && !with) info.pid = called(from, p->pids), info.uid = (int32_t)uid_said_to(p, from->cred.uid);
         long one = 0;
         int halt = -1;
-        if (sig_stops(sig)) {
+        bool watched = false;
+        spin_acquire(&p->sig);
+        for (const Thread *t = p->threads; t; t = t->pnext) watched |= t->traced && (!tid || t->tid == tid);
+        spin_release(&p->sig);
+        if (sig_stops(sig) && !watched) { /* (who traces it is asked first) */
             bool lone = orphans(p->pgid);
             spin_acquire(&p->sig), halt = sig_halt(p, sig, lone), spin_release(&p->sig);
             if (halt > 0) tell(p, STOPPED);
         } else if (sig == 18 /* SIGCONT */) {
             spin_acquire(&p->sig);
             bool was = sig_go(p);
+            trace_goes(p);
             spin_release(&p->sig);
             if (was) tell(p, CONTINUED);
         }
@@ -1006,8 +1072,20 @@ bool proc_trap(Frame *f)
         }
     }
     if (!(f->cs & 3)) return false;
+    int code = f->vec == 14 ? (f->err & 1 || uvm_flags(p->space->root, addr) ? 2 : 1) : 0x80 /* SI_KERNEL */;
+    if (f->vec == 1) { /* one step, or something that the debug registers watch */
+        Thread *t = me();
+        const uint64_t why = rddr6();
+        wrdr6(0xffff0ff0);
+        if (t->dr) t->dr[6] = (t->dr[6] & ~0xe00full) | (why & 0xe00f);
+        for (int i = 0; i < 4 && t->dr; i++)
+            if ((why >> i & 1) && !(t->dr[7] >> (16 + 4 * i) & 3)) f->rflags |= 0x10000; /* an instruction: that comes before it runs, and it is to run once we are back */
+        if (t->trace && !t->traced) return true; /* he who wanted to know has let go of it just now */
+        code = why & 1 << 14 ? 2 : why & 15 ? 4 : 1;
+        addr = why & 15 && t->dr ? t->dr[__builtin_ctzll(why & 15)] : f->rip;
+    }
     int sig = there == SHARE_BUS ? 7 : sigs[f->vec] ? sigs[f->vec] : 11;
-    if (sig_fault(sig, f->vec == 14 ? (f->err & 1 || uvm_flags(p->space->root, addr) ? 2 : 1) : 0x80 /* SI_KERNEL */, addr)) return true; /* its own handler's to deal with */
+    if (sig_fault(sig, code, addr)) return true; /* its own handler's to deal with */
     kprintf("proc %d (%s): %s at %lx", p->pid, p->name, there == SHARE_BUS ? "past the end of a file, or its disk failed or is full," : what[f->vec] ? what[f->vec] : "exception", f->rip);
     if (f->vec == 14) kprintf(", address %lx", addr);
     kprintf(": killed, signal %d\n", sig);
@@ -1055,7 +1133,8 @@ static uint64_t stack_build(Space *s, const char *path, const Args *a, const Loa
         size_t n = aux[i][0] == 31 ? plen : aux[i][0] == 15 ? 7 : 16;
         if (src) memcpy(img + (at - base), src, n), aux[i][1] = at, at += n;
     }
-    memcpy(w, aux, sizeof aux);
+    static_assert(sizeof aux <= sizeof s->aux);
+    memcpy(w, aux, sizeof aux), memcpy(s->aux, aux, sizeof aux);
     bool ok = !uvm_promise(s->root, STACK_TOP - STACK_MAX, STACK_MAX, PTE_U | PTE_W | PTE_NX) && !uvm_write(s->root, base, img, total);
     kfree(img);
     return ok ? base : 0; /* 16-aligned, as a program expects at its start */
@@ -1083,7 +1162,7 @@ static long shebang(char *line, char *path, Args *a)
     return 0;
 }
 /* The program a path names, loaded into a new address space with its stack built: what a process starts in. */
-static long image(Proc *p, char *path /* PATH_MAX bytes */, Args *a, Space **space, Frame *start, char name[16], char **exe, Cred *c /* its rights, and then those it has with this program */)
+static long image(Proc *p, bool weak /* it gets no powers from the program: who traces it has not got them */, char *path /* PATH_MAX bytes */, Args *a, Space **space, Frame *start, char name[16], char **exe, Cred *c /* its rights, and then those it has with this program */)
 {
     for (int depth = 0;; depth++) {
         char head[256];
@@ -1102,7 +1181,7 @@ static long image(Proc *p, char *path /* PATH_MAX bytes */, Args *a, Space **spa
         }
         Space *s = space_create();
         bool ok = s && image_load(s, n, &l);
-        err = cred_exec(c, n, bare), ok = ok && !err;
+        err = cred_exec(c, n, bare || weak), ok = ok && !err;
         node_put(n);
         if (ok && l.interp) {
             char *real;
@@ -1131,7 +1210,10 @@ static void user_start(void *arg) /* a new thread's kernel half: into its progra
     Frame f = *(Frame *)arg;
     kfree(arg);
     irq_off();
-    if (atomic_load(&me()->attention)) sig_deliver(&f, -1); /* killed or signalled before it ever ran */
+    Frame *at = me()->uf;
+    me()->uf = &f;
+    if (atomic_load(&me()->attention)) sig_deliver(&f, -1); /* killed, signalled or traced before it ever ran */
+    me()->uf = at;
     user_enter(&f);
 }
 static Thread *user_thread(Proc *p, const Frame *start, const char *name, int cpu) /* not started, and not yet among p's threads */
@@ -1168,7 +1250,7 @@ Proc *proc_spawn(const char *path, const char *const argv[], int cpu)
         p->cwd = fs_root(&p->ns), p->root = fs_root(nullptr), p->born = now_ns(), cred_root(&p->cred);
         for (int i = 0; i < 16; i++) p->lim[i][0] = p->lim[i][1] = ~0ull;
         p->lim[3][0] = STACK_MAX, p->lim[4][0] = 0 /* core files */, p->lim[7][0] = 1024, p->lim[7][1] = FD_MAX;
-        ok = (p->files = files_new()) && !image(p, full, &a, &p->space, &start, p->name, &p->exe, &p->cred) && (t = user_thread(p, &start, p->name, cpu));
+        ok = (p->files = files_new()) && !image(p, false, full, &a, &p->space, &start, p->name, &p->exe, &p->cred) && (t = user_thread(p, &start, p->name, cpu));
         if (!ok) {
             if (p->space) space_put(p->space);
             if (p->files) files_put(p->files);
@@ -1210,6 +1292,7 @@ long proc_clone(Frame *f, const Clone *a)
     Frame start = *f;
     uint64_t fl, flags = a->flags;
     Nses *s = nullptr;
+    int ev = 0, nr[PID_DEEP];
     start.rax = 0; /* what the call returns in the new thread */
     if (a->stack) start.rsp = a->stack;
     if ((flags & THREAD) && (flags & (VM | SIGHAND)) != (VM | SIGHAND)) return -EINVAL;
@@ -1223,7 +1306,7 @@ long proc_clone(Frame *f, const Clone *a)
     } else {
         if (!(c = kzalloc(sizeof *c))) return -ENOMEM;
         c->born = now_ns(), c->adj = p->adj, c->loginuid = p->loginuid, memcpy(c->lim, p->lim, sizeof c->lim);
-        c->pgid = p->pgid, c->sid = p->sid, c->umask = p->umask;
+        c->pgid = p->pgid, c->sid = p->sid, c->umask = p->umask, c->persona = p->persona;
         for (int i = 0; i <= p->pids->level; i++) c->gr[i] = p->gr[i], c->se[i] = p->se[i];
         memcpy(c->name, p->name, sizeof c->name), c->cred = cred_of(p);
         if (flags & VM)
@@ -1255,6 +1338,7 @@ long proc_clone(Frame *f, const Clone *a)
         for (int i = 0; (flags & CLEAR_SIGHAND) && i < 64; i++)
             if (c->act[i].handler > 1) c->act[i] = (SigAct){0};
     }
+    Trace *room = t->traced ? trace_room() : nullptr;
     int id = num_in(c ? c->pids : p->pids, n->nr, p->pids), its = n->nr[c ? c->pids->level : p->pids->level];
     n->tid = n->nr[0], n->tid_addr = flags & CHILD_CLEARTID ? a->ctid : 0;
     thread_as(n, t);
@@ -1267,19 +1351,22 @@ long proc_clone(Frame *f, const Clone *a)
     if (flags & PARENT_SETTID) copy_out(a->ptid, &id, 4);
     if (flags & CHILD_SETTID) flags & VM ? (void)copy_out(a->ctid, &its, 4) : (void)uvm_write(c->space->root, a->ctid, &its, 4);
     if (!c) {
-        fl = spin_lock(&p->sig);
+        fl = spin_lock(&procs), spin_acquire(&p->sig);
         bool dying = p->exiting;
         if (p->stopped) atomic_fetch_or(&n->attention, ATT_STOP);
         Rules *was = n->rules;
         n->rules = rules_ref(t->rules), rules_put(was); /* (another may have given all threads more of them meanwhile) */
         if (!dying) dying = !cgroup_tasks(p->cg, 1, false); /* (or there may be no more) */
-        if (!dying) n->pnext = p->threads, p->threads = n, p->nthreads++, n->share = t->share, n->cap = t->cap;
-        spin_unlock(&p->sig, fl);
+        if (!dying) n->pnext = p->threads, p->threads = n, p->nthreads++, n->share = t->share, n->cap = t->cap, ev = trace_born(n, p, flags, a->signal, room);
+        spin_release(&p->sig), spin_unlock(&procs, fl);
         if (dying) { /* the process is ending under us: no new thread, and we are about to find out why */
             user_thread_drop(n);
+            trace_drop(room);
             return -EAGAIN;
         }
+        memcpy(nr, n->nr, sizeof nr);
         thread_start(n);
+        if (ev) trace_made(ev, p->pids, nr);
         return id;
     }
     cgroup_join(c, c->cg);
@@ -1290,7 +1377,9 @@ long proc_clone(Frame *f, const Clone *a)
     else c->detached = true;
     list(c);
     if (c->pids->level && !c->pids->first && c->nr[c->pids->level] == 1) c->pids->first = c;
-    spin_acquire(&c->sig), cgroup_settle(c), spin_release(&c->sig);
+    spin_acquire(&c->sig), cgroup_settle(c), ev = trace_born(n, c, flags, a->signal, room), spin_release(&c->sig);
+    memcpy(nr, c->nr, sizeof nr);
+    PidNs *its_ns = (PidNs *)ns_ref(&c->pids->ns);
     bool late = c->pids->over; /* its namespace has just ended */
     spin_unlock(&procs, fl);
     if (late) sig_send(c, 0, 9, nullptr);
@@ -1300,11 +1389,14 @@ long proc_clone(Frame *f, const Clone *a)
         if (fd >= 0) copy_out(a->pidfd, &k, 4);
     }
     thread_start(n);
+    if (ev) trace_made(ev, its_ns, nr);
     if (flags & VFORK) {
         fl = spin_lock(&procs); /* c stays ours to look at: only our process can wait for it */
         while (!c->exec_done && !c->exited && wq_wait(&c->event, &procs, 0, ATT_KILL) != INTERRUPTED) {}
         spin_unlock(&procs, fl);
+        if (t->traced) trace_made(0, its_ns, nr);
     }
+    ns_put(&its_ns->ns);
     return id;
 }
 long sys_clone3(Frame *f, uint64_t uargs, uint64_t size)
@@ -1347,11 +1439,15 @@ long proc_exec(Frame *f, uint64_t upath, uint64_t uargv, uint64_t uenvp)
     long r = path && a.buf ? copy_str(path, upath, PATH_MAX) : -ENOMEM;
     if (r >= 0) r = args_in(&a, uargv, &a.argc);
     if (!r) r = args_in(&a, uenvp, &a.envc);
-    if (!r) r = image(p, path, &a, &s, &start, name, &exe, &cred);
+    uint64_t fl = spin_lock(&p->sig);
+    p->execing++; /* nobody begins to trace it now */
+    spin_unlock(&p->sig, fl);
+    if (!r) r = image(p, trace_weak(p), path, &a, &s, &start, name, &exe, &cred);
     kfree(path), kfree(a.buf);
+    if (r) fl = spin_lock(&p->sig), p->execing--, spin_unlock(&p->sig, fl);
     if (r) return r;
     /* From here there is no old program to return an error to. Its other threads go first. */
-    uint64_t fl = spin_lock(&p->sig);
+    fl = spin_lock(&p->sig);
     if (!p->exiting) proc_kill_threads(p, t, 0);
     while (p->survivor == t && (p->nthreads > 1 || p->unreaped)) wq_sleep(&p->thread_wait, &p->sig);
     bool ours = p->survivor == t || !p->exiting;
@@ -1364,6 +1460,7 @@ long proc_exec(Frame *f, uint64_t upath, uint64_t uargv, uint64_t uenvp)
     alarm_cancel(p, false);
     char *was = p->exe;
     fl = spin_lock(&p->sig); /* (others look: proc_part) */
+    p->execing--;
     p->space = s, p->exe = exe, cred.groups = p->cred.groups, p->cred = cred;
     if (cred.raised) p->pdeath = 0;
     user_root_set(s->root);
@@ -1381,5 +1478,6 @@ long proc_exec(Frame *f, uint64_t upath, uint64_t uargv, uint64_t uenvp)
     wq_wake(&p->event, ALL);
     spin_unlock(&procs, fl);
     *f = start;
+    if (t->trace || p->trace || t->dr) trace_exec();
     return 0;
 }

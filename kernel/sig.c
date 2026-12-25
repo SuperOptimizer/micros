@@ -28,7 +28,7 @@ static bool ignored(Proc *p, int sig)
 /* p->sig held: t's attention is on a signal exactly when one it does not block is pending */
 static void recalc(Proc *p, Thread *t)
 {
-    if ((t->sigpending | p->sigpending) & ~t->sigmask) {
+    if (((t->sigpending | p->sigpending) & ~t->sigmask) || t->poked) {
         if (!(atomic_load(&t->attention) & ATT_SIG)) thread_attention(t, ATT_SIG);
     } else
         atomic_fetch_and(&t->attention, ~ATT_SIG);
@@ -55,6 +55,7 @@ long sig_send(Proc *p, int tid, int sig, const SigInfo *info)
     uint64_t bit = BIT(sig), f = spin_lock(&p->sig);
     Thread *t = p->threads;
     long r = 0;
+    bool seen = false; /* by who traces it, whatever it does itself */
     p->sigcame++;
     if (tid)
         while (t && t->tid != tid) t = t->pnext;
@@ -63,7 +64,7 @@ long sig_send(Proc *p, int tid, int sig, const SigInfo *info)
     else if (sig == SIGKILL)
         proc_kill_threads(p, nullptr, SIGKILL);
     else if (tid) {
-        if (!ignored(p, sig) || ((t->sigmask | t->sigwaits) & bit)) {
+        if (t->traced || !ignored(p, sig) || ((t->sigmask | t->sigwaits) & bit)) {
             if (!t->sent) t->sent = kzalloc(64 * sizeof *t->sent);
             if (t->sent) t->sent[sig - 1] = info ? *info : (SigInfo){.code = 0x80 /* the kernel */};
             t->sigpending |= bit, recalc(p, t);
@@ -72,9 +73,9 @@ long sig_send(Proc *p, int tid, int sig, const SigInfo *info)
         /* someone to take it now: the first thread, if it can, as on Linux (abort counts on it: kill has returned only after the handler); it is the last here */
         Thread *all = t;
         bool wanted = false;
-        for (t = nullptr; all; all = all->pnext)
+        for (t = nullptr; all; seen |= all->traced, all = all->pnext)
             if (!(all->sigmask & bit)) t = all, wanted |= all->sigwaits & bit;
-        if (!t || wanted || !ignored(p, sig)) {
+        if (!t || wanted || seen || !ignored(p, sig)) {
             p->sigpending |= bit, p->info[sig - 1] = info ? *info : (SigInfo){0};
             if (t) recalc(p, t);
         }
@@ -98,7 +99,7 @@ int sig_halt(Proc *p, int sig, bool orphans)
     for (Thread *t = p->threads; t; t = t->pnext) open |= !(t->sigmask & BIT(sig));
     if (!open || p->act[sig - 1].handler != SIG_DFL) return -1;
     if (p->exiting || p->stopped || (orphans && sig != SIGSTOP)) return 0;
-    p->stopped = true, p->stopsig = sig;
+    p->stopped = true, p->stopsig = sig, p->halts += p->halts + 1 ? 1 : 2; /* (never 0) */
     for (Thread *t = p->threads; t; t = t->pnext) thread_attention(t, ATT_STOP);
     return 1;
 }
@@ -110,12 +111,12 @@ bool sig_go(Proc *p)
     wq_wake(&p->stop_wait, ALL);
     return was;
 }
-void sig_news(Proc *parent, Proc *child, int code, int status)
+void sig_news(Proc *parent, Proc *child, int num, int code, int status)
 {
     uint64_t f = spin_lock(&parent->sig);
     SigAct a = parent->act[SIGCHLD - 1];
     spin_unlock(&parent->sig, f);
-    if (a.handler != SIG_IGN && !(a.flags & SA_NOCLDSTOP)) sig_send(parent, 0, SIGCHLD, &(SigInfo){.code = code, .pid = num_in(child->pids, child->nr, parent->pids), .uid = (int32_t)uid_said_to(parent, child->cred.uid), .val = (uint64_t)status});
+    if (a.handler != SIG_IGN && !(code > 3 && (a.flags & SA_NOCLDSTOP))) sig_send(parent, 0, SIGCHLD, &(SigInfo){.code = code, .pid = num, .uid = (int32_t)uid_said_to(parent, child->cred.uid), .val = (uint64_t)status});
 }
 bool sig_child(Proc *parent, Proc *child)
 {
@@ -134,6 +135,7 @@ bool sig_fault_with(int sig, SigInfo with)
     Proc *p = t->proc;
     uint64_t f = spin_lock(&p->sig);
     bool caught = p->act[sig - 1].handler > SIG_IGN && !(t->sigmask & BIT(sig)); /* blocked or not caught: the fault is the end */
+    if (t->traced && !caught) p->act[sig - 1] = (SigAct){0}, t->sigmask &= ~BIT(sig), caught = true; /* but who traces it is asked */
     if (caught) {
         t->sigpending |= BIT(sig), t->fault = with;
         atomic_fetch_or(&t->attention, ATT_SIG); /* seen on the way out of this very exception */
@@ -167,11 +169,10 @@ typedef struct { /* Linux's rt_sigframe: where the handler returns to, a ucontex
     int32_t info[32];
 } SigFrame;
 static_assert(sizeof(SigContext) == 256 && sizeof(SigFrame) == 440 && offsetof(SigFrame, mc) == 48 && offsetof(SigFrame, info) == 312);
-#define FLAGS_USER 0x50dd5ull /* the flags a program may set: the arithmetic ones, trap, direction, resume, alignment check */
 
 static bool on_altstack(Thread *t, uint64_t sp) { return t->alt_size && sp - t->alt_sp - 1 < t->alt_size; }
 /* A saved register image that came back from a program made safe to load: a bit it must not have would fault here. */
-static void fp_sanitize(uint8_t *x)
+void fp_sanitize(uint8_t *x)
 {
     uint32_t mxcsr;
     uint64_t have;
@@ -187,11 +188,38 @@ static void fp_reset(Thread *t) /* as a new program finds them */
     xrstor(t->xsave), this_cpu()->fpu = t;
     irq_restore(f);
 }
+void sig_info_out(int32_t v[32], int sig, const SigInfo *info)
+{
+    memset(v, 0, 128);
+    v[0] = sig, v[1] = info->err, v[2] = info->code;
+    if (sig == SIGCHLD && info->code > 0)
+        v[4] = info->pid, v[5] = info->uid, v[6] = (int32_t)info->val;
+    else if ((FAULTS & BIT(sig)) && info->code > 0) {
+        memcpy(&v[4], &info->val, 8);
+        if (sig == 31) v[6] = info->pid, v[7] = info->uid;
+    } else
+        v[4] = info->pid, v[5] = info->uid, memcpy(&v[6], &info->val, 8);
+}
+void sig_info_in(const int32_t v[32], int sig, SigInfo *info)
+{
+    *info = (SigInfo){.err = v[1], .code = v[2], .pid = v[4], .uid = v[5]};
+    if (sig == SIGCHLD && info->code > 0) info->val = (uint64_t)v[6];
+    else if ((FAULTS & BIT(sig)) && info->code > 0) memcpy(&info->val, &v[4], 8), info->pid = v[6], info->uid = v[7];
+    else memcpy(&info->val, &v[6], 8);
+}
+void sig_mask_set(Thread *t, uint64_t mask)
+{
+    uint64_t f = spin_lock(&t->proc->sig);
+    if (t->restore_mask) t->sigsaved = mask & ~UNBLOCKABLE; /* it is to have that one once it goes on */
+    else set_mask(t->proc, t, mask);
+    spin_unlock(&t->proc->sig, f);
+}
 /* The thread's registers onto its stack, and the thread into the handler. False: there was no stack to put them on. */
 static bool frame_push(Thread *t, Frame *f, int sig, const SigInfo *info, const SigAct *act)
 {
     Proc *p = t->proc;
     bool fault = (FAULTS & BIT(sig)) && info->code > 0;
+    if (t->stepping) f->rflags &= ~0x100ull, t->stepping = false; /* (it is not the program's) */
     uint64_t sp = f->rsp - 128; /* past what the program may keep below its stack pointer */
     if ((act->flags & SA_ONSTACK) && t->alt_size && !on_altstack(t, f->rsp)) sp = t->alt_sp + t->alt_size;
     uint64_t fp = DOWN(sp - (xsave_size + 4), 64), at = DOWN(fp - sizeof(SigFrame), 16) - 8; /* as after a call instruction */
@@ -205,16 +233,8 @@ static bool frame_push(Thread *t, Frame *f, int sig, const SigInfo *info, const 
         .mc = {f->r8, f->r9, f->r10, f->r11, f->r12, f->r13, f->r14, f->r15, f->rdi, f->rsi, f->rbp, f->rbx, f->rdx, f->rax, f->rcx, f->rsp, f->rip,
                f->rflags, (uint16_t)f->cs, 0, 0, (uint16_t)f->ss, fault ? f->err : 0, fault ? f->vec : 0, mask, fault ? info->val : 0, fp, {0}},
         .mask = mask,
-        .info = {sig, info->err, info->code},
     };
-    if (sig == SIGCHLD)
-        fr.info[4] = info->pid, fr.info[6] = (int32_t)info->val;
-    else if (fault) {
-        memcpy(&fr.info[4], &info->val, 8);
-        if (sig == 31) fr.info[6] = info->pid, fr.info[7] = info->uid;
-    }
-    else
-        fr.info[4] = info->pid, fr.info[5] = info->uid, memcpy(&fr.info[6], &info->val, 8);
+    sig_info_out(fr.info, sig, info);
     fl = irq_save();
     xsave(t->xsave); /* the vector and floating-point registers as the program left them; nothing in the kernel changes them */
     irq_restore(fl);
@@ -258,6 +278,7 @@ static long sig_return(Thread *t, Frame *f)
     return 0;
 }
 
+bool cut_short(const Frame *f) { return (long)f->rax == -ERESTART || (long)f->rax == -ENOHAND || (long)f->rax == -EREST; }
 void sig_deliver(Frame *f, long nr)
 {
     Thread *t = this_thread();
@@ -273,7 +294,12 @@ void sig_deliver(Frame *f, long nr)
             thread_die(0);
         }
         atomic_fetch_and(&t->attention, ~(ATT_KILL | ATT_STOP));
-        if (p->stopped) {
+        if (t->trace && (!t->traced || t->poked || (p->stopped && t->passed != p->halts))) {
+            spin_unlock(&p->sig, fl);
+            trace_look(&nr);
+            continue;
+        }
+        if (p->stopped && !t->trace) {
             wq_wait(&p->stop_wait, &p->sig, 0, ATT_KILL);
             if (p->stopped) atomic_fetch_or(&t->attention, ATT_STOP); /* look again */
             if (p->exiting) atomic_fetch_or(&t->attention, ATT_KILL);
@@ -296,15 +322,28 @@ void sig_deliver(Frame *f, long nr)
             info = own ? t->fault : own_info(p, t, sig);
         } else
             p->sigpending &= ~BIT(sig), info = p->info[sig - 1];
+        if (t->traced) { /* he who traces it is told, and says what is to become of it */
+            spin_unlock(&p->sig, fl);
+            if (!(sig = trace_signal(&nr, sig, &info))) continue;
+            fl = spin_lock(&p->sig);
+            if (t->sigmask & BIT(sig)) { /* another one, which has to wait */
+                if (!t->sent) t->sent = kzalloc(64 * sizeof *t->sent);
+                if (t->sent) t->sent[sig - 1] = info;
+                t->sigpending |= BIT(sig);
+                spin_unlock(&p->sig, fl);
+                continue;
+            }
+        }
         SigAct act = p->act[sig - 1];
         bool skip = ignored(p, sig), stop = act.handler == SIG_DFL && (STOPS & BIT(sig)); /* (blocked until now) */
         if ((act.flags & SA_RESETHAND) && act.handler > SIG_IGN) p->act[sig - 1].handler = SIG_DFL;
         spin_unlock(&p->sig, fl);
-        if (stop) proc_kill(nullptr, p->pid, 0, sig);
+        if (stop) proc_halt(p, sig);
         if (skip) continue;
         if (act.handler == SIG_DFL) proc_exit(sig);
-        if (nr >= 0 && (long)f->rax == -ERESTART) { /* the call the signal cut short: again after the handler, or failed */
-            if (act.flags & SA_RESTART)
+        t->due = 0;
+        if (nr >= 0 && cut_short(f)) { /* the call the signal cut short: again after the handler, or failed */
+            if ((act.flags & SA_RESTART) && (long)f->rax == -ERESTART)
                 f->rax = (uint64_t)nr, f->rip -= 2;
             else
                 f->rax = (uint64_t)-EINTR;
@@ -314,8 +353,9 @@ void sig_deliver(Frame *f, long nr)
             kprintf("proc %d (%s): no stack for the handler of signal %d at %lx: killed, signal %d\n", p->pid, p->name, sig, f->rsp, SIGSEGV);
             proc_exit(SIGSEGV);
         }
+        if (t->traced) trace_handler();
     }
-    if (nr >= 0 && (long)f->rax == -ERESTART) f->rax = (uint64_t)nr, f->rip -= 2; /* nothing ran: the call as if never interrupted */
+    if (nr >= 0 && cut_short(f)) f->rax = (uint64_t)nr, f->rip -= 2; /* nothing ran: the call as if never interrupted */
 }
 
 /* ---- alarms and timers ---- */
@@ -770,7 +810,7 @@ long sig_syscall(Thread *t, Frame *f, uint64_t nr, const uint64_t a[6])
     case 131: return sys_sigaltstack(t, a[0], a[1], f->rsp);
     case 129: return sig_queue(p, (int)a[0], 0, (int)a[1], a[2]);                                                                                      /* rt_sigqueueinfo */
     case 297: return (int)a[0] <= 0 || (int)a[1] <= 0 ? -EINVAL : sig_queue(p, (int)a[0], (int)a[1], (int)a[2], a[3]); /* rt_tgsigqueueinfo */
-    case 200: return (int)a[0] <= 0 ? -EINVAL : proc_kill(p, p->pid, (int)a[0], (int)a[1]);                   /* tkill: one of our own threads */
+    case 200: return (int)a[0] <= 0 ? -EINVAL : proc_kill(p, proc_with_tid((int)a[0]), (int)a[0], (int)a[1]);  /* tkill */
     case 234: return (int)a[0] <= 0 || (int)a[1] <= 0 ? -EINVAL : proc_kill(p, (int)a[0], (int)a[1], (int)a[2]); /* tgkill */
     }
     return -ENOSYS;

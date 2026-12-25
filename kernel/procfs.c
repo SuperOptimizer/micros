@@ -231,8 +231,8 @@ static void pid_status(Text *x, const ProcInfo *i)
 {
     uint64_t there, all = count(i->pid, &there) * PAGE / KiB;
     there = there * PAGE / KiB;
-    say(x, "Name:\t%s\nUmask:\t%04o\nState:\t%c (%s)\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\n", i->name, i->umask, i->state,
-        i->state == 'R' ? "running" : i->state == 'S' ? "sleeping" : i->state == 'T' ? "stopped" : "zombie", i->num, i->tid, i->ppid);
+    say(x, "Name:\t%s\nUmask:\t%04o\nState:\t%c (%s)\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t%d\n", i->name, i->umask, i->state,
+        i->state == 'R' ? "running" : i->state == 'S' ? "sleeping" : i->state == 'T' ? "stopped" : i->state == 't' ? "tracing stop" : "zombie", i->num, i->tid, i->ppid, i->tracer);
     Cred c = {0};
     if (!proc_cred(i->pid, &c)) cred_root(&c);
     say(x, "Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nFDSize:\t64\nGroups:\t", uid_said(c.uid), uid_said(c.euid), uid_said(c.suid), uid_said(c.fsuid), gid_said(c.gid), gid_said(c.egid), gid_said(c.sgid), gid_said(c.fsgid));
@@ -328,6 +328,12 @@ char *proc_text(const Node *n, const PidNs *ns, size_t *len) /* the caller's to 
     case PID_COMM: say(&x, "%s\n", i.name); break;
     case PID_CMDLINE: copied(&x, i.pid, false); break;
     case PID_ENVIRON: copied(&x, i.pid, true); break;
+    case PID_AUXV: {
+        Space *s = proc_part(i.pid, PART_SPACE);
+        for (unsigned k = 0; s && k < sizeof s->aux; k++) say(&x, "%c", ((const char *)s->aux)[k]);
+        if (s) space_put(s);
+        break;
+    }
     case PID_MAPS: maps(&x, i.pid); break;
     case PID_LIMITS: limits(&x, i.pid); break;
     case PID_CGROUP: cgroup_path(&x, i.pid); break;
@@ -442,7 +448,7 @@ static void of_process(Node *dir, int pid, int tid) /* a process's directory, or
     } files[] = {{"stat", S_IFREG | 0444, PID_STAT, 1}, {"statm", S_IFREG | 0444, PID_STATM, 1}, {"status", S_IFREG | 0444, PID_STATUS, 1}, {"comm", S_IFREG | 0644, PID_COMM, 1},
                  {"cmdline", S_IFREG | 0444, PID_CMDLINE, 1}, {"environ", S_IFREG | 0400, PID_ENVIRON, 1}, {"maps", S_IFREG | 0444, PID_MAPS, 1}, {"limits", S_IFREG | 0444, PID_LIMITS, 1},
                  {"cgroup", S_IFREG | 0444, PID_CGROUP, 1}, {"mounts", S_IFREG | 0444, PID_MOUNTS, 1}, {"mountinfo", S_IFREG | 0444, PID_MOUNTINFO, 1}, {"oom_score_adj", S_IFREG | 0644, PID_OOM, 1},
-                 {"loginuid", S_IFREG | 0644, PID_LOGINUID, 1}, {"uid_map", S_IFREG | 0644, PID_UIDS, 1}, {"gid_map", S_IFREG | 0644, PID_GIDS, 1}, {"setgroups", S_IFREG | 0644, PID_SETGROUPS, 1}, {"pagemap", S_IFREG | 0400, PID_PAGEMAP, 0}, {"exe", S_IFLNK | 0777, PID_EXE, 1}, {"cwd", S_IFLNK | 0777, PID_CWD, 1},
+                 {"loginuid", S_IFREG | 0644, PID_LOGINUID, 1}, {"uid_map", S_IFREG | 0644, PID_UIDS, 1}, {"gid_map", S_IFREG | 0644, PID_GIDS, 1}, {"setgroups", S_IFREG | 0644, PID_SETGROUPS, 1}, {"pagemap", S_IFREG | 0400, PID_PAGEMAP, 0}, {"mem", S_IFREG | 0600, PID_MEM, 1}, {"auxv", S_IFREG | 0400, PID_AUXV, 1}, {"exe", S_IFLNK | 0777, PID_EXE, 1}, {"cwd", S_IFLNK | 0777, PID_CWD, 1},
                  {"root", S_IFLNK | 0777, PID_ROOT, 1}, {"fd", S_IFDIR | 0500, PID_FDS, 1}, {"fdinfo", S_IFDIR | 0555, PID_FDINFOS, 1}, {"ns", S_IFDIR | 0511, PID_NSS, 1}, {"task", S_IFDIR | 0555, PID_TASKS, 0}};
     if (dir->ents || !dir->nlink) return; /* (somebody is in it still, and it has gone) */
     for (unsigned i = 0; i < countof(files); i++)

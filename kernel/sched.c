@@ -229,6 +229,7 @@ static void user_switch(Cpu *c, Thread *prev, Thread *next)
     }
     if (next->proc && next->xsave) {
         if (c->fpu != next) xrstor(next->xsave), c->fpu = next;
+        if (next->dr || c->dr_on) trace_switch(c, next);
         wrmsr(MSR_FS_BASE, next->fsbase), wrmsr(MSR_KERNEL_GS_BASE, next->gsbase);
         uint64_t root = next->proc->space->root;
         if (c->user_root != root) user_root_set(root);
@@ -356,6 +357,7 @@ Thread *thread_create(void (*fn)(void *), void *arg, const char *name, int cpu, 
     t->cpu = cpus[cpu], t->fn = fn, t->arg = arg;
     strlcpy(t->name, name, sizeof t->name);
     t->stack = stack_get();
+    t->uf = (Frame *)(void *)((char *)t->stack + STACK_SIZE) - 1;
     /* A stack as ctx_switch leaves one: six saved registers (r12 = t), then where to "return" to. */
     uint64_t *sp = (uint64_t *)((char *)t->stack + STACK_SIZE) - 9;
     memset(sp, 0, 9 * 8);
@@ -401,7 +403,7 @@ void thread_as(Thread *new, Thread *t)
 void thread_drop(Thread *t)
 {
     stack_put(t->stack);
-    kfree(t->xsave), kfree(t->sent), rules_put(t->rules), nses_put(t->nses);
+    kfree(t->xsave), kfree(t->sent), kfree(t->dr), rules_put(t->rules), nses_put(t->nses);
     kfree(t);
 }
 void thread_start(Thread *t)
@@ -432,7 +434,7 @@ void thread_join(Thread *t)
     uint64_t f = spin_lock(&t->join_lock);
     while (!t->done) wq_sleep(&t->joiners, &t->join_lock);
     spin_unlock(&t->join_lock, f);
-    kfree(t->xsave), kfree(t->sent), rules_put(t->rules), nses_put(t->nses);
+    kfree(t->xsave), kfree(t->sent), kfree(t->dr), rules_put(t->rules), nses_put(t->nses);
     kfree(t);
 }
 void thread_yield(void)

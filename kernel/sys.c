@@ -427,14 +427,23 @@ static long sys_brk(Space *s, uint64_t addr)
 
 static long put_time(uint64_t ts, uint64_t ns, uint64_t unit) { return copy_out(ts, (uint64_t[2]){ns / 1000000000, ns % 1000000000 / unit}, 16); }
 static bool wall(uint64_t clock) { return clock == 0 || clock == 5 || clock == 8 || clock == 11; } /* the clocks that know the date; the others count from boot */
+/* A call that waits for so long has been interrupted, and nothing came of it: made again, it waits only for the rest. */
+uint64_t call_due(uint64_t until)
+{
+    Thread *t = this_thread();
+    uint64_t due = t->due;
+    t->due = 0;
+    return due ? due : until;
+}
 static long sys_sleep(uint64_t req, uint64_t rem, bool absolute, uint64_t base)
 {
     uint64_t t[2];
     if (copy_in(t, req, 16)) return -EFAULT;
     if (t[1] >= 1000000000 || t[0] >> 33) return -EINVAL;
-    uint64_t ns = t[0] * 1000000000 + t[1], now = now_ns(), until = absolute ? (ns > base ? ns - base : 0) : now + ns;
+    uint64_t ns = t[0] * 1000000000 + t[1], now = now_ns(), until = absolute ? (ns > base ? ns - base : 0) : call_due(now + ns);
     if (until <= now || thread_sleep_until(until, ATT_SIG | ATT_KILL) == TIMEDOUT) return 0;
-    now = now_ns(); /* a signal: how long was left is told, and the call is not made again by itself */
+    now = now_ns(); /* a signal: how long was left is told, and the call is not made again if a handler ran */
+    if (!absolute) this_thread()->due = until;
     if (rem && !absolute) put_time(rem, until > now ? until - now : 0, 1);
     return -EINTR;
 }
@@ -592,12 +601,20 @@ static void side(Thread *t, bool kernel)
     t->in_kernel = kernel;
     irq_restore(f);
 }
-static void call(Frame *f);
+static long call(Frame *f);
 void syscall(Frame *f)
 {
     Thread *t = this_thread();
+    long nr = (long)f->rax;
     side(t, true);
-    call(f);
+    irq_on();
+    if (nr != t->due_nr) t->due = 0;
+    t->due_nr = nr;
+    if (!t->traced || trace_enter(f, &nr)) nr = call(f);
+    if (t->traced) trace_leave(&nr);
+    /* A signal to take, the process's end to join in, or a call that a signal cut short: seen to on the way out, with
+       nothing of the kernel's held. */
+    if (atomic_load(&t->attention) || (nr >= 0 && cut_short(f))) sig_deliver(f, nr);
     side(t, false);
 }
 /* Of a call from a namespace with numbers of its own: those of processes and groups as the kernel has them. */
@@ -622,27 +639,28 @@ static void numbers_in(uint64_t nr, uint64_t a[6])
     case 140: case 141:
         if (!n || n == 1) SET(1, n ? group_real(m) : pid_real(m));
         break;
+    case 101: /* ptrace */
+        if (n) SET(1, pid_real(m));
+        break;
     case 234: case 297: case 312: /* tgkill, rt_tgsigqueueinfo, kcmp: both */
         SET(1, pid_real(m));
         [[fallthrough]];
-    case 121: case 124: case 129: case 142: case 143: case 144: case 145: case 148: case 200: case 203: case 204: case 302: case 434: SET(0, pid_real(n));
+    case 121: case 124: case 129: case 142: case 143: case 144: case 145: case 148: case 200: case 203: case 204: case 302: case 310: case 311: case 434: SET(0, pid_real(n));
     }
     #undef SET
 }
-static void call(Frame *f)
+static long call(Frame *f) /* the call it was, or -1 if it is not one to be made again */
 {
     static atomic_ulong warned[8];
     Thread *t = this_thread();
     Proc *p = t->proc;
     Space *s = p->space;
-    uint64_t nr = f->rax, arg[6] = {f->rdi, f->rsi, f->rdx, f->r10, f->r8, f->r9};
     long r;
-    irq_on();
     if (t->rules && rules_stop(f, &r)) {
         f->rax = (uint64_t)r;
-        if (atomic_load(&t->attention)) sig_deliver(f, -1);
-        return;
+        return -1;
     }
+    uint64_t nr = f->rax, arg[6] = {f->rdi, f->rsi, f->rdx, f->r10, f->r8, f->r9}; /* (as whoever traces it has left them) */
     if (p->pids->level) numbers_in(nr, arg);
     const uint64_t a = arg[0], b = arg[1], c = arg[2], d = arg[3], zero[18] = {0};
     switch (nr) {
@@ -655,8 +673,7 @@ static void call(Frame *f)
         break;
     case 15:                                                                   /* rt_sigreturn: every register is the frame's, rax too */
         sig_syscall(t, f, nr, arg);
-        if (atomic_load(&t->attention)) sig_deliver(f, -1);
-        return;
+        return -1;
     case 24: thread_yield(), r = 0; break;                                     /* sched_yield */
     case 169:                                                                  /* reboot: off, or again */
         r = (uint32_t)a != 0xfee1dead ? -EINVAL : !can(CAP_SYS_BOOT) ? -EPERM : 0;
@@ -678,9 +695,9 @@ static void call(Frame *f)
     case 140: r = proc_nice(p, (int)a, (int)b, nullptr); break;                /* getpriority */
     case 141: r = proc_nice(p, (int)a, (int)b, &(int){(int)c}); break;         /* setpriority */
     case 186: r = t->nr[p->pids->level]; break;                                               /* gettid */
-    case 56: r = proc_clone(f, &(Clone){.flags = a & 0xffffffff, .stack = b, .ptid = c, .pidfd = c, .ctid = d, .tls = arg[4]}); break;                     /* clone */
-    case 57: r = proc_clone(f, &(Clone){0}); break;                          /* fork */
-    case 58: r = proc_clone(f, &(Clone){.flags = 0x4100}); break;                     /* vfork */
+    case 56: r = proc_clone(f, &(Clone){.flags = a & 0xffffffff, .stack = b, .ptid = c, .pidfd = c, .ctid = d, .tls = arg[4], .signal = a & 0xff}); break;                     /* clone */
+    case 57: r = proc_clone(f, &(Clone){.signal = 17}); break;                          /* fork */
+    case 58: r = proc_clone(f, &(Clone){.flags = 0x4100, .signal = 17}); break;                     /* vfork */
     case 59: r = proc_exec(f, a, b, c); break;                                 /* execve */
     case 60: thread_die((int)(a & 0xff) << 8);                                 /* exit: this thread */
     case 231: proc_exit((int)(a & 0xff) << 8);                                 /* exit_group: all of them */
@@ -700,7 +717,10 @@ static void call(Frame *f)
     case 112: r = proc_setsid(p); break;                          /* setsid */
     case 121: r = group_said((int)proc_pgid(p, (int)a, -1)); break;                             /* getpgid */
     case 124: r = group_said((int)proc_getsid(p, (int)a)); break;                                              /* getsid */
-    case 135: r = a == 0xffffffff || !(a & 0xff) ? 0 : -EINVAL; break;          /* personality: Linux's, whatever is asked beside that */
+    case 135: /* personality: Linux's, and what is asked beside that is kept */
+        r = p->persona;
+        if ((uint32_t)a != 0xffffffff) (a & 0xff) ? (void)(r = -EINVAL) : (void)(p->persona = (uint32_t)a);
+        break;
     case 142: r = b ? 0 : -EINVAL; break;                                      /* sched_setparam and the like: there is one way of taking turns */
     case 143: r = b ? copy_out(b, zero, 4) : -EINVAL; break;                   /* sched_getparam */
     case 144: r = b == 0 || b == 3 || b == 5 ? 0 : -EPERM; break;              /* sched_setscheduler: OTHER, BATCH, IDLE */
@@ -726,6 +746,8 @@ static void call(Frame *f)
         r = (long)(wall_ns() / 1000000000);
         if (a && copy_out(a, &r, 8)) r = -EFAULT;
         break;
+    case 101: r = sys_ptrace(p, a, (int)b, c, d); break;
+    case 310: case 311: r = sys_process_vm((int)a, b, c, d, arg[4], arg[5], nr == 311); break;
     case 202: r = futex(t, a, b, c, d, arg[4], arg[5]); break;
     case 203: r = sys_affinity((int)a, b, c, true); break;                     /* sched_setaffinity */
     case 204: r = sys_affinity((int)a, b, c, false); break;                    /* sched_getaffinity */
@@ -761,8 +783,8 @@ static void call(Frame *f)
             kprintf("proc %d (%s): system call %lu is not here\n", p->pid, p->name, nr);
         r = -ENOSYS;
     }
+    if (r == -EINTR && (nr == 7 || nr == 35 || nr == 202 || nr == 230)) r = -EREST; /* poll, sleeps and futexes; select, pause and their like: a stop does not end them */
+    if (r == -EINTR && (nr == 23 || nr == 34 || nr == 130 || nr == 270 || nr == 271)) r = -ENOHAND;
     f->rax = (uint64_t)r;
-    /* A signal to take, the process's end to join in, or a call that a signal cut short: seen to on the way out, with
-       nothing of the kernel's held. */
-    if (atomic_load(&t->attention) || r == -ERESTART) sig_deliver(f, (long)nr);
+    return (long)nr;
 }
