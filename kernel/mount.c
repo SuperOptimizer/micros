@@ -685,8 +685,8 @@ long mount_pivot(Proc *p, Place new, Place old) /* pivot_root */
     long r = 0;
     old = mount_down(old);
     if (TYPE(new.n) != S_IFDIR || TYPE(old.n) != S_IFDIR) r = -ENOTDIR;
-    else if (new.n != new.m->root || was.n != was.m->root || !new.m->parent || !was.m->parent || new.m->ns != ns || was.m->ns != ns || old.m->ns != ns || new.m->stays) r = -EINVAL;
     else if (new.m == was.m || old.m == was.m) r = -EBUSY;
+    else if (new.n != new.m->root || was.n != was.m->root || !new.m->parent || !was.m->parent || new.m->ns != ns || was.m->ns != ns || old.m->ns != ns || new.m->stays) r = -EINVAL;
     else if (new.m->parent->group || was.m->parent->group || old.m->group) r = -EINVAL;
     else {
         mark(new.m);

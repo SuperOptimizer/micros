@@ -5,10 +5,13 @@
 
 enum { KNOB = 128 }; /* so much of what was written to one is kept */
 static Mutex knob;
-static const Node *cores[2]; /* those that core.c wants to know */
+static const char *const known[] = {"core_pattern", "core_uses_pid", "lease-break-time"};
+static const Node *knobs_at[countof(known)]; /* those that the kernel wants to know */
 void knob_said(const char *name, char *to, size_t cap)
 {
-    const Node *n = cores[strcmp(name, "core_pattern") != 0];
+    unsigned i = 0;
+    while (strcmp(known[i], name)) i++;
+    const Node *n = knobs_at[i];
     mutex_lock(&knob);
     strlcpy(to, n && n->link ? n->link : "", cap);
     mutex_unlock(&knob);
@@ -594,7 +597,7 @@ Node *proc_files_init(Node *(*make)(Node *dir, const char *name, uint32_t mode),
     static const struct {
         const char *dir, *name, *text;
     } knobs[] = {{"kernel", "printk", "4\t4\t1\t7\n"}, {"kernel", "printk_devkmsg", "on\n"}, {"kernel", "sysrq", "0\n"}, {"kernel", "kptr_restrict", "1\n"}, {"kernel", "dmesg_restrict", "0\n"},
-                 {"fs", "pipe-max-size", "1048576\n"}, {"kernel", "core_pattern", "core\n"}, {"kernel", "core_pipe_limit", "0\n"}, {"kernel", "core_uses_pid", "0\n"}, {"kernel", "panic", "0\n"}, {"kernel", "pid_max", "4194304\n"},
+                 {"fs", "pipe-max-size", "1048576\n"}, {"kernel", "core_pattern", "core\n"}, {"kernel", "core_pipe_limit", "0\n"}, {"kernel", "core_uses_pid", "0\n"}, {"fs", "lease-break-time", "45\n"}, {"fs", "leases-enable", "1\n"}, {"fs", "aio-max-nr", "65536\n"}, {"fs", "aio-nr", "0\n"}, {"kernel", "panic", "0\n"}, {"kernel", "pid_max", "4194304\n"},
                  {"kernel/yama", "ptrace_scope", "1\n"}, {"user", "max_user_namespaces", "63000\n"}, {"vm", "max_map_count", "65530\n"}, {"vm", "mmap_min_addr", "65536\n"}, {"vm", "swappiness", "60\n"},
                  {"fs/inotify", "max_user_instances", "8192\n"}, {"fs/inotify", "max_user_watches", "1048576\n"}, {"fs", "pipe-user-pages-soft", "16384\n"}, {"fs", "pipe-user-pages-hard", "0\n"},
                  {"fs", "protected_fifos", "1\n"}, {"fs", "protected_hardlinks", "1\n"}, {"fs", "protected_regular", "2\n"}, {"fs", "protected_symlinks", "1\n"}, {"fs", "suid_dumpable", "0\n"}};
@@ -611,8 +614,8 @@ Node *proc_files_init(Node *(*make)(Node *dir, const char *name, uint32_t mode),
     for (unsigned i = 0; i < countof(knobs); i++) {
         n = make(make_path(make, sys, knobs[i].dir), knobs[i].name, S_IFREG | 0644), n->made = PROC_KNOB;
         if ((n->link = kzalloc(KNOB))) memcpy(n->link, knobs[i].text, strlen(knobs[i].text));
-        for (int c = 0; c < 2; c++)
-            if (!strcmp(knobs[i].name, c ? "core_uses_pid" : "core_pattern")) cores[c] = n;
+        for (unsigned c = 0; c < countof(known); c++)
+            if (!strcmp(knobs[i].name, known[c])) knobs_at[c] = n;
     }
     n = make(proc, "cmdline", S_IFREG | 0444), n->ro = (const uint8_t *)cmdline_text(), n->size = strlen((const char *)n->ro);
     for (unsigned i = 0; i < countof(links); i++) {

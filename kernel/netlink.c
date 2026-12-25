@@ -489,6 +489,15 @@ static void spread(int protocol, uint32_t groups, const Sock *not, const void *t
     spin_unlock(&socks, fl);
     mutex_unlock(&one);
 }
+void netlink_say(File *f, const void *t, size_t n) /* the kernel's bytes, to that socket */
+{
+    Addr kernel = {.family = AF_NETLINK};
+    Lot *q = netlink_is(f) ? lot_new((uint32_t)n, &kernel, sizeof kernel) : nullptr;
+    if (!q) return;
+    memcpy(q->data, t, n);
+    if (tray_put(&((Sock *)f->priv)->tray, q, false, 0)) lot_put(q);
+    poll_notify();
+}
 void netlink_uevent(const char *t, size_t n) { spread(UEVENT, 1, nullptr, t, n, &(Addr){.family = AF_NETLINK, .groups = 1}, (uint32_t[3]){0}); }
 
 static void tell(uint32_t group, Out *o) { spread(ROUTE, group, nullptr, o->t, o->n, &(Addr){.family = AF_NETLINK, .groups = group}, (uint32_t[3]){0}); }

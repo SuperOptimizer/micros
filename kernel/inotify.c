@@ -19,13 +19,15 @@ typedef struct Inotify {
 struct Heard {
     struct Heard *next, **prev;   /* the node's */
     struct Heard *inext, **iprev; /* the file's */
-    Inotify *to;
+    Inotify *to; /* or, for F_NOTIFY, null, and */
+    File *f;     /* the open directory (no reference: it goes with that), whose owner gets a signal */
     const Node *n;
     int wd;
     uint32_t mask;
 };
 typedef struct Heard Heard;
 static Spin lock; /* all of it */
+static Heard *dnotes; /* F_NOTIFY's, by `inext` */
 enum { MOST = 16384, O_NONBLOCK = 0x800, O_CLOEXEC = 0x80000 };
 
 static void queue(Inotify *i, int wd, uint32_t mask, uint32_t cookie, const char *name, size_t len) /* lock held */
@@ -52,14 +54,23 @@ void inotify_tell(Node *n, uint32_t mask, uint32_t cookie, const char *name, siz
 {
     if (!n->heard) return;
     bool any = false;
+    File *tell[8];
+    int k = 0;
     uint64_t f = spin_lock(&lock);
     for (Heard *w = n->heard, *next; w; w = next) {
         next = w->next;
-        if (!(w->mask & mask & IN_ALL)) continue;
-        any = true, queue(w->to, w->wd, mask, cookie, name, len);
+        if (!(w->mask & mask & (IN_ALL | IN_RENAMED))) continue;
+        if (!w->to) { /* only of what is done to what is in the directory */
+            if ((!name && !(mask & IN_ATTRIB)) || k == (int)countof(tell)) continue;
+            atomic_fetch_add(&w->f->refs, 1), tell[k++] = w->f;
+            if (w->mask & IN_ONESHOT) drop(w);
+            continue;
+        }
+        any = true, queue(w->to, w->wd, mask & ~IN_RENAMED, cookie, name, len);
         if (w->mask & IN_ONESHOT) queue(w->to, w->wd, IN_IGNORED, 0, nullptr, 0), drop(w);
     }
     spin_unlock(&lock, f);
+    for (int i = 0; i < k; i++) sigio_tell(tell[i], 3 /* POLL_MSG */), file_put(tell[i]);
     if (any) poll_notify();
 }
 void inotify_file(Node *n, uint32_t mask)
@@ -77,6 +88,10 @@ void inotify_gone(Node *n) /* its last reference went */
 {
     uint64_t f = spin_lock(&lock);
     for (Heard *w; (w = n->heard);) {
+        if (!w->to) {
+            drop(w);
+            continue;
+        }
         if (w->mask & IN_DELETE_SELF) queue(w->to, w->wd, IN_DELETE_SELF, 0, nullptr, 0);
         queue(w->to, w->wd, IN_IGNORED, 0, nullptr, 0), drop(w);
     }
@@ -182,6 +197,43 @@ long inotify_watch(File *f, Node *n, uint32_t mask)
     if (TYPE(n) == S_IFDIR) mutex_unlock(&tree);
     kfree(new);
     return r;
+}
+void dnotify_gone(File *f)
+{
+    uint64_t fl = spin_lock(&lock);
+    for (Heard *w = dnotes, *next; w; w = next) {
+        next = w->inext;
+        if (w->f == f) drop(w);
+    }
+    spin_unlock(&lock, fl);
+}
+long dnotify(File *f, int fd, uint32_t what)
+{
+    static const uint32_t is[6] = {IN_ACCESS, IN_MODIFY, IN_CREATE | IN_MOVED_TO, IN_DELETE | IN_MOVED_FROM, IN_RENAMED, IN_ATTRIB};
+    Node *n = f->node;
+    uint32_t mask = what & 1u << 31 ? 0 : IN_ONESHOT;
+    if (!n || TYPE(n) != S_IFDIR) return -ENOTDIR;
+    for (int i = 0; i < 6; i++)
+        if (what >> i & 1) mask |= is[i];
+    if (!(mask & (IN_ALL | IN_RENAMED))) return dnotify_gone(f), 0;
+    Heard *new = kzalloc(sizeof *new);
+    if (!new || sigio_mine(f, fd)) return kfree(new), -ENOMEM;
+    mutex_lock(&tree);
+    for (Ent *e = n->ents; e; e = e->next) e->node->overheard = true;
+    uint64_t fl = spin_lock(&lock);
+    Heard *w = n->heard;
+    while (w && w->f != f) w = w->next;
+    if (w) w->mask = ((w->mask | mask) & ~IN_ONESHOT) | (w->mask & mask & IN_ONESHOT);
+    else {
+        w = new, new = nullptr, w->f = f, w->n = n, w->mask = mask;
+        if ((w->next = n->heard)) w->next->prev = &w->next;
+        if ((w->inext = dnotes)) w->inext->iprev = &w->inext;
+        w->prev = &n->heard, n->heard = w, w->iprev = &dnotes, dnotes = w;
+    }
+    spin_unlock(&lock, fl);
+    mutex_unlock(&tree);
+    kfree(new);
+    return 0;
 }
 long inotify_unwatch(File *f, int wd)
 {

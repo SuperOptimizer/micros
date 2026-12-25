@@ -784,7 +784,8 @@ static long sys_rusage(Thread *t, Proc *p, int who, uint64_t to)
     if (who == 1) thread_times(t, v);
     else if (!who || who == -1) proc_times(p, v);
     else return -EINVAL;
-    return put_rusage(to, who == -1 ? v + 2 : v);
+    if (who != -1) p->peak[0] = MAX(p->peak[0], space_there(p->space));
+    return put_rusage(to, who == -1 ? v + 2 : v, p->peak[who == -1]);
 }
 static long sys_times(Proc *p, uint64_t to)
 {
@@ -981,6 +982,7 @@ static long call(Frame *f) /* the call it was, or -1 if it is not one to be made
     case 318: r = sys_getrandom(a, b, c); break;
     case 434: r = pidfd_open(p, a, b); break;
     case 312: r = sys_kcmp((int)a, (int)b, (int)c, d, arg[4]); break;
+    case 206: case 207: case 208: case 209: case 210: case 333: r = aio_syscall(p, nr, arg); break;
     default:
         if (fs_syscall(p, nr, arg, &r) || sock_syscall(p, nr, arg, &r) || epoll_syscall(p, nr, arg, &r) || ipc_syscall(p, nr, arg, &r)) break;
         /* said once a call: what a program wanted that is not here. Not for the two every program tries and none needs. */

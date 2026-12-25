@@ -39,6 +39,13 @@ typedef struct Sock {
     Ip ip, rip; /* ip 0, ip4(0): any of ours */
     bool early /* it may have an address that is not here yet: IP_FREEBIND */;
     bool shut; /* nothing more is waited for */
+    struct { /* what is to become one datagram with what comes (MSG_MORE, UDP_CORK) */
+        uint8_t *p; /* UDP_MAX bytes */
+        uint32_t n;
+        Ip ip;
+        uint16_t port;
+        bool on;
+    } cork;
     uint8_t tos, says_when /* 1: in microseconds, 2: ns */;
     bool says_ttl, says_tos, says_ttl6, says_tos6; /* ... with what in its head */
     uint64_t patience[2]; /* SO_RCVTIMEO, SO_SNDTIMEO */
@@ -243,7 +250,13 @@ static long refusal(Sock *s) /* said once */
     spin_unlock(&s->lock, f);
     return r;
 }
-static long udp_tx(Sock *s, Where *w, uint64_t n, Ip ip, uint16_t port, Ip from /* any: its own */, int ttl, int tos /* less than 0: its own */)
+static long udp_out_of(Sock *s, const uint8_t *data, uint64_t n, Ip ip, uint16_t port, Ip from, int ttl, int tos) /* all is known */
+{
+    long r = s->refused ? refusal(s) : s->port ? 0 : udp_bind(s, any(s), 0);
+    if (!r) r = udp_send(from, ip, s->port, port, data, n, ttl >= 0 ? (uint8_t)ttl : ip_wide(ip) ? s->ttl_wide : s->ttl, (tos >= 0 ? tos : s->tos) * NET_TOS | NET_WAIT | (s->quiet ? NET_QUIET : 0) | (s->wide ? s->wide : s->card) * NET_CARD) ? -EHOSTUNREACH : (long)n;
+    return r;
+}
+static long udp_tx(Sock *s, Where *w, uint64_t n, Ip ip, uint16_t port, Ip from /* any: its own */, int ttl, int tos /* less than 0: its own */, bool more)
 {
     uint8_t few[1472], *data = few;
     if (!port) ip = s->rip, port = s->rport;
@@ -252,9 +265,25 @@ static long udp_tx(Sock *s, Where *w, uint64_t n, Ip ip, uint16_t port, Ip from 
     if (ip_any(from)) from = s->ip;
     if (n > UDP_MAX || (s->uncut && n > net_mtu(ip) - (is4(ip) ? 28 : 48))) return -EMSGSIZE;
     if (!net_src(ip) || (s->only && is4(ip)) || (!ip_any(from) && is4(from) != is4(ip))) return -ENETUNREACH;
+    if (more || s->cork.on || s->cork.p) {
+        uint8_t *room = kmalloc(UDP_MAX), *whole = nullptr;
+        if (!room) return -ENOBUFS;
+        long e = where_move(w, room, n, false) ? -EFAULT : 0;
+        uint64_t f = spin_lock(&s->lock);
+        uint32_t all = 0;
+        if (!e && s->cork.p && s->cork.n + n > UDP_MAX) e = -EMSGSIZE;
+        if (!e && !s->cork.p) s->cork.p = room, s->cork.n = (uint32_t)n, s->cork.ip = ip, s->cork.port = port, room = nullptr;
+        else if (!e) memcpy(s->cork.p + s->cork.n, room, n), s->cork.n += (uint32_t)n;
+        if (!e && !more && !s->cork.on) whole = s->cork.p, all = s->cork.n, ip = s->cork.ip, port = s->cork.port, s->cork.p = nullptr;
+        spin_unlock(&s->lock, f);
+        kfree(room);
+        if (!whole) return e ? e : (long)n;
+        e = udp_out_of(s, whole, all, ip, port, from, ttl, tos);
+        kfree(whole);
+        return e < 0 ? e : (long)n;
+    }
     if (n > sizeof few && !(data = kmalloc(n))) return -ENOBUFS;
-    long r = where_move(w, data, n, false) ? -EFAULT : s->refused ? refusal(s) : s->port ? 0 : udp_bind(s, any(s), 0);
-    if (!r) r = udp_send(from, ip, s->port, port, data, n, ttl >= 0 ? (uint8_t)ttl : ip_wide(ip) ? s->ttl_wide : s->ttl, (tos >= 0 ? tos : s->tos) * NET_TOS | NET_WAIT | (s->quiet ? NET_QUIET : 0) | (s->wide ? s->wide : s->card) * NET_CARD) ? -EHOSTUNREACH : (long)n;
+    long r = where_move(w, data, n, false) ? -EFAULT : udp_out_of(s, data, n, ip, port, from, ttl, tos);
     if (data != few) kfree(data);
     return r;
 }
@@ -296,7 +325,7 @@ static long udp_rx(Sock *s, Where *w, uint64_t n, bool nonblock, uint64_t flags,
 static long sock_tx(File *f, uint64_t ubuf, uint64_t n, uint64_t flags, Ip ip, uint16_t port)
 {
     Sock *s = f->priv;
-    if (s->type == DGRAM) return udp_tx(s, &(Where){.at = ubuf, .left = n}, n, ip, port, 0, -1, -1);
+    if (s->type == DGRAM) return udp_tx(s, &(Where){.at = ubuf, .left = n}, n, ip, port, 0, -1, -1, flags & 0x8000);
     long r = tcp_write(s->tcp, ubuf, n, (f->flags & O_NONBLOCK) || (flags & MSG_DONTWAIT));
     Thread *t = this_thread();
     if (r == -EPIPE && !(flags & MSG_NOSIGNAL)) sig_send(t->proc, t->tid, 13 /* SIGPIPE */, nullptr);
@@ -316,7 +345,7 @@ static long many(File *f, void *w, uint64_t total, bool write)
 {
     Sock *s = f->priv;
     if (s->type == STREAM) return -ENOSYS;
-    return write ? udp_tx(s, w, total, 0, 0, 0, -1, -1) : udp_rx(s, w, total, f->flags & O_NONBLOCK, 0, 0, 0, nullptr);
+    return write ? udp_tx(s, w, total, 0, 0, 0, -1, -1, false) : udp_rx(s, w, total, f->flags & O_NONBLOCK, 0, 0, 0, nullptr);
 }
 static uint32_t sock_poll(File *f, uint32_t *stamp)
 {
@@ -338,7 +367,7 @@ static void sock_close(File *f)
         if ((*s->prev = s->next)) s->next->prev = s->prev;
         spin_unlock(&mine, fl);
     }
-    joined_end(&s->joined);
+    joined_end(&s->joined), kfree(s->cork.p);
     if (s->port) udp_unlisten(s, s->port);
     for (Dgram *d = s->head, *next; d; d = next) next = d->next, kfree(d);
     net_enter(was), net_put(s->net), kfree(s);
@@ -460,6 +489,16 @@ static long tcp_option(Sock *s, uint64_t level, uint64_t opt, uint64_t at, uint6
     }
     if (len < 4 || copy_in(v, at, MIN(len, 8))) return len < 4 ? 0 : -EFAULT;
     if (level == 1 && (opt == 8 || opt == 33) && !s->tcp) s->most = (uint32_t)MIN(MAX(2ll * v[0], 2304), (long long)UDP_QUEUE);
+    if (level == 17 && opt == 1) { /* UDP_CORK */
+        uint64_t f = spin_lock(&s->lock);
+        uint8_t *whole = v[0] ? nullptr : s->cork.p;
+        const uint32_t n = s->cork.n;
+        s->cork.on = v[0];
+        if (whole) s->cork.p = nullptr;
+        spin_unlock(&s->lock, f);
+        const long r = whole ? udp_out_of(s, whole, n, s->cork.ip, s->cork.port, s->ip, -1, -1) : 0;
+        return kfree(whole), r < 0 ? r : 0;
+    }
     if (!s->tcp) return 0;
     if (level == 1 && (opt == 7 || opt == 32 || opt == 8 || opt == 33)) tcp_want(s->tcp, opt == 7 || opt == 32 ? TCP_SMOST : TCP_RMOST, v[0] < 0 ? 0 : 2ull * (uint32_t)v[0]);
     if (level == 1 && opt == 13) tcp_want(s->tcp, TCP_HARD, len >= 8 && v[0] && !v[1]);
@@ -513,7 +552,7 @@ static long sock_msg(File *f, uint64_t umsg, uint64_t flags, bool send)
         Where w;
         uint64_t room;
         if ((r = msg_in(umsg, &m, &w, &room))) return r;
-        if (send) return udp_tx(s, &w, room, to, port, from, ttl, tos);
+        if (send) return udp_tx(s, &w, room, to, port, from, ttl, tos, flags & 0x8000);
         r = udp_rx(s, &w, room, (f->flags & O_NONBLOCK) || (flags & MSG_DONTWAIT), flags | MSG_TRUNC, m.name, umsg + 8, &came);
         if (r < 0) return r;
         cut = (uint64_t)r > room, total = cut && !(flags & MSG_TRUNC) ? (long)room : r;
@@ -707,6 +746,10 @@ bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
     NetNs *was = net_enter(s->net);
     switch (nr) {
     case 42: /* connect */
+        if (tcp && a[2] >= 2 && !copy_in(&port, a[1], 2) && !port) {
+            tcp_disconnect(s->tcp), *r = 0;
+            break;
+        }
         if (!tcp && a[2] >= 2 && !copy_in(&port, a[1], 2) && !port) *r = 0; /* AF_UNSPEC: not any more */
         else if ((*r = addr_in(s, a[1], a[2], &ip, &port, !tcp))) break;
         if (ip_any(ip) && port) ip = ip ? ip4(0x7f000001) : 1;

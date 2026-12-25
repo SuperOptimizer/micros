@@ -173,6 +173,7 @@ void space_put(Space *s) /* not the one this processor is on, if it is the last 
         if (s->image[i]) image_put(s->image[i]);
     for (Vma *v = s->vmas, *n; v; v = n) n = v->next, kfree(v);
     for (Vma *v = s->unforked, *n; v; v = n) n = v->next, kfree(v);
+    aio_drop(s);
     for (Vma *v = s->undumped, *n; v; v = n) n = v->next, kfree(v);
     for (Vma *v = s->wiped, *n; v; v = n) n = v->next, kfree(v);
     for (Vma *v = s->locked, *n; v; v = n) n = v->next, kfree(v);
@@ -315,6 +316,7 @@ void thread_die(int status)
     tty_leave(p, true);
     sem_exit(p);
     if (p->space->shms && atomic_load(&p->space->refs) == 1) shm_drop(p->space, 0, USER_END); /* (while it is known who that is) */
+    p->peak[0] = MAX(p->peak[0], space_there(p->space));
     thread_leave_user();
     space_put(p->space), files_put(p->files), place_put(p->cwd), place_put(p->root), ns_put((Ns *)p->ns), kfree(p->exe);
     nses_put(t->nses), t->nses = nullptr;
@@ -430,21 +432,30 @@ void proc_times(Proc *p, uint64_t t[4])
     t[2] = p->kids[0], t[3] = p->kids[1];
     spin_unlock(&procs, f);
 }
-long put_rusage(uint64_t to, const uint64_t t[2])
+uint64_t space_there(const Space *s)
 {
-    uint64_t r[18] = {t[0] / 1000000000, t[0] % 1000000000 / 1000, t[1] / 1000000000, t[1] % 1000000000 / 1000};
+    uint64_t n = 0;
+    for (uint64_t va = 0; (va = uvm_next(s->root, va, USER_END, true)) < USER_END;) {
+        const UvmRun r = uvm_run(s->root, va);
+        n += r.there, va = r.end;
+    }
+    return n * PAGE;
+}
+long put_rusage(uint64_t to, const uint64_t t[2], uint64_t peak)
+{
+    uint64_t r[18] = {t[0] / 1000000000, t[0] % 1000000000 / 1000, t[1] / 1000000000, t[1] % 1000000000 / 1000, peak / KiB};
     return copy_out(to, r, sizeof r);
 }
 /* A child's end, or that it stopped or goes on: its number and *status, and its time; 0: not yet, and nobody was to wait; or an error. KEEP: it stays
    to be asked about again. */
 enum { NOHANG = 1, STOPPED = 2, ENDED = 4, CONTINUED = 8, KEEP = 0x1000000, WALL = 0x40000000, ANY_WAIT = 0xe0000000 /* WNOTHREAD, WALL, WCLONE */ }; /* waitid(2)'s, and wait4's but for ENDED, which it always means */
-static long wait_for(Proc *p, long pid, uint32_t how, int *status, uint64_t t[2], int *code /* siginfo's */)
+static long wait_for(Proc *p, long pid, uint32_t how, int *status, uint64_t t[3] /* and its peak */, int *code /* siginfo's */)
 {
     uint64_t f = spin_lock(&procs);
     for (;;) {
         Proc **pp = &p->children, *c;
         bool any = false;
-        t[0] = t[1] = 0;
+        t[0] = t[1] = t[2] = 0;
         int id = trace_wait(p, pid, how & KEEP, status, code, t, &any);
         if (id) {
             spin_unlock(&procs, f);
@@ -468,8 +479,8 @@ static long wait_for(Proc *p, long pid, uint32_t how, int *status, uint64_t t[2]
             bool keep = how & KEEP;
             id = called(c, p->pids), *code = c->status & 0x80 ? 3 : c->status & 0x7f ? 2 : 1;
             *status = c->status;
-            t[0] = c->spent[0] + c->kids[0], t[1] = c->spent[1] + c->kids[1];
-            if (!keep) *pp = c->sibling, unlist(c), p->kids[0] += t[0], p->kids[1] += t[1];
+            t[0] = c->spent[0] + c->kids[0], t[1] = c->spent[1] + c->kids[1], t[2] = MAX(c->peak[0], c->peak[1]);
+            if (!keep) *pp = c->sibling, unlist(c), p->kids[0] += t[0], p->kids[1] += t[1], p->peak[1] = MAX(p->peak[1], t[2]);
             spin_unlock(&procs, f);
             if (!keep) reap(c);
             return id;
@@ -487,17 +498,17 @@ static long wait_for(Proc *p, long pid, uint32_t how, int *status, uint64_t t[2]
 long proc_wait4(Proc *p, long pid, uint64_t ustatus, uint64_t options, uint64_t rusage)
 {
     int status, code;
-    uint64_t t[2];
+    uint64_t t[3];
     if (options & ~(uint64_t)(NOHANG | STOPPED | CONTINUED | ANY_WAIT)) return -EINVAL;
     if (pid == -0x80000000l) return -ESRCH;
     long r = wait_for(p, pid, (options & (NOHANG | STOPPED | CONTINUED | ANY_WAIT)) | ENDED, &status, t, &code);
-    return r > 0 && ((ustatus && copy_out(ustatus, &status, 4)) || (rusage && put_rusage(rusage, t))) ? -EFAULT : r;
+    return r > 0 && ((ustatus && copy_out(ustatus, &status, 4)) || (rusage && put_rusage(rusage, t, t[2]))) ? -EFAULT : r;
 }
 long proc_waitid(Proc *p, int which, long id, uint64_t uinfo, uint64_t options, uint64_t rusage)
 {
     enum { P_ALL, P_PID, P_PGID, P_PIDFD };
     int32_t info[32] = {0}, status, code = 0;
-    uint64_t t[2];
+    uint64_t t[3];
     bool nowait = false;
     if (which == P_PIDFD) {
         File *f = fd_get(p, (uint64_t)id);
@@ -513,7 +524,7 @@ long proc_waitid(Proc *p, int which, long id, uint64_t uinfo, uint64_t options, 
         info[0] = 17, info[4] = (int)r, info[2] = code; /* 1 it ended, 2 was killed, 4 is stopped by us who trace it, 5 stopped, 6 goes on */
         info[6] = code == 6 ? 18 : code == 2 || code == 3 ? status & 0x7f : status >> 8;
     }
-    return (uinfo && copy_out(uinfo, info, sizeof info)) || (r && rusage && put_rusage(rusage, t)) ? -EFAULT : 0;
+    return (uinfo && copy_out(uinfo, info, sizeof info)) || (r && rusage && put_rusage(rusage, t, t[2])) ? -EFAULT : 0;
 }
 bool proc_info(int pid, int tid, const PidNs *ns, ProcInfo *i)
 {
@@ -1580,8 +1591,10 @@ long proc_exec(Frame *f, int dirfd, uint64_t upath, uint64_t uargv, uint64_t uen
     alarm_cancel(p, false);
     if (t->robust) futex_robust(t);
     char *was = p->exe;
+    const uint64_t there = space_there(old);
     fl = spin_lock(&p->sig); /* (others look: proc_part) */
     p->execing--, p->ran = true;
+    p->peak[0] = MAX(p->peak[0], there);
     p->space = s, p->exe = exe, cred.groups = p->cred.groups, p->cred = cred;
     if (cred.raised) p->pdeath = 0;
     user_root_set(s->root);

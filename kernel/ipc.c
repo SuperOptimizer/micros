@@ -640,6 +640,8 @@ struct Mq {
     uint32_t stamp;
     int tell, sig;   /* the process that wants to hear when there is something after there was nothing; 0: none. sig 0: it only holds the place */
     uint64_t value;
+    File *line;       /* SIGEV_THREAD: a netlink socket that is told instead, */
+    uint8_t word[32]; /* with these bytes, of which the last says why */
 };
 enum { MQ_MOST = 10, MQ_BIG = 8192, MQ_ANY = 65536, MQ_ANY_BIG = 16 << 20 };
 static Mq *mq_new(long most, long big)
@@ -671,13 +673,20 @@ static uint32_t mq_poll(File *f, uint32_t *stamp)
     spin_unlock(&q->lock, fl);
     return r;
 }
+static void said(File *line, uint8_t word[32], int why /* 1: there is something, 2: it is not to be told any more */)
+{
+    if (!line) return;
+    word[31] = (uint8_t)why, netlink_say(line, word, 32), file_put(line);
+}
 static void mq_close(File *f)
 {
     Mq *q = f->node->mq;
     Proc *p = this_thread()->proc;
     uint64_t fl = spin_lock(&q->lock);
-    if (p && q->tell == p->pid) q->tell = q->sig = 0;
+    File *line = nullptr;
+    if (p && q->tell == p->pid) q->tell = q->sig = 0, line = q->line, q->line = nullptr;
     spin_unlock(&q->lock, fl);
+    said(line, q->word, 2);
 }
 const FileOps mq_ops = {.read = mq_read, .write = mq_write, .poll = mq_poll, .close = mq_close};
 static long mq_name(char t[256], uint64_t uname)
@@ -774,13 +783,14 @@ static long sys_mq_send(Proc *p, uint64_t fd, uint64_t umsg, uint64_t n, uint64_
     if (n > (uint64_t)q->big) r = -EMSGSIZE;
     int tell = 0, sig = 0;
     uint64_t value = 0;
+    File *line = nullptr;
     uint64_t fl = spin_lock(&q->lock);
     while (m && !r) {
         if (q->count < q->most) {
             Letter **at = &q->head;
             while (*at && (*at)->type >= (long)prio) at = &(*at)->next;
             m->type = (long)prio, m->next = *at, *at = m, m = nullptr;
-            if (!q->count++ && !q->waiting && q->tell) tell = q->tell, sig = q->sig, value = q->value, q->tell = q->sig = 0; /* told once */
+            if (!q->count++ && !q->waiting && q->tell) tell = q->tell, sig = q->sig, value = q->value, line = q->line, q->tell = q->sig = 0, q->line = nullptr; /* told once */
             q->bytes += (long)n, q->stamp++;
             wq_wake(&q->readers, 1);
             break;
@@ -792,6 +802,7 @@ static long sys_mq_send(Proc *p, uint64_t fd, uint64_t umsg, uint64_t n, uint64_
         }
     }
     spin_unlock(&q->lock, fl);
+    said(line, q->word, 1);
     kfree(m), file_put(f);
     if (tell && sig) proc_kill_with(nullptr, tell, 0, sig, &(SigInfo){.code = -3 /* SI_MESGQ */, .pid = p->pid, .uid = (int32_t)p->cred.uid, .val = value});
     if (!r) poll_notify();
@@ -833,21 +844,29 @@ static long sys_mq_notify(Proc *p, uint64_t fd, uint64_t uevent)
         uint64_t value;
         int32_t sig, how;
     } e;
-    File *f;
+    File *f, *line = nullptr;
+    uint8_t word[32], old[32];
     long r;
     if (uevent) {
         if (copy_in(&e, uevent, sizeof e)) return -EFAULT;
-        if (e.how != 0 && e.how != 1) return e.how == 2 ? -ENOSYS /* (a thread of the program's: that is told by a socket, for which there is nothing here) */ : -EINVAL;
+        if (e.how < 0 || e.how > 2) return -EINVAL;
+        if (e.how == 2) { /* a thread of the program's reads a socket */
+            if (copy_in(word, e.value, 32)) return -EFAULT;
+            if (!(line = fd_get(p, (uint32_t)e.sig))) return -EBADF;
+            if (!netlink_is(line)) return file_put(line), -ENOTSOCK;
+        }
         if (!e.how && (e.sig < 1 || e.sig > 64)) return -EINVAL;
     }
     Mq *q = mq_of(p, fd, 2, &f, &r);
-    if (!q) return r;
+    if (!q) return line ? file_put(line) : (void)0, r;
     uint64_t fl = spin_lock(&q->lock);
     if (!uevent) {
-        if (q->tell == p->pid) q->tell = q->sig = 0;
+        if (q->tell == p->pid) q->tell = q->sig = 0, line = q->line, q->line = nullptr, memcpy(old, q->word, 32);
     } else if (q->tell) r = -EBUSY;
-    else q->tell = p->pid, q->sig = e.how ? 0 : e.sig, q->value = e.value;
+    else q->tell = p->pid, q->sig = e.how ? 0 : e.sig, q->value = e.value, q->line = line, line ? memcpy(q->word, word, 32) : nullptr, line = nullptr;
     spin_unlock(&q->lock, fl);
+    if (line && !uevent) said(line, old, 2), line = nullptr;
+    if (line) file_put(line);
     file_put(f);
     return r;
 }

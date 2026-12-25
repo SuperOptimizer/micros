@@ -864,6 +864,7 @@ typedef enum { TCP_SMOST, TCP_RMOST, TCP_RPATIENCE, TCP_WPATIENCE, TCP_HARD, TCP
 void tcp_want(Tcp *c, TcpWant what, uint64_t v); /* what a socket's options say of it; times in ns */
 bool tcp_listens(const Tcp *c), tcp_over(const Tcp *c);
 uint32_t tcp_left(Tcp *c, bool out);
+void tcp_disconnect(Tcp *c);
 long tcp_shutdown(Tcp *c, bool rd, bool wr);                      /* nothing more will be read, or written; a listener does not listen any more */
 void tcp_gone(NetNs *net);
 void tcp_close(Tcp *c);                                           /* the process is done with it; it ends by itself */
@@ -901,7 +902,7 @@ bool initrd_next(uint64_t *pos, InitrdFile *f); /* the file at *pos (0 at first)
    that a signal interrupted before it did anything, to be made again or to fail with EINTR (sig.c). */
 enum { EPERM = 1, ENOENT = 2, ESRCH = 3, EINTR = 4, EIO = 5, ENXIO = 6, E2BIG = 7, ENOEXEC = 8, EBADF = 9, ECHILD = 10, EAGAIN = 11, ENOMEM = 12,
        EACCES = 13, EFAULT = 14, ENOTBLK = 15, EBUSY = 16, EEXIST = 17, EXDEV = 18, EROFS = 30, ENODEV = 19, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ENFILE = 23,
-       EMFILE = 24, ENOTTY = 25, ETXTBSY = 26, EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EPIPE = 32, EDOM = 33, ERANGE = 34, EDEADLK = 35, ENAMETOOLONG = 36, ENOLCK = 37, ENOSYS = 38, ENODATA = 61,
+       EMFILE = 24, ENOTTY = 25, ETXTBSY = 26, EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EPIPE = 32, ESTALE = 116, EDOM = 33, ERANGE = 34, EDEADLK = 35, ENAMETOOLONG = 36, ENOLCK = 37, ENOSYS = 38, ENODATA = 61,
        ENOTEMPTY = 39, ELOOP = 40, EOVERFLOW = 75, ENOTSOCK = 88, EDESTADDRREQ = 89, EMSGSIZE = 90, EPROTOTYPE = 91, EPROTONOSUPPORT = 93, EOPNOTSUPP = 95,
        EAFNOSUPPORT = 97, ENOPROTOOPT = 92, ESOCKTNOSUPPORT = 94, ECANCELED = 125, EADDRINUSE = 98, EADDRNOTAVAIL = 99, ENETDOWN = 100, ENETUNREACH = 101, ECONNABORTED = 103, ECONNRESET = 104, ENOBUFS = 105,
        EISCONN = 106, ENOTCONN = 107, ETIMEDOUT = 110, ECONNREFUSED = 111, EHOSTUNREACH = 113, EALREADY = 114, EINPROGRESS = 115,
@@ -1044,6 +1045,7 @@ typedef struct Space_ { /* an address space and what is where in it: shared by a
     Vma *unforked;      /* the ranges, of all that is mapped, that a child is not to have (MADV_DONTFORK), in the same order */
     Vma *locked;        /* and those that mlock has been asked for: nothing is ever taken from a process anyway */
     Vma *wiped;         /* and those that a child has without their contents (MADV_WIPEONFORK) */
+    struct Aio *aios;   /* aio.c */
     struct ShmAt *shms; /* where System V's shared memory is (ipc.c) */
     DevMap *devs;       /* of them, those that are a device's */
     Image *image[2];    /* the pages it shares with others that run the same program, and the same dynamic linker, or null */
@@ -1126,8 +1128,10 @@ void sem_exit(Proc *p);
 void shm_drop(Space *s, uint64_t start, uint64_t end);
 bool shm_fork(Space *to, const Space *from);
 void shm_mapped(Space *s, void *at, void *m, uint64_t addr, uint64_t len);
-long file_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64_t flags, File *file, uint64_t off, void *at, void *m); /* sys.c */
 long mem_unmap(Space *s, uint64_t addr, uint64_t len);
+long aio_syscall(Proc *p, uint64_t nr, const uint64_t a[6]);
+void aio_drop(Space *s);
+long file_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64_t flags, File *file, uint64_t off, void *at, void *m); /* sys.c */
 extern UserNs user0;
 extern PidNs pids0;
 extern Nses nses0;
@@ -1207,6 +1211,7 @@ struct Proc {
     struct Queued *queued; /* (sig) real-time signals that have come more than once */
     uint32_t nqueued;
     uint64_t spent[2]; /* by threads that have ended (sig) */
+    uint64_t peak[2];  /* bytes of memory that it had at most, when somebody looked, and the most that a child had that was waited for */
     uint64_t kids[2];  /* by children that have been waited for, and theirs (proc.c's lock) */
     /* its place among the others and its end: all under proc.c's lock */
     Proc *parent, *children, *sibling, *next; /* next: in the list of all processes */
@@ -1240,7 +1245,8 @@ long proc_exec(Frame *f, int dirfd, uint64_t upath, uint64_t uargv, uint64_t uen
 long proc_clock(int clock, uint64_t *ns);
 long proc_wait4(Proc *p, long pid, uint64_t status, uint64_t options, uint64_t rusage);
 void proc_times(Proc *p, uint64_t t[4]); /* ns: by the program, by the kernel for it, and both by the children it has waited for */
-long put_rusage(uint64_t to, const uint64_t t[2]); /* as getrusage says it, with nothing else counted */
+uint64_t space_there(const Space *s); /* bytes of it that are in memory */
+long put_rusage(uint64_t to, const uint64_t t[2], uint64_t peak); /* as getrusage says it, with nothing else counted */
 long proc_pgid(Proc *p, int pid, int set);
 long proc_setsid(Proc *p);
 long proc_getsid(Proc *p, int pid);

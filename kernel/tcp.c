@@ -1019,6 +1019,20 @@ uint32_t tcp_left(Tcp *c, bool out) /* what is there to be read; or what the oth
     spin_unlock(&c->lock, f);
     return n;
 }
+void tcp_disconnect(Tcp *c) /* connect(2) to nowhere: what there is ends, and the socket is as new, but for its port */
+{
+    uint64_t f = spin_lock(&c->lock);
+    if (c->state == LISTEN) deafen(c);
+    else if (c->state != CLOSED) abort_conn(c, 0);
+    spin_acquire(&table), hash_out(c), spin_release(&table);
+    c->rip = 0, c->rport = 0, c->err = 0;
+    c->rd_shut = c->wr_shut = c->fin_sent = c->rcv_fin = c->fin_ahead = c->asked = c->answers = c->hasty = false;
+    c->s_head = c->s_len = c->r_head = c->r_len = 0, c->snd_ws = 0, c->rcv_ws = WSCALE, c->sack = true, c->adv = 0, c->snd_wnd = 0;
+    c->mode = c->dups = c->tries = c->nsacked = c->nahead = c->asks = 0, c->owed = c->seg = 0, c->timed_at = c->srtt = c->rttvar = 0;
+    c->mss = 536, c->rto = 1000 * MS, c->cwnd = 10 * MSS, c->ssthresh = BUF;
+    spin_unlock(&c->lock, f);
+    poll_notify();
+}
 long tcp_shutdown(Tcp *c, bool rd, bool wr)
 {
     uint64_t f = spin_lock(&c->lock);

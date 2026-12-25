@@ -774,7 +774,7 @@ static long sys_signalfd(Proc *p, int fd, uint64_t uset, uint64_t size, uint64_t
     if (size != 8 || (flags & ~(uint64_t)(O_NONBLOCK | O_CLOEXEC))) return -EINVAL;
     if (copy_in(&set, uset, 8)) return -EFAULT;
     set &= ~UNBLOCKABLE;
-    if (fd >= 0) { /* others from now on */
+    if (fd != -1) { /* others from now on */
         File *f = fd_get(p, (uint64_t)fd);
         bool is = f && f->ops == &sfd_ops;
         if (is) *(uint64_t *)f->priv = set, poll_notify();

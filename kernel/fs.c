@@ -823,10 +823,10 @@ void file_put(File *f)
 {
     if (atomic_fetch_sub(&f->refs, 1) != 1) return;
     if (f->watch) epoll_gone(f);
-    if (f->owned) sigio_gone(f);
+    if (f->owned) lease_gone(f), dnotify_gone(f), sigio_gone(f);
     if (f->ops->close) f->ops->close(f);
     locks_drop(f, f);
-    if (f->ops == &reg_ops && f->node && (f->flags & O_ACCMODE) && f->mount) atomic_fetch_sub(&f->node->writers, 1);
+    if (f->ops == &reg_ops && f->node && f->mount) atomic_fetch_sub(f->flags & O_ACCMODE ? &f->node->writers : &f->node->readers, 1);
     if (f->node && f->ops != &path_ops) inotify_did(f->node, f->flags & O_ACCMODE ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE);
     place_put((Place){f->mount, f->node});
     if (f->held) node_put(f->held);
@@ -995,6 +995,7 @@ static long open_place(Proc *p, Place at /* the references are taken */, uint64_
     if (!r && !new && ops != &path_ops) r = node_may(n, (acc == O_RDONLY ? 4 : acc == O_WRONLY ? 2 : 6) | (flags & O_TRUNC ? 2 : 0));
     if (!r && TYPE(n) == S_IFREG && (acc || (flags & O_TRUNC)) && !new) r = mount_ro(at.m);
     if (!r && ops == &reg_ops && (acc || (flags & O_TRUNC)) && image_runs(n)) r = -ETXTBSY;
+    if (!r && ops == &reg_ops && n->leases) r = lease_break(n, acc || (flags & O_TRUNC), !(flags & O_NONBLOCK));
     if (!r && (TYPE(n) == S_IFCHR || TYPE(n) == S_IFBLK) && ops != &path_ops && at.m && (at.m->flags & MOUNT_NODEV)) r = -EACCES;
     if (!r && (n->made == PID_ENVIRON || n->made == PID_MAPS || n->made == PID_SMAPS || n->made == PID_PAGEMAP || n->made == PID_MEM || n->made == PID_AUXV) && ops != &path_ops && !proc_sees(n->pid)) r = -EACCES;
     if (!r && TYPE(n) == S_IFREG && (flags & O_TRUNC) && acc && !new) ids_off(n);
@@ -1005,7 +1006,7 @@ static long open_place(Proc *p, Place at /* the references are taken */, uint64_
         return r ? r : -ENOMEM;
     }
     f->mount = at.m;
-    if (ops == &reg_ops && acc) atomic_fetch_add(&n->writers, 1);
+    if (ops == &reg_ops) atomic_fetch_add(acc ? &n->writers : &n->readers, 1);
     if (n->made == PID_UIDS || n->made == PID_GIDS || n->made == PID_SETGROUPS) {
         Ns *u = proc_ns(n->pid, 0, NS_USER);
         if (u) f->priv = (void *)user_opened((UserNs *)u, n->made != PID_UIDS), ns_put(u);
@@ -1107,6 +1108,53 @@ static long sys_open(Proc *p, uint64_t dirfd, uint64_t upath, uint64_t flags, ui
     } else
         n = resolve(p, dirfd, upath, !(flags & O_NOFOLLOW), nullptr, &err);
     return n.n ? open_place(p, n, flags, new) : err;
+}
+/* A file by a number instead of a name (name_to_handle_at, open_by_handle_at): on volumes only, whose files all have a node. */
+typedef struct {
+    uint32_t bytes;
+    int32_t type;
+    uint64_t ino, born;
+} Handle;
+static long sys_handle(Proc *p, uint64_t dirfd, uint64_t upath, uint64_t uh, uint64_t umount, uint64_t flags)
+{
+    enum { FID = 0x200 };
+    long err = 0;
+    Handle h;
+    if (flags & ~(uint64_t)(0x400 /* FOLLOW */ | AT_EMPTY_PATH | FID)) return -EINVAL;
+    Place at = (flags & AT_EMPTY_PATH) && is_empty(upath) ? place_of(p, dirfd) : resolve(p, dirfd, upath, flags & 0x400, nullptr, &err);
+    if (!at.n) return err ? err : -EBADF;
+    const uint32_t need = sizeof h - 8;
+    if (!at.n->vol) err = -EOPNOTSUPP;
+    else if (copy_in(&h, uh, 8)) err = -EFAULT;
+    else if (h.bytes > 128) err = -EINVAL;
+    else {
+        err = h.bytes < need ? -EOVERFLOW : 0;
+        h = (Handle){need, 0x81, at.n->ino, at.n->vol->dev};
+        const int id = at.m ? at.m->id : 0;
+        if (copy_out(uh, &h, err ? 8 : sizeof h) || copy_out(umount, &id, 4)) err = -EFAULT;
+    }
+    place_put(at);
+    return err;
+}
+static long sys_by_handle(Proc *p, uint64_t mfd, uint64_t uh, uint64_t flags)
+{
+    Handle h;
+    if (copy_in(&h, uh, 8)) return -EFAULT;
+    if (!h.bytes || h.bytes > 128) return -EINVAL;
+    if (!can(CAP_DAC_READ_SEARCH)) return -EPERM;
+    Place at = place_of(p, mfd);
+    if (!at.n) return -EBADF;
+    Node *n = nullptr;
+    if (h.bytes == sizeof h - 8 && copy_in(&h, uh, sizeof h)) return place_put(at), -EFAULT;
+    if (h.bytes == sizeof h - 8 && h.type == 0x81 && at.n->vol && at.n->vol->dev == h.born) {
+        mutex_lock(&tree);
+        for (n = at.n->vol->nodes; n && (n->ino != h.ino || !(n->nlink || TYPE(n) == S_IFDIR)); n = n->vnext) {}
+        if (n) node_ref(n);
+        mutex_unlock(&tree);
+    }
+    Mount *m = mount_ref(at.m);
+    place_put(at);
+    return n ? open_place(p, (Place){m, n}, flags, false) : (mount_put(m), -ESTALE);
 }
 static long sys_openat2(Proc *p, uint64_t dirfd, uint64_t upath, uint64_t uhow, uint64_t size)
 {
@@ -1633,7 +1681,7 @@ static long sys_rename(Proc *p, uint64_t odirfd, uint64_t uold, uint64_t ndirfd,
         static uint32_t cookie; /* (tree) */
         uint32_t dir = ndir ? IN_ISDIR : 0;
         cookie++;
-        inotify_tell(od, IN_MOVED_FROM | dir, cookie, oleaf, strlen(oleaf)), inotify_tell(nd, IN_MOVED_TO | dir, cookie, nleaf, strlen(nleaf)), inotify_tell(n, IN_MOVE_SELF, 0, nullptr, 0);
+        inotify_tell(od, IN_MOVED_FROM | dir | (od == nd ? IN_RENAMED : 0), cookie, oleaf, strlen(oleaf)), inotify_tell(nd, IN_MOVED_TO | dir, cookie, nleaf, strlen(nleaf)), inotify_tell(n, IN_MOVE_SELF, 0, nullptr, 0);
         node_put(n);
     }
     mutex_unlock(&tree);
@@ -1769,6 +1817,9 @@ static long sys_fcntl(Proc *p, uint64_t fd, uint64_t cmd, uint64_t arg)
         break;
     case 8: case 9: case 10: case 11: case 15: case 16: r = f->ops == &path_ops ? -EBADF : sigio_fcntl(f, (int)fd, cmd, arg); break;
     case 5: case 6: case 7: case 36: case 37: case 38: r = locks_fcntl(p, f, fd, cmd, arg); break;
+    case 1024: r = f->ops == &path_ops ? -EBADF : lease_set(f, (int)fd, (uint32_t)arg); break;
+    case 1025: r = f->ops == &path_ops ? -EBADF : lease_get(f); break;
+    case 1026: r = f->ops == &path_ops ? -EBADF : dnotify(f, (int)fd, (uint32_t)arg); break;
     case 1031: r = pipe_size(f, MAX(arg, 1ul)); break;
     case 1032: r = pipe_size(f, 0); break;
     case 1033: r = !f->node || !f->node->memfd ? -EINVAL : !(f->flags & O_ACCMODE) ? -EPERM : seal(f->node, arg); break;
@@ -1819,7 +1870,7 @@ static long sys_truncate(Proc *p, uint64_t fd, uint64_t upath, uint64_t size)
     else if ((int64_t)size < 0) err = -EINVAL;
     else if (size > n->size && size > p->lim[1][0]) err = within(size, &(uint64_t){1});
     else if (n->seals && (size < n->size ? n->seals & 2 : size > n->size && (n->seals & 4))) err = -EPERM;
-    else if (!upath || (!(err = node_may(n, 2)) && !(err = mount_ro(at.m)))) ids_off(n), err = node_truncate(n, size), inotify_did(n, IN_MODIFY);
+    else if (!upath || (!(err = node_may(n, 2)) && !(err = mount_ro(at.m)))) err = lease_break(n, true, true), err = err ? err : (ids_off(n), node_truncate(n, size)), inotify_did(n, IN_MODIFY);
     place_put(at);
     return err;
 }
@@ -1907,11 +1958,18 @@ static long sys_xattr(Proc *p, uint64_t nr, const uint64_t a[6])
     return err;
 }
 /* What is only advice, or not to be had here. */
+long fs_rw(Proc *p, uint64_t fd, uint64_t buf, uint64_t n, bool write, uint64_t off, bool many)
+{
+    File *f = fd_get(p, fd); /* (what has no place in it takes no notice of one) */
+    const bool at = f && f->ops->seek;
+    if (f) file_put(f);
+    return many ? rwv(p, fd, buf, n, write, at ? &off : nullptr) : rw(p, fd, buf, n, write, at ? &off : nullptr);
+}
 static long sys_hint(Proc *p, uint64_t nr, uint64_t fd, uint64_t flags)
 {
     File *f = fd_get(p, fd);
     if (!f) return -EBADF;
-    long r = !f->node || TYPE(f->node) == S_IFIFO ? -ESPIPE : f->ops == &path_ops ? -EBADF : nr == 187 && f->ops != &reg_ops ? -EINVAL : nr == 277 && flags ? node_sync(f->node) : 0;
+    long r = !f->node || TYPE(f->node) == S_IFIFO || (nr == 277 && TYPE(f->node) == S_IFCHR) ? -ESPIPE : f->ops == &path_ops ? -EBADF : nr == 187 && f->ops != &reg_ops ? -EINVAL : nr == 277 && flags ? node_sync(f->node) : 0;
     file_put(f);
     return r;
 }
@@ -2124,7 +2182,8 @@ bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
     case 221: *r = a[3] > 5 ? -EINVAL : sys_hint(p, nr, a[0], 0); break;    /* fadvise64 */
     case 277: *r = (int64_t)a[1] < 0 || (int64_t)a[2] < 0 || (int64_t)(a[1] + a[2]) < 0 || (a[3] & ~7ull) ? -EINVAL : sys_hint(p, nr, a[0], a[3]); break; /* sync_file_range */
     case 285: *r = sys_fallocate(p, a[0], a[1], a[2], a[3]); break;
-    case 303: case 304: *r = -EOPNOTSUPP; break;       /* name_to_handle_at, open_by_handle_at */
+    case 303: *r = sys_handle(p, a[0], a[1], a[2], a[3], a[4]); break; /* name_to_handle_at */
+    case 304: *r = sys_by_handle(p, a[0], a[1], a[2]); break;          /* open_by_handle_at */
     case 327: case 328: *r = rwv2(p, a, nr == 328); break;
     case 436: *r = sys_close_range(p, a[0], a[1], a[2]); break;
     case 437: *r = sys_openat2(p, a[0], a[1], a[2], a[3]); break;

@@ -70,6 +70,24 @@ long sigio_on(File *f, int fd, bool on)
     poll_notify();
     return 0;
 }
+long sigio_mine(File *f, int fd)
+{
+    uint64_t fl;
+    struct Owned *o = note(f, &fl);
+    if (!o) return -ENOMEM;
+    if (!o->who) o->who = this_thread()->proc->pid;
+    o->fd = fd;
+    spin_unlock(&lock, fl);
+    return 0;
+}
+void sigio_tell(File *f, int code)
+{
+    uint64_t fl = spin_lock(&lock);
+    const struct Owned *at = of(f), o = at ? *at : (struct Owned){0};
+    spin_unlock(&lock, fl);
+    const SigInfo with = {.code = code, .val = (uint64_t)o.fd};
+    if (o.who) proc_kill_with(nullptr, o.who, o.tid, o.sig ? o.sig : SIGIO, o.sig ? &with : &(SigInfo){.code = 0x80});
+}
 void sigio_gone(File *f)
 {
     uint64_t fl = spin_lock(&lock);

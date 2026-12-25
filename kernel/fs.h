@@ -77,6 +77,8 @@ struct Node {
     uint32_t nwriting;       /* and of them, how many may write to it */
     bool scribbled;          /* somebody could once: there may be anything in its last page after its end */
     uint32_t dirty, ndirty;  /* cache.c: its pages that the disk does not have yet */
+    struct Lease *leases;
+    _Atomic uint32_t readers; /* open files that do not */
     _Atomic uint32_t writers; /* open files that may write to it: it is not to be run meanwhile */
     _Atomic uint32_t nheld;  /* ... and those of them that have no place there yet */
     Node *dnext, *dprev;
@@ -85,6 +87,16 @@ struct Node {
 /* sigio.c */
 long sigio_on(File *f, int fd, bool on), sigio_fcntl(File *f, int fd, uint64_t cmd, uint64_t arg);
 void sigio_gone(File *f);
+long sigio_mine(File *f, int fd); /* it is told to the running process, if nobody else was named */
+void sigio_tell(File *f, int code); /* ... now, with that code */
+/* lease.c */
+typedef struct Lease Lease;
+long lease_get(File *f), lease_set(File *f, int fd, uint64_t type);
+void lease_gone(File *f);
+long lease_break(Node *n, bool write, bool wait);
+long dnotify(File *f, int fd, uint32_t what); /* inotify.c: fcntl's F_NOTIFY */
+void dnotify_gone(File *f);
+long fs_rw(Proc *p, uint64_t fd, uint64_t buf, uint64_t n, bool write, uint64_t off, bool many);
 /* areas.c */
 typedef struct { /* what a program is made of is known by its name only: the volume that it came from can go while it runs */
     atomic_int refs;
@@ -252,6 +264,7 @@ bool packet_is(File *f);
 /* netlink.c */
 long netlink_open(Proc *p, uint64_t type, uint64_t protocol);
 long netlink_call(Proc *p, File *f, uint64_t nr, const uint64_t a[6]);
+void netlink_say(File *f, const void *t, size_t n);
 bool netlink_is(File *f);
 void netlink_uevent(const char *t, size_t n); /* the kernel says that to all who listen for devices */
 
@@ -259,6 +272,7 @@ void netlink_uevent(const char *t, size_t n); /* the kernel says that to all who
 enum { IN_ACCESS = 1, IN_MODIFY = 2, IN_ATTRIB = 4, IN_CLOSE_WRITE = 8, IN_CLOSE_NOWRITE = 0x10, IN_OPEN = 0x20, IN_MOVED_FROM = 0x40, IN_MOVED_TO = 0x80, IN_CREATE = 0x100, IN_DELETE = 0x200, IN_DELETE_SELF = 0x400,
        IN_MOVE_SELF = 0x800, IN_ALL = 0xfff, IN_Q_OVERFLOW = 0x4000, IN_IGNORED = 0x8000, IN_MASK_CREATE = 1 << 28, IN_MASK_ADD = 1 << 29, IN_ISDIR = 1 << 30 };
 #define IN_ONESHOT (1u << 31)
+#define IN_RENAMED (1u << 12) /* only among ourselves: within one directory */
 #define IN_EXCL_UNLINK (1u << 26)
 void inotify_tell(Node *n, uint32_t mask, uint32_t cookie, const char *name, size_t len); /* to who listens to n */
 bool ipc_text(int kind /* 0 shm, 1 sem, 2 msg */, int at, char *line, size_t cap); /* ipc.c: what /proc/sysvipc says of the one at that place; false: there is none from there on */
