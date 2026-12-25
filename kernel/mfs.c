@@ -942,10 +942,10 @@ static long mount(Blk *b, const Place *over, bool top, const FatOptions *o)
 {
     uint64_t t0 = now_ns(), files, dirs;
     long err;
-    if (!part_take(b, true)) return -EBUSY;
+    if (!part_take(b, TAKE_MOUNT)) return -EBUSY;
     Vol *v = load(b, o, &files, &dirs, &err);
     if (!v) {
-        part_leave(b, true);
+        part_leave(b, TAKE_MOUNT);
         return err;
     }
     VolPrivate *p = v->p;
@@ -959,17 +959,18 @@ static long mount(Blk *b, const Place *over, bool top, const FatOptions *o)
     rw_lock(&vols_lock, true);
     strlcpy(v->label, label, sizeof v->label);
     if (!(err = mount_vol(v, b->name, over, over || top ? nullptr : label, other))) enlist(v);
+    if (!err && b->ro) mutex_lock(&tree), v->sb->ro = true, mutex_unlock(&tree);
     if (!err && v->fat) {
         char *o = kmalloc(160);
         if (o) ksnprintf(o, 160, "uid=%u,gid=%u,fmask=%04o,dmask=%04o,codepage=437,iocharset=utf8,shortname=mixed%s,errors=remount-ro", v->says.uid, v->says.gid, v->says.fmask, v->says.dmask, v->says.quiet ? ",quiet" : "");
         mutex_lock(&tree);
-        v->sb->opts = o, v->sb->ro = fat_damaged(v);
+        v->sb->opts = o, v->sb->ro |= fat_damaged(v);
         mutex_unlock(&tree);
     }
     rw_unlock(&vols_lock);
     if (err) {
         if (!over) kprintf("%s: a volume, and no name for it\n", b->name);
-        vol_free(v), part_leave(b, true);
+        vol_free(v), part_leave(b, TAKE_MOUNT);
         return err;
     }
     kprintf("%s: %s %s%s: %lu files, %lu directories, %lu of %lu MiB free (its log: %lu KiB, %lu ms)\n", b->name, p->f ? "FAT" : p->x ? "ext4" : "volume", over || top ? "" : "/", v->label, files, dirs, left * PAGE / MiB,
@@ -986,7 +987,7 @@ void vols_mount(void)
         kinds = MFS | EXT4;
         if (!dev) wanted = strncmp(r, "LABEL=", 6) ? r : r + 6; /* (or UUID=) */
         for (Blk *b = parts_first(); b && err; b = b->next)
-            if (!part_parted(b) && (!dev || !strcmp(r + 5, b->name))) err = mount(b, nullptr, true, &(FatOptions){});
+            if (!part_parted(b) && (!dev || !strcmp(r + 5, b->name) || dm_called(b, r + 5))) err = mount(b, nullptr, true, &(FatOptions){});
         kinds = MFS, wanted = nullptr;
         if (!err) return;
         kprintf("root: there is no volume %s\n", r);
@@ -1058,7 +1059,7 @@ static long unmount(Vol *v, Mount *m)
         if (!was && atomic_load(&v->failed)) r = -EIO;
         if (v->p->tell && !atomic_load(&v->failed)) trim(v, 0, v->nblocks, 1, false); /* nobody else would tell the disk */
         kprintf("%s: volume %s is unmounted%s\n", b->name, v->label, r ? ", and what was written last is not on it" : "");
-        vol_free(v), part_leave(b, true);
+        vol_free(v), part_leave(b, TAKE_MOUNT);
     }
     mutex_unlock(&mounting);
     return r;

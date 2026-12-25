@@ -287,13 +287,13 @@ static void disk_add(const Blk *b, uint64_t rdev)
         Node *p = walk(path, true);
         textf(p, "partition", "%d\n", index), textf(p, "start", "%lu\n", start * b->block_size / 512);
     }
-    Node *d = index ? device(path, "block", rdev, true, "DEVTYPE=partition\nPARTN=%d\n", index) : device(path, "block", rdev, true, "DEVTYPE=disk\nDISKSEQ=%d\n", (int)(rdev & 0xff) + 1);
+    Node *d = index ? device(path, "block", rdev, true, "DEVTYPE=partition\nPARTN=%d\n", index) : device(path, "block", rdev, true, "DEVTYPE=disk\nDISKSEQ=%d\n", (int)part_seq(b));
     if (!d) return;
-    textf(d, "size", "%lu\n", b->nblocks * b->block_size / 512), textf(d, "ro", "0\n"), textf(d, "alignment_offset", "0\n"), textf(d, "discard_alignment", "0\n");
+    textf(d, "size", "%lu\n", b->nblocks * b->block_size / 512), textf(d, "ro", "%d\n", b->ro), textf(d, "alignment_offset", "0\n"), textf(d, "discard_alignment", "0\n");
     textf(d, "stat", "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"), textf(d, "inflight", "0 0\n");
     put(d, "holders", DIR);
     if (index) return;
-    textf(d, "removable", "0\n"), textf(d, "hidden", "0\n"), textf(d, "range", "0\n"), textf(d, "ext_range", "256\n"), textf(d, "capability", "0\n"), textf(d, "diskseq", "%d\n", (int)(rdev & 0xff) + 1);
+    textf(d, "removable", "0\n"), textf(d, "hidden", "0\n"), textf(d, "range", "0\n"), textf(d, "ext_range", "256\n"), textf(d, "capability", "0\n"), textf(d, "diskseq", "%d\n", (int)part_seq(b));
     put(d, "slaves", DIR);
     Node *q = put(d, "queue", DIR);
     unsigned bs = b->block_size, unit = b->trim ? MAX(b->trim_unit, 1) * bs : 0;
@@ -309,7 +309,7 @@ static void disk_add(const Blk *b, uint64_t rdev)
     for (const char *s = f->model; *s; s++) n += (size_t)ksnprintf(hex + n, sizeof hex - n, "%02x", (uint8_t)*s);
     textf(d, "nsid", "%u\n", f->ns), textf(d, "wwid", "nvme.%04x-%s-%08x\n", f->pci->vendor, hex, f->ns);
 }
-void sys_disk(const Blk *b, uint64_t rdev, bool gone) /* one has come, or is gone: its file has already */
+void sys_disk(const Blk *b, uint64_t rdev, bool gone, const char *more) /* one has come, or is gone: its file has already */
 {
     char path[WHERE];
     int index;
@@ -334,8 +334,80 @@ void sys_disk(const Blk *b, uint64_t rdev, bool gone) /* one has come, or is gon
         drop(walk(up, false), last(path));
     }
     mutex_unlock(&tree);
-    if (d) event(d, gone ? "remove" : "add", ""); /* (only who has `taking` takes any away: part.c) */
+    if (d) event(d, gone ? "remove" : "add", more); /* (only who has `taking` takes any away: part.c) */
     if (gone) kfree(d);
+}
+
+static Node *disk_dir(const Blk *b) /* (tree) */
+{
+    char path[WHERE];
+    int index;
+    uint64_t start;
+    return root ? walk(disk_path(b, path, sizeof path, &index, &start), false) : nullptr;
+}
+void sys_disk_text(const Blk *b, const char *dir, const char *name, const char *t)
+{
+    mutex_lock(&tree);
+    Node *d = disk_dir(b), *in = d && dir[0] ? t ? put(d, dir, DIR) : has(d, dir) : d;
+    if (in && t) text(in, name, t);
+    else if (in) {
+        if (has(in, name)) drop(in, name);
+        if (in != d && !in->ents) drop(d, dir);
+    }
+    mutex_unlock(&tree);
+}
+void sys_disk_holds(const Blk *top, const Blk *under, bool on)
+{
+    char path[2][WHERE], in[WHERE + 16];
+    int index;
+    uint64_t start;
+    if (!root) return;
+    mutex_lock(&tree);
+    disk_path(top, path[0], WHERE, &index, &start), disk_path(under, path[1], WHERE, &index, &start);
+    for (int i = 0; i < 2; i++) { /* slaves/THIS there, holders/THAT here */
+        ksnprintf(in, sizeof in, "%s/%s", path[i], i ? "holders" : "slaves");
+        Node *d = walk(in, false);
+        const char *name = last(path[!i]);
+        if (d && on) link(in, name, path[!i]);
+        else if (d && has(d, name)) drop(d, name);
+    }
+    mutex_unlock(&tree);
+}
+void sys_disk_env(const Blk *b, const char *more)
+{
+    char path[WHERE];
+    int index;
+    uint64_t start;
+    disk_path(b, path, sizeof path, &index, &start);
+    mutex_lock(&listed);
+    Dev *d = find(0, path);
+    if (d) strlcpy(d->env + strlen(d->env), more, sizeof d->env - strlen(d->env));
+    mutex_unlock(&listed);
+}
+void sys_disk_event(const Blk *b, const char *more)
+{
+    char path[WHERE];
+    int index;
+    uint64_t start;
+    mutex_lock(&tree);
+    Node *d = disk_dir(b);
+    if (d) textf(d, "size", "%lu\n", b->nblocks * b->block_size / 512), textf(d, "ro", "%d\n", b->ro), textf(d, "diskseq", "%d\n", (int)part_seq(b));
+    Node *q = d ? has(d, "queue") : nullptr;
+    if (q) textf(q, "logical_block_size", "%u\n", b->block_size), textf(q, "physical_block_size", "%u\n", b->block_size), textf(q, "hw_sector_size", "%u\n", b->block_size);
+    mutex_unlock(&tree);
+    if (!d) return;
+    mutex_lock(&listed);
+    Dev *v = find(0, disk_path(b, path, sizeof path, &index, &start));
+    if (v) {
+        char *s = v->env;
+        while (*s && strncmp(s, "DISKSEQ=", 8)) s++;
+        char rest[SAID] = "", *r = s;
+        while (*r && *r++ != '\n') {}
+        strlcpy(rest, r, sizeof rest);
+        if (*s) ksnprintf(s, sizeof v->env - (size_t)(s - v->env), "DISKSEQ=%d\n%s", (int)part_seq(b), rest);
+    }
+    mutex_unlock(&listed);
+    if (v) event(v, "change", more); /* (it cannot go: who tells of it has it) */
 }
 
 /* ---- the network ---- */

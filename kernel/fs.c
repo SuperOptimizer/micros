@@ -802,7 +802,7 @@ static const struct {
     uint16_t rdev; /* major << 8 | minor, Linux's numbers */
     const FileOps *ops;
 } devs[] = {{"null", 0x103, &null_ops},     {"zero", 0x105, &zero_ops}, {"full", 0x107, &full_ops}, {"random", 0x108, &random_ops}, {"urandom", 0x109, &random_ops}, {"kmsg", 0x10b, &kmsg_ops},
-            {"tty", 0x500, &tty_ops},       {"console", 0x501, &tty_ops}, {"ptmx", 0x502, &ptm_ops}, {"ttyS0", TTYS0, &tty_ops},  {"vfio/vfio", VFIO_RDEV, &vfio_ops}};
+            {"tty", 0x500, &tty_ops},       {"console", 0x501, &tty_ops}, {"ptmx", 0x502, &ptm_ops}, {"ttyS0", TTYS0, &tty_ops},  {"vfio/vfio", VFIO_RDEV, &vfio_ops}, {"mapper/control", DM_RDEV, &dm_ops}, {"loop-control", LOOP_RDEV, &loop_ops}};
 
 /* mmap with MAP_SHARED: the file's own pages at va, where there is nothing yet, all of them from now on; there is nothing behind its
    end. Only a file in memory has such pages. What fails leaves some, for the caller to take away. */
@@ -811,6 +811,14 @@ bool file_only_place(File *f) { return f->ops == &path_ops; }
 Place file_place(File *f) { return (Place){f->mount, f->node}; }
 bool file_sealed(File *f) { return f->node && (f->node->seals & 24); }
 bool node_shares(File *f, bool write) { return f->ops == &reg_ops && !f->node->made && (f->node->vol || write || !f->node->ro); }
+bool node_plain(File *f) { return f->ops == &reg_ops && !f->node->made; }
+char *file_path(File *f, char *end, long *err)
+{
+    mutex_lock(&tree);
+    char *s = place_path((Place){f->mount, f->node}, top(), end, err);
+    mutex_unlock(&tree);
+    return s;
+}
 long file_sync(File *f) { return node_sync(f->node); }
 Node *node_private(File *f) { return f->ops == &reg_ops && !f->node->made && !atomic_load(&f->node->mapped) ? f->node : nullptr; } /* (nobody tells of what is written to a mapped one) */
 long node_map(File *f, uint64_t root, uint64_t va, uint64_t len, uint64_t off, uint64_t flags)
@@ -1065,7 +1073,7 @@ static long open_place(Proc *p, Place at /* the references are taken */, uint64_
         if (u) f->priv = (void *)user_opened((UserNs *)u, n->made != PID_UIDS), ns_put(u);
     }
     if (ops == &pipe_ops) r = pipe_open(f);
-    if (ops == &blk_ops) r = blk_open(f);
+    if (ops == &blk_ops) r = blk_open(f, flags & O_EXCL);
     if (ops == &mounts_ops) mounts_read(f, 0, 0, 0);
     if (ops == &kmsg_ops || ops == &kmsg_text_ops) kmsg_open();
     if (ops == &tty_ops || ops == &ptm_ops) r = tty_open(f);
@@ -1082,7 +1090,7 @@ long fs_open_for(Place at, File **f)
     if (!(*f = file_new(disk ? &blk_ops : &reg_ops, 2, at.n))) return place_put(at), -ENOMEM;
     (*f)->mount = at.m;
     if (!disk) return atomic_fetch_add(&at.n->writers, 1), 0;
-    long r = blk_open(*f);
+    long r = blk_open(*f, true);
     if (r) file_put(*f), *f = nullptr;
     return r;
 }
@@ -1438,7 +1446,7 @@ static long sys_lseek(Proc *p, uint64_t fd, uint64_t off, uint64_t whence)
             mutex_unlock(&f->lock), file_put(f);
             return r;
         }
-        uint64_t base = whence == 0 ? 0 : whence == 1 ? f->off : whence == 2 ? f->node->size : ~0ull;
+        uint64_t base = whence == 0 ? 0 : whence == 1 ? f->off : whence == 2 ? f->ops == &blk_ops ? blk_size(f) : f->node->size : ~0ull;
         if (base == ~0ull || (int64_t)(base + off) < 0)
             r = -EINVAL;
         else
@@ -2311,7 +2319,7 @@ static long mount_disk(const char *source, uint64_t usource, Place to, const cha
     if (!from.n) return err;
     Blk *d = TYPE(from.n) == S_IFBLK ? part_get(from.n->rdev) : nullptr;
     mounts_reap(); /* (what the last one to have it let go of just now is gone, then) */
-    err = TYPE(from.n) != S_IFBLK ? -ENOTBLK : !d ? -ENXIO : TYPE(to.n) != S_IFDIR ? -ENOTDIR : vol_mount(d, to, type, &fat);
+    err = TYPE(from.n) != S_IFBLK ? -ENOTBLK : !d ? -ENXIO : TYPE(to.n) != S_IFDIR ? -ENOTDIR : d->ro && !(flags & 1) ? -EACCES : vol_mount(d, to, type, &fat);
     if (err == -EBUSY && d) err = mount_again(d, to);
     if (d) part_put(d);
     if (!err) err = mount_attrs(to, (uint32_t)flags, 0, 0, false); /* (no volume is without its log being written: read-only is only that programs do not) */
@@ -2594,7 +2602,7 @@ static Node *make(Node *dir, const char *name, uint32_t mode) /* tree not needed
     if (!n) panic("no memory for the first files");
     return n;
 }
-void fs_disk(const Blk *b, uint64_t rdev, bool gone)
+void fs_disk(const Blk *b, uint64_t rdev, bool gone, const char *more)
 {
     Node *dev = dev_root, *n;
     mutex_lock(&tree);
@@ -2607,7 +2615,22 @@ void fs_disk(const Blk *b, uint64_t rdev, bool gone)
         }
     }
     mutex_unlock(&tree);
-    sys_disk(b, rdev, gone);
+    sys_disk(b, rdev, gone, more);
+}
+void dev_link(const char *in, const char *name, const char *to, bool on)
+{
+    mutex_lock(&tree);
+    Node *dir = dev_root ? find(dev_root, in) : nullptr, *n;
+    if (!dir && on && dev_root && (dir = node_new(S_IFDIR | 0755, nullptr))) link(dev_root, in, dir), node_put(dir);
+    n = dir ? find(dir, name) : nullptr;
+    if (n && !on && n->link && !strcmp(n->link, to)) {
+        ent_remove(dir, ent_find(dir, name, strlen(name)));
+        if (!dir->ents) ent_remove(dev_root, ent_find(dev_root, in, strlen(in)));
+    } else if (!n && on && dir && (n = node_new(S_IFLNK | 0777, nullptr))) {
+        if ((n->link = kzalloc(strlen(to) + 1))) memcpy(n->link, to, strlen(to)), n->size = strlen(to);
+        link(dir, name, n), node_put(n);
+    }
+    mutex_unlock(&tree);
 }
 int dev_pts(Node *dir, uint64_t rdev)
 {
@@ -2683,7 +2706,7 @@ Node *proc_make(void)
 static void dev_each(void (*f)(const char *name, uint64_t rdev))
 {
     for (unsigned i = 0; i < countof(devs); i++)
-        if (devs[i].rdev != VFIO_RDEV && (devs[i].rdev != TTYS0 || uart_present())) f(devs[i].name, devs[i].rdev);
+        if (devs[i].rdev != VFIO_RDEV && devs[i].rdev != DM_RDEV && (devs[i].rdev != TTYS0 || uart_present())) f(devs[i].name, devs[i].rdev);
     char name[8];
     for (int i = 0; fbcon_rows() && i <= TTYS; i++) ksnprintf(name, sizeof name, "tty%d", i), f(name, 0x400 | (uint64_t)i);
 }
@@ -2691,7 +2714,7 @@ static void screen_node(const char *name, uint64_t rdev)
 {
     if (rdev >> 8 == 4 && rdev < TTYS0) make(dev_root, name, S_IFCHR | 0620)->rdev = rdev;
 }
-static void disk_node(Blk *b, uint64_t rdev, void *) { fs_disk(b, rdev, false); }
+static void disk_node(Blk *b, uint64_t rdev, void *) { fs_disk(b, rdev, false, ""); }
 void fs_init(void)
 {
     uint64_t pos = 0, files = 0, bytes = 0;
@@ -2730,10 +2753,12 @@ void fs_init(void)
     super_only("nsfs", 0555);
     cgroup_init();
     for (unsigned i = 0; i < countof(devs); i++)
-        if (devs[i].rdev != VFIO_RDEV && (devs[i].rdev != TTYS0 || uart_present())) make(dev, devs[i].name, S_IFCHR | (devs[i].ops == &kmsg_ops ? 0644 : 0666))->rdev = devs[i].rdev;
+        if (devs[i].rdev != VFIO_RDEV && devs[i].rdev != DM_RDEV && (devs[i].rdev != TTYS0 || uart_present())) make(dev, devs[i].name, S_IFCHR | (devs[i].ops == &kmsg_ops ? 0644 : devs[i].ops == &loop_ops ? 0660 : 0666))->rdev = devs[i].rdev;
+    make(make(dev, "mapper", S_IFDIR | 0755), "control", S_IFCHR | 0600)->rdev = DM_RDEV;
     dev_each(screen_node);
     if (blks) parts_find();
     parts_each(disk_node, nullptr);
+    dm_start();
     make(root, "tmp", S_IFDIR | 01777), make(root, "run", S_IFDIR | 0755);
     make(dev, "shm", S_IFDIR | 01777), proc_conf6 = proc_files_init(make, proc), proc->ns = ns_ref(&pids0.ns), make(pts_root, "ptmx", S_IFCHR | 0666)->rdev = PTMX_RDEV;
     static const char *const links[][2] = {{"fd", "/proc/self/fd"}, {"stdin", "/proc/self/fd/0"}, {"stdout", "/proc/self/fd/1"}, {"stderr", "/proc/self/fd/2"}};
@@ -2746,8 +2771,10 @@ void fs_init(void)
     static const char pnp[] = "/proc/net/pnp"; /* who knows names, unless the initrd says */
     if (names && (names->link = kzalloc(sizeof pnp))) memcpy(names->link, pnp, sizeof pnp), names->size = sizeof pnp - 1;
     sys_init(sys, dev_each);
+    dm_told();
     vfio_files(make, sys, dev);
     mounts_init(root, make);
     kprintf("fs: %lu files from the initrd, %lu KiB\n", files, bytes / KiB);
     vols_mount();
+    loop_start();
 }

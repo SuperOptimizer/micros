@@ -118,7 +118,7 @@ static void cpuinfo(Text *x)
 }
 static void part_line(Blk *b, uint64_t rdev, void *arg)
 {
-    say(arg, "%4d %8lu %10lu %s\n", BLK_MAJOR, (rdev & 0xff) | (rdev >> 12 & ~0xfful), b->nblocks * b->block_size / KiB, b->name);
+    if (b->nblocks) say(arg, "%4u %8lu %10lu %s\n", (unsigned)(rdev >> 8 & 0xfff), (rdev & 0xff) | (rdev >> 12 & ~0xfful), b->nblocks * b->block_size / KiB, b->name);
 }
 static void mounts(Text *x, int pid, bool info)
 {
@@ -609,7 +609,7 @@ Node *proc_files_init(Node *(*make)(Node *dir, const char *name, uint32_t mode),
     } files[] = {{"cpuinfo", PROC_CPUINFO}, {"meminfo", PROC_MEMINFO}, {"partitions", PROC_PARTITIONS}, {"stat", PROC_STAT}, {"vmstat", PROC_VMSTAT}, {"uptime", PROC_UPTIME}, {"loadavg", PROC_LOADAVG}};
     static const struct {
         const char *dir, *name, *text;
-    } fixed[] = {{nullptr, "cgroups", "#subsys_name\thierarchy\tnum_cgroups\tenabled\ncpu\t0\t1\t1\nmemory\t0\t1\t1\npids\t0\t1\t1\n"}, {nullptr, "version", "Linux version 6.6.0-micros (micros) #1 SMP\n"}, {nullptr, "filesystems", "nodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\tsysfs\nnodev\tcgroup2\nnodev\tmqueue\n\tmfs\n\text4\n\tvfat\n"},
+    } fixed[] = {{nullptr, "cgroups", "#subsys_name\thierarchy\tnum_cgroups\tenabled\ncpu\t0\t1\t1\nmemory\t0\t1\t1\npids\t0\t1\t1\n"}, {nullptr, "version", "Linux version 6.6.0-micros (micros) #1 SMP\n"}, {nullptr, "filesystems", "nodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\tsysfs\nnodev\tcgroup2\nnodev\tmqueue\n\tmfs\n\text4\n\tvfat\n"}, {nullptr, "devices", "Character devices:\n  1 mem\n  4 tty\n  5 /dev/tty\n 10 misc\n136 pts\n\nBlock devices:\n  7 loop\n253 device-mapper\n259 blkext\n"}, {nullptr, "misc", "236 device-mapper\n237 loop-control\n"},
                  {"kernel", "ostype", "Linux\n"}, {"kernel", "osrelease", "6.6.0-micros\n"}, {"kernel", "version", "micros\n"}, {"kernel", "ngroups_max", "65536\n"},
                  {"kernel", "cap_last_cap", "40\n"}, {"kernel", "overflowuid", "65534\n"}, {"kernel", "overflowgid", "65534\n"}, {"kernel", "threads-max", "65536\n"}, {"kernel", "shmmax", "18446744073692774399\n"}, {"kernel", "shmall", "18446744073692774399\n"}, {"kernel", "shmmni", "4096\n"}, {"kernel", "sem", "32000\t131072000\t500\t4096\n"}, {"kernel", "msgmax", "8192\n"}, {"kernel", "msgmnb", "16384\n"}, {"kernel", "msgmni", "4096\n"},
                  {"fs/mqueue", "msg_max", "10\n"}, {"fs/mqueue", "msgsize_max", "8192\n"}, {"fs/mqueue", "msg_default", "10\n"}, {"fs/mqueue", "msgsize_default", "8192\n"}, {"fs/mqueue", "queues_max", "256\n"}, {"vm", "overcommit_memory", "0\n"},

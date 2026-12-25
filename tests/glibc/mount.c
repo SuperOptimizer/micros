@@ -124,7 +124,11 @@ static void raw(void)
     unsigned long seq = 0;
     CHECK(!ioctl(fd, 0x80081280, &seq) && seq); /* BLKGETDISKSEQ */
     CHECK(lseek(fd, 0, SEEK_END) == (off_t)size && read(fd, a, 1) == 0 && !lseek(fd, 0, SEEK_SET) && read(fd, a, 8) == 8 && !memcmp(a, "mfsvol1", 8));
-    FAILS(mount(dev, "/tmp", "mfs", 0, 0), EBUSY); /* somebody may write to it */
+    int only = open(dev, O_RDONLY | O_EXCL);
+    CHECK(only >= 0);
+    FAILS(open(dev, O_RDONLY | O_EXCL), EBUSY);
+    FAILS(mount(dev, "/tmp", "mfs", 0, 0), EBUSY); /* somebody wants it for himself */
+    CHECK(!close(only));
     off_t base = (off_t)size - SPAN;
     CHECK(pread(fd, a, SPAN, base) == SPAN);
     for (int i = 0; i < 200; i++) {

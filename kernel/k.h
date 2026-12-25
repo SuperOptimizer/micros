@@ -573,6 +573,7 @@ typedef struct { /* what a disk is */
     uint32_t ns;
     char model[41], serial[21], rev[9];
 } BlkFrom;
+struct File;
 typedef struct Blk {
     char name[16];
     const BlkFrom *from; /* or null */
@@ -584,6 +585,9 @@ typedef struct Blk {
     int (*flush)(struct Blk *b); /* what has been written stays written if the power goes */
     int (*trim)(struct Blk *b, const BlkRun *r, uint32_t n); /* what is in these runs of blocks, BLK_RUNS at most, is wanted by nobody, and what is read there
                                     from now on may be anything. 0; -1: the disk would not; -2: it has not answered, and may do it yet. null: it knows nothing of this */
+    bool ro;         /* nobody may write to it */
+    long (*ioctl)(struct Blk *b, struct File *f, uint64_t what, uint64_t arg); /* or null: what else it can be asked; -ENOTTY: not that */
+    void (*idle)(struct Blk *b); /* or null: nobody has it open or mounted any more */
     atomic_ulong writes; /* (part.c, of a whole disk) so many times something of it may have changed; */
     _Atomic uint32_t nmounted; /* and so many of its volumes are mounted */
     uint32_t ahead; /* what BLKRASET said, or 0: it changes nothing */
@@ -597,11 +601,19 @@ void parts_find(void);
 Blk *parts_first(void); /* the list itself: at the start only, when nobody changes it */
 void parts_each(void (*f)(Blk *b, uint64_t rdev, void *arg), void *arg);
 bool part_parted(const Blk *b); /* a disk that has a table */
-bool part_take(Blk *b, bool mount); /* for a volume to be mounted from, or for a program to write to as it likes. false: something else has a part of it */
-void part_leave(Blk *b, bool mount);
+enum { TAKE_WRITE /* open to write: not what is mounted */, TAKE_CLAIM /* for oneself, for as long as it is open; other programs may still write to it */, TAKE_UNDER /* to make another disk of, others too may be */, TAKE_MOUNT };
+bool part_take(Blk *b, int how); /* false: something else has a part of it */
+void part_leave(Blk *b, int how);
 enum { BLK_MAJOR = 259 }; /* Linux's for such disks. No minor number is ever used again, so what an old one names is gone, and not another */
 Blk *part_get(uint64_t rdev); /* or null. It stays until part_put, or as long as it is taken */
 void part_put(Blk *b);
+Blk *disk_new(Blk *of, uint64_t rdev);        /* a disk that comes while we run: its files, in /dev and /sys, come too. Null: no memory */
+bool disk_gone(Blk *b, const char *more);     /* and goes, by what disk_new gave. False: somebody has it. more: what else is said of it */
+void disk_size(Blk *b);                       /* `of` has another size now, or blocks of another */
+int part_users(const Blk *b);                 /* how many have it, for whatever */
+uint64_t part_rdev(const Blk *b);
+long part_rescan(Blk *b); /* what partitions has it now? */
+uint64_t part_seq(const Blk *b);              /* the disk's number, which no other gets */
 void nvme_init(void);
 /* usb.c: keyboards */
 void usb_init(void);
@@ -965,6 +977,7 @@ struct File {
     Node *_Atomic held; /* such a one's locks, once there have been any (locks.c) */
     Mount *mount;    /* the one it was reached by, or null */
     void *priv;
+    bool only;       /* a disk that nobody else may have for himself (part.c) */
     bool given;      /* its owner has sent it to another program (vfio.c) */
     struct View *loose; /* what goes with it (mountfd.c) */
     bool owned;      /* sigio.c knows something of it */

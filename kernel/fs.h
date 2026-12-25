@@ -174,6 +174,8 @@ Ent *ent_new(const char *name, size_t len);
 Ent *ent_find(Node *dir, const char *name, size_t len);
 void ent_attach(Node *dir, Ent *e, Node *n);
 void ent_remove(Node *dir, Ent *e);
+char *file_path(File *f, char *end, long *err); /* the same, of what is open */
+bool node_plain(File *f); /* a file that has its contents in memory or on a volume */
 char *place_path(Place at, Place root, char *end, long *err); /* (tree) where it is, written so that it ends at `end`, in the PATH_MAX - 1 bytes before it ("" for the root): its start, or null and why */
 
 /* mount.c */
@@ -353,11 +355,26 @@ void cgroup_path(Text *x, int pid);
 long cgroup_write(const Node *n, const char *t);
 void mounts_text(Text *x, View *ns, Place root, bool info); /* what is mounted where: as in mounts, or as in mountinfo */
 
-void fs_disk(const Blk *b, uint64_t rdev, bool gone); /* a disk or a partition has come, or is gone: so in /dev */
+void fs_disk(const Blk *b, uint64_t rdev, bool gone, const char *more); /* a disk or a partition has come, or is gone: so in /dev; more: what else is told of that */
+void dev_link(const char *dir, const char *name, const char *to, bool on); /* /dev/DIR/NAME leads there, or not any more */
+/* sysdev.c: what /sys says of a disk */
+void sys_disk_text(const Blk *b, const char *dir /* or "" */, const char *name, const char *t /* null: it goes */);
+void sys_disk_holds(const Blk *top, const Blk *under, bool on); /* one is made of the other */
+void sys_disk_env(const Blk *b, const char *more /* a line */); /* so it is told from now on, whenever something is told of it */
+void sys_disk_event(const Blk *b, const char *more /* lines */); /* it is not what it was, its size for one */
+/* dm.c */
+extern const FileOps dm_ops;
+void dm_start(void), dm_told(void);
+bool dm_called(const Blk *b, const char *name);
+/* loop.c */
+extern const FileOps loop_ops;
+void loop_start(void);
+enum { DM_RDEV = DEV(10, 236), LOOP_RDEV = DEV(10, 237) };
 
 /* part.c: a disk or a partition as a file */
 extern const FileOps blk_ops;
-long blk_open(File *f);
+uint64_t blk_size(const File *f);
+long blk_open(File *f, bool only);
 long blk_sync(const Node *n);
 
 /* netstat.c */
@@ -368,7 +385,7 @@ long net_diag(const uint8_t *body, size_t n, bool all, void (*put)(void *arg, co
 void sys_init(Node *sys, void (*each)(void (*f)(const char *name, uint64_t rdev)));
 Node *sys_pci(PciDev *d);
 void sys_pci_link(PciDev *d, const char *name, const char *to);
-void sys_disk(const Blk *b, uint64_t rdev, bool gone);
+void sys_disk(const Blk *b, uint64_t rdev, bool gone, const char *more);
 void sys_text(Text *x, const Node *n);
 long sys_write(const Node *n, const char *t);
 long sys_pci_read(const Node *n, uint64_t buf, uint64_t len, uint64_t off);
@@ -404,6 +421,7 @@ void library_stale(Node *n); /* (image_stale calls it) */
 bool cache_init(void); /* false: no memory for it */
 long file_flush(Node *n, bool attrs); /* what the disk does not have yet is written there; attrs: also what stat says, if that is all */
 uint64_t file_seek(Node *n, uint64_t off, bool hole); /* where, from off on, there is one, or something that is none; the size, if nowhere */
+long file_pages(Node *n, const uint64_t *pa, uint64_t at, uint64_t k, bool write);
 long file_punch(Node *n, uint64_t off, uint64_t end); /* nothing is there any more, and what blocks it had are free */
 long file_fill(Node *n, uint64_t off, uint64_t end, bool over); /* zeroes there, over what is there already or only where there is nothing */
 long file_truncate(Node *n, uint64_t size);

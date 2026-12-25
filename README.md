@@ -159,6 +159,9 @@ real machine" is how to try, and what it will and will not do to the machine.
   and close-on-exec; pipes, with `splice`, `tee` and `vmsplice` (`kernel/pipe.c`; what goes through them is copied); files without a name until they get one (`O_TMPFILE`), holes and where they are (`fallocate`, `SEEK_HOLE`), leases (`kernel/lease.c`), files by handle on volumes; `/dev/null`, `zero`, `random`, `tty`; poll, select and epoll (level, edge, one-shot, one inside another), eventfd. Mapping a file gives a private copy
   of it, or with `MAP_SHARED` its own pages, to write to as well; `memfd_create` makes a file without a name, which can be sealed. A file on a volume that is mapped shared (`kernel/share.c`) is the disk cache's own
   pages: whoever reads, writes or maps it sees the same at once, and what is written through a mapping goes to the disk like everything else, after some seconds or at `msync` or `fsync`.
+- **Disks made of other disks, or of files.** LVM's volumes (`kernel/dm.c`: Linux's "device mapper", of which there are `linear`, `striped`, `zero` and `error`): Ubuntu's `lvm2` makes, resizes, renames and removes them. Those that are
+  there when the machine starts the kernel finds by itself, so that `/` may be on one, as Ubuntu Server's installer has it: `root=/dev/mapper/ubuntu--vg-ubuntu--lv`, or by its label. Not: mirrors, snapshots, thin
+  volumes, encryption (LUKS). And files as disks (`/dev/loop*`, `kernel/loop.c`), for `losetup` and `mount -o loop`, with their partitions; what goes there does not go through the cache twice.
 - **Swap** (`kernel/swap.c`): `swapon` and `swapoff`, on a partition or a file on a volume, with priorities. When memory gets short, what a process has for itself and has not used for a while goes there; not what it shares, nor
   what is in `tmpfs`. `madvise(MADV_PAGEOUT)` sends it at once. When there is no more of either, the process that has most ends, as `oom_score_adj` has it, and the kernel's log says so.
 - **What `chattr` and `lsattr` are about:** files that nobody may change (`+i`) or only add to (`+a`), without access times (`+A`) or not to be dumped (`+d`), on ext4 and on our own volumes.
@@ -444,7 +447,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/fs.c          the file tree, descriptors and the file system calls; pipe.c: pipes; initrd.c: the archive it starts as;
                          mount.c: what is mounted where, and for whom; inotify.c: who hears of what happens to files; kmsg.c: what the kernel has said
     kernel/cgroup.c      control groups; tests/glibc/service.c: these, as a service manager uses them; mounts.c: mounts
-    kernel/mfs.c         volumes: the log, free blocks, mounting; ext4.c: Linux's, by the same means; fat.c: FAT; vol.h: what the two share; cache.c: files' contents on them; share.c: these, mapped by programs; swap.c: swap; part.c: disks and partitions, also as files in /dev
+    kernel/mfs.c         volumes: the log, free blocks, mounting; ext4.c: Linux's, by the same means; fat.c: FAT; vol.h: what the two share; cache.c: files' contents on them; share.c: these, mapped by programs; swap.c: swap; part.c: disks and partitions, also as files in /dev; dm.c, loop.c: disks made of others, and of files
     user/gpu.c           which GPU is there; include/vfio.h: how a program opens a device; tests/glibc/vfio.c, tests/vfio.sh: devices to try that on
     user/vol.c           volumes from within, for people; tests/glibc/mount.c: what they are put through
     kernel/locks.c       locks on files

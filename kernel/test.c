@@ -408,6 +408,7 @@ static void test_user(void)
         CHECK(run("odds", "all") == 0);   /* calls that few make */
         CHECK(run("flows", "all") == 0);
         CHECK(run("gaps", "all") == 0);
+        CHECK(run("disks", "all") == 0); /* files as disks, and pieces of disks */
         CHECK(run("rings", "all") == 0); /* io_uring */
         CHECK(run("limits", "all") == 0); /* control groups with bounds */
         CHECK(run("ipc", "all") == 0);   /* what is shared by a number */
@@ -453,7 +454,7 @@ static void test_volumes(void)
     for (Vol *v = vols; v; v = v->next) {
         if (strcmp(v->label, "test")) continue;
         CHECK(vol_check(v));
-        if (atomic_load(&v->nfree) >= (long)(6 * MiB / PAGE)) CHECK(run("files", "/test") == 0 && run("flows", "/test") == 0 && run("gaps", "/test") == 0 && vol_check(v));
+        if (atomic_load(&v->nfree) >= (long)(6 * MiB / PAGE)) CHECK(run("files", "/test") == 0 && run("flows", "/test") == 0 && run("gaps", "/test") == 0 && run("disks", "/test") == 0 && vol_check(v));
         for (int i = v->nblocks < 128 * MiB / PAGE ? 2 : 1; i--;) CHECK(run("attrs", "/test") == 0 && vol_check(v)); /* (what it leaves is for the next start, as with "disk"; or it goes at once) */
         if (v->nblocks >= 128 * MiB / PAGE) CHECK(run("shared", "/test") == 0 && run("disk", "/test") == 0 && vol_check(v)); /* (it wants room) */
         kprintf("test: %s ok (a volume: %lu of %lu MiB free, every block of it accounted for)\n", v->name, (uint64_t)atomic_load(&v->nfree) * PAGE / MiB,
