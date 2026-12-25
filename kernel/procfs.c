@@ -126,13 +126,14 @@ static uint64_t idle_ns(int cpu)
 static void stat(Text *x)
 {
     uint64_t now = now_ns(), all = 0, irqs = 0;
-    int n = 0, running = 0;
+    int n = 0;
+    uint64_t switches = 0;
     for (int i = 0; i < ncpu; i++)
-        if (atomic_load(&cpus[i]->online)) all += MIN(idle_ns(i), now), irqs += cpus[i]->irqs, running += cpus[i]->cur != cpus[i]->idle, n++;
+        if (atomic_load(&cpus[i]->online)) all += MIN(idle_ns(i), now), irqs += cpus[i]->irqs, switches += cpus[i]->switches, n++;
     say(x, "cpu  %lu 0 0 %lu 0 0 0 0 0 0\n", ticks((uint64_t)n * now - all), ticks(all));
     for (int i = 0; i < ncpu; i++)
         if (atomic_load(&cpus[i]->online)) say(x, "cpu%d %lu 0 0 %lu 0 0 0 0 0 0\n", i, ticks(now - MIN(idle_ns(i), now)), ticks(MIN(idle_ns(i), now)));
-    say(x, "intr %lu\nctxt 0\nbtime %lu\nprocesses %d\nprocs_running %d\nprocs_blocked 0\n", irqs, wall_base / 1000000000, proc_last(), MAX(running, 1));
+    say(x, "intr %lu\nctxt %lu\nbtime %lu\nprocesses %d\nprocs_running %u\nprocs_blocked 0\n", irqs, switches, wall_base / 1000000000, proc_last(), MAX(threads_running(), 1u));
 }
 static void uptime(Text *x)
 {
@@ -204,6 +205,12 @@ static void map_more(Text *x, Space *s, uint64_t start, uint64_t end, unsigned p
     say(x, "Shared_Clean:   %8lu kB\nShared_Dirty:   %8u kB\nPrivate_Clean:  %8u kB\nPrivate_Dirty:  %8lu kB\nReferenced:     %8lu kB\nAnonymous:      %8lu kB\n", (there - own) * k, 0, 0, own * k, there * k, own * k);
     say(x, "Swap:           %8u kB\nLocked:         %8lu kB\nVmFlags:%s%s%s%s%s\n", 0, MIN(locked / KiB, there * k), prot & 1 ? " rd" : "", prot & 2 ? " wr" : "", prot & 4 ? " ex" : "", shared ? " sh" : "", locked ? " lo" : "");
 }
+static void map_own(Text *x, Space *s, uint64_t heap /* 0: it was told */, uint64_t top, uint64_t stack /* its page's flags */, bool more) /* the heap, if nothing is above it, and the stack */
+{
+    if (heap) map_line(x, heap, top, 3, false, 0, 0, 0, "[heap]"), more ? map_more(x, s, heap, top, 3, false) : (void)0;
+    map_line(x, STACK_TOP - STACK_MAX, STACK_TOP, stack & PTE_NX ? 3 : 7, false, 0, 0, 0, "[stack]");
+    if (more) map_more(x, s, STACK_TOP - STACK_MAX, STACK_TOP, 3, false);
+}
 static void maps(Text *x, int pid, bool more)
 {
     Space *s = proc_part(pid, PART_SPACE);
@@ -213,9 +220,10 @@ static void maps(Text *x, int pid, bool more)
     mutex_lock(&s->lock);
     const uint64_t heap = s->brk0, top = UP(s->brk, PAGE), stack = uvm_flags(s->root, STACK_TOP - PAGE);
     mutex_unlock(&s->lock);
-    bool told = top <= heap;
+    bool told = top <= heap, own = false;
     for (size_t i = 0; i < n && !x->bad; i++) {
         uint64_t dev = 0, ino = 0;
+        if (!own && v[i].start >= STACK_TOP) map_own(x, s, told ? 0 : heap, top, stack, more), own = told = true;
         if (!told && v[i].start >= heap) told = true, map_line(x, heap, top, 3, false, 0, 0, 0, "[heap]"), more ? map_more(x, s, heap, top, 3, false) : (void)0;
         char *name = v[i].at.n ? place_said(v[i].at, &dev, &ino) : nullptr;
         const AreaName *const p = v[i].name;
@@ -224,9 +232,7 @@ static void maps(Text *x, int pid, bool more)
         if (more) map_more(x, s, v[i].start, v[i].end, v[i].prot, v[i].shared);
         kfree(name);
     }
-    if (!told) map_line(x, heap, top, 3, false, 0, 0, 0, "[heap]"), more ? map_more(x, s, heap, top, 3, false) : (void)0;
-    map_line(x, STACK_TOP - STACK_MAX, STACK_TOP, stack & PTE_NX ? 3 : 7, false, 0, 0, 0, "[stack]");
-    if (more) map_more(x, s, STACK_TOP - STACK_MAX, STACK_TOP, 3, false);
+    if (!own) map_own(x, s, told ? 0 : heap, top, stack, more);
     if (v) areas_seen(v, n);
     space_put(s);
 }
@@ -338,7 +344,13 @@ char *proc_text(const Node *n, const PidNs *ns, size_t *len) /* the caller's to 
     case PROC_STAT: stat(&x); break;
     case PROC_VMSTAT: say(&x, "nr_free_pages %lu\nnr_mapped 0\npgpgin 0\npgpgout 0\npswpin 0\npswpout 0\npgfault 0\npgmajfault 0\n", pmm_free_bytes() / PAGE); break;
     case PROC_UPTIME: uptime(&x); break;
-    case PROC_LOADAVG: say(&x, "0.00 0.00 0.00 1/%d %d\n", (int)proc_pids(this_thread()->proc->pids, nullptr, 0), proc_last()); break; /* (nobody keeps the averages) */
+    case PROC_LOADAVG:
+        for (int i = 0; i < 3; i++) {
+            const uint32_t v = load_avg[i] * 100 / 2048;
+            say(&x, "%u.%02u ", v / 100, v % 100);
+        }
+        say(&x, "%u/%d %d\n", threads_running(), (int)proc_pids(this_thread()->proc->pids, nullptr, 0), proc_last());
+        break;
     case PROC_BOOT_ID:
         if (!boot_id[0]) boot_id[0] = rand64(), boot_id[1] = rand64();
         uuid(&x, boot_id[0], boot_id[1]);

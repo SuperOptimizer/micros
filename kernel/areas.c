@@ -18,7 +18,7 @@ AreaName *area_name(Place at, const char *path)
     const size_t len = path ? strlen(path) : 0;
     AreaName *n = kzalloc(sizeof *n + len + 1);
     if (!n) return nullptr;
-    atomic_store(&n->refs, 1), n->dev = node_dev(at.n), n->ino = at.n->ino;
+    atomic_store(&n->refs, 1), n->dev = at.n ? node_dev(at.n) : 0, n->ino = at.n ? at.n->ino : 0;
     if (len) memcpy(n->path, path, len);
     return n;
 }

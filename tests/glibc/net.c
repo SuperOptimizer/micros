@@ -18,7 +18,9 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include "six.h"
 #ifndef POLLRDHUP
@@ -105,6 +107,85 @@ static void datagrams(void)
     for (int i = 0, v; i < 100; i++) CHECK(read(s1, &v, sizeof v) == sizeof v && v == i);
     CHECK(sendto(s2, buf, sizeof buf, 0, (struct sockaddr *)&a, SIZE) < 0 && errno == EMSGSIZE);
     CHECK(!close(s1) && !close(s2));
+}
+/* what a datagram brings besides: when it came, to where, and what its head says; and what one of ours is to say there */
+static void words(void)
+{
+    const int six = family == AF_INET6, level = six ? 41 : 0, on = 1;
+    Addr a = at(LOCAL, 0);
+    char data[8], box[256];
+    int s = socket(family, SOCK_DGRAM, 0), c = socket(family, SOCK_DGRAM, 0), v, hops = 0, kind = 0, when = 0;
+    CHECK(!bind(s, (struct sockaddr *)&a, SIZE));
+    a.six.sin6_port = htons((uint16_t)port_of(s));
+    CHECK(!setsockopt(s, level, six ? 51 : 12, &on, 4) && !setsockopt(s, level, six ? 66 : 13, &on, 4) && !setsockopt(s, SOL_SOCKET, 35, &on, 4));
+    struct iovec io = {data, 3};
+    struct msghdr m = {.msg_name = &a, .msg_namelen = SIZE, .msg_iov = &io, .msg_iovlen = 1, .msg_control = box};
+    struct { size_t len; int level, type, v, pad; } say[2] = {{20, level, six ? 52 : 2, 33, 0}, {20, level, six ? 67 : 1, 0x28, 0}};
+    memcpy(box, say, sizeof say), m.msg_controllen = sizeof say;
+    CHECK(sendmsg(c, &m, 0) == 3);
+    m.msg_controllen = sizeof box, m.msg_name = NULL, m.msg_namelen = 0;
+    CHECK(recvmsg(s, &m, 0) == 3 && !(m.msg_flags & 8));
+    for (size_t p = 0; p + 16 <= m.msg_controllen;) {
+        size_t len;
+        int is[2];
+        memcpy(&len, box + p, 8), memcpy(is, box + p + 8, 8), v = 0, memcpy(&v, box + p + 16, len - 16 < 4 ? len - 16 : 4);
+        if (is[0] == level && is[1] == (six ? 52 : 2)) hops = v;
+        if (is[0] == level && is[1] == (six ? 67 : 1)) kind = v;
+        if (is[0] == SOL_SOCKET && is[1] == 35) when = len == 32 && v;
+        p += (len + 7) & ~7ul;
+    }
+    CHECK(hops == 33 && kind == 0x28 && when);
+    v = 0x14;
+    CHECK(!setsockopt(c, level, six ? 67 : 1, &v, 4) && sendto(c, "x", 1, 0, (struct sockaddr *)&a, SIZE) == 1);
+    m.msg_controllen = 40; /* room for the time and not for more */
+    CHECK(recvmsg(s, &m, 0) == 1 && m.msg_flags & 8 && m.msg_controllen >= 32 && m.msg_controllen <= 40);
+    CHECK(!close(s) && !close(c));
+}
+/* options that change how a connection goes, and that are said again as they were set */
+static long since(const struct timespec *from)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (t.tv_sec - from->tv_sec) * 1000 + (t.tv_nsec - from->tv_nsec) / 1000000;
+}
+static void options(void)
+{
+    Addr a = at(LOCAL, 0), peer;
+    socklen_t l = sizeof(int), ll = SIZE;
+    int ls = socket(family, SOCK_STREAM, 0), c = socket(family, SOCK_STREAM, 0), d = socket(family, SOCK_DGRAM, 0), s, on = 1, v = 0, small = 5000, len[2] = {1, 0};
+    static char big[400000];
+    struct timeval wait = {0, 100000}, was = {0};
+    struct timespec from;
+    CHECK(!setsockopt(ls, SOL_SOCKET, SO_RCVBUF, &small, 4) && !setsockopt(ls, SOL_SOCKET, SO_KEEPALIVE, &on, 4));
+    CHECK(!bind(ls, (struct sockaddr *)&a, SIZE) && !listen(ls, 8) && !bind(d, (struct sockaddr *)&a, SIZE));
+    a.six.sin6_port = htons((uint16_t)port_of(ls));
+    CHECK(!getsockopt(c, 6, 1, &v, &l) && !v && !setsockopt(c, 6, 1, &on, 4) && !getsockopt(c, 6, 1, &v, &l) && v); /* NODELAY */
+    CHECK(!setsockopt(c, SOL_SOCKET, SO_SNDBUF, &small, 4) && !getsockopt(c, SOL_SOCKET, SO_SNDBUF, &v, &l) && v == 10000);
+    CHECK(!connect(c, (struct sockaddr *)&a, SIZE) && (s = accept(ls, NULL, NULL)) >= 0);
+    CHECK(!getsockopt(s, SOL_SOCKET, SO_KEEPALIVE, &v, &l) && v && !getsockopt(ls, SOL_SOCKET, SO_ACCEPTCONN, &v, &l) && v);
+    int idle = 1, many = 2;
+    CHECK(!setsockopt(s, 6, 4, &idle, 4) && !setsockopt(s, 6, 5, &idle, 4) && !setsockopt(s, 6, 6, &many, 4)); /* asked for every second: it is there, so nothing comes of that */
+    /* neither side waits for longer than it was told to */
+    CHECK(!setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait) && !setsockopt(d, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait) && !setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof wait));
+    l = sizeof was;
+    CHECK(!getsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &was, &l) && l == sizeof was && !was.tv_sec && was.tv_usec >= 90000 && was.tv_usec <= 110000);
+    clock_gettime(CLOCK_MONOTONIC, &from), v = 0;
+    CHECK(read(s, big, 9) < 0 && errno == EAGAIN && since(&from) >= 90 && since(&from) < 3000);
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    CHECK(recv(d, big, 9, 0) < 0 && errno == EAGAIN && since(&from) >= 90 && since(&from) < 3000);
+    long put = write(c, big, sizeof big), more = put; /* the buffers are small: it does not all go */
+    CHECK(put > 0 && put < (long)sizeof big && write(c, big, sizeof big) < 0 && errno == EAGAIN);
+    wait.tv_usec = 0;
+    CHECK(!setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait)); /* for as long as it takes: the line may lose some */
+    for (long n; more > 0 && (n = read(s, big, sizeof big)) > 0;) more -= n;
+    CHECK(!more);
+    usleep(2200000);
+    CHECK(write(c, "still", 5) == 5 && read(s, big, 9) == 5);
+    /* an end without a farewell */
+    CHECK(!setsockopt(c, SOL_SOCKET, SO_LINGER, len, 8) && !close(c));
+    CHECK(poll(&(struct pollfd){s, POLLIN, 0}, 1, 10000) == 1 && read(s, big, 9) < 0 && errno == ECONNRESET);
+    CHECK(getpeername(s, (struct sockaddr *)&peer, &ll) < 0 && errno == ENOTCONN);
+    CHECK(!close(s) && !close(ls) && !close(d));
 }
 static void *waits(void *arg) /* for what never comes, until its socket is shut */
 {
@@ -453,7 +534,7 @@ int main(int argc, char **argv)
     whole();
     look();
     datagrams();
-    shutting();
+    words(), options(), shutting();
     stream(strcmp(argv[1], "bad") ? 1000 : 100);
     printf("net: ok\n");
     return 0;

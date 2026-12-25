@@ -70,6 +70,8 @@ static void init(void *)
     fs_init();
     tty_init();
     proc_init();
+    vdso_init();
+    load_start();
     if (testing) run_tests();
     usb_init(); /* (the tests count memory) */
     kprintf("micros: up, %lu MiB free\n", pmm_free_bytes() / MiB);

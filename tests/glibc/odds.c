@@ -211,11 +211,69 @@ static void locked(void)
     CHECK(syscall(324, 0L, 0L, 0L) > 0 && !syscall(324, 16L, 0L, 0L) && !syscall(324, 8L, 0L, 0L) && fails(syscall(324, 3L, 0L, 0L), EINVAL)); /* membarrier */
 }
 
+static int fork_reads(int (*tell)(long, long *)) /* a child has it, too */
+{
+    int st;
+    long t[2];
+    pid_t p = fork();
+    if (!p) _exit(tell(1, t));
+    return waitpid(p, &st, 0) != p || st;
+}
+/* the clock without a system call: a little library that the kernel puts beside the program */
+static void *beside(const char *name)
+{
+    unsigned long aux[2];
+    const char *at = NULL;
+    int f = open("/proc/self/auxv", O_RDONLY);
+    while (!at && read(f, aux, 16) == 16) at = aux[0] == 33 ? (const char *)aux[1] : NULL; /* AT_SYSINFO_EHDR */
+    close(f);
+    CHECK(at && !memcmp(at, "\177ELF", 4));
+    if (!at) return NULL;
+    const char *ph = at + *(const long *)(at + 32), *text = NULL, *sym = NULL;
+    const unsigned *hash = NULL;
+    while (*(const int *)ph != 2) ph += 56;
+    for (const long *d = (const long *)(at + *(const long *)(ph + 16)); *d; d += 2)
+        if (*d == 4) hash = (const unsigned *)(at + d[1]);
+        else if (*d == 5) text = at + d[1];
+        else if (*d == 6) sym = at + d[1];
+    for (unsigned i = 1; i < hash[1]; i++)
+        if (!strcmp(text + *(const unsigned *)(sym + 24 * i), name)) return (void *)(at + *(const long *)(sym + 24 * i + 8));
+    return NULL;
+}
+static void clocks(void)
+{
+    struct timespec one, own;
+    const long mine = -8 * ((long)getpid() + 1) + 2; /* clock_getcpuclockid's number */
+    CHECK(!syscall(228, mine, &one) && !syscall(228, 2L, &own) && own.tv_sec - one.tv_sec <= 1 && !syscall(228, mine | 4, &one) && fails(syscall(228, -8L * 4000000 + 2, &one), EINVAL));
+    CHECK(!syscall(148, 0L, &one) && fails(syscall(148, -1L, &one), EINVAL));
+    CHECK(fails(open("/tmp/none/", O_CREAT | O_WRONLY, 0600), EISDIR));
+    FILE *f = fopen("/proc/version", "r");
+    char line[128] = "";
+    if (f) (void)!fgets(line, sizeof line, f), fclose(f);
+    if (!strstr(line, "micros")) return; /* (how Linux's looks is its own business) */
+    int (*tell)(long, long *) = (int (*)(long, long *))beside("__vdso_clock_gettime"), (*day)(long *, int *) = (int (*)(long *, int *))beside("__vdso_gettimeofday");
+    long (*secs)(long *) = (long (*)(long *))beside("__vdso_time");
+    CHECK(tell && day && secs);
+    if (!tell || !day || !secs) return;
+    static const long which[] = {0, 1, 4, 5, 6, 7, 11, 2, 3};
+    for (unsigned k = 0; k < sizeof which / sizeof *which; k++)
+        for (int i = 0; i < 200; i++) {
+            long a[2], b[2], c[2];
+            CHECK(!syscall(228, which[k], a) && !tell(which[k], b) && !syscall(228, which[k], c));
+            CHECK((a[0] < b[0] || (a[0] == b[0] && a[1] <= b[1])) && (b[0] < c[0] || (b[0] == c[0] && b[1] <= c[1])) && b[1] >= 0 && b[1] < 1000000000);
+        }
+    long a[2], b[2], s;
+    int zone[2] = {7, 7};
+    CHECK(!syscall(228, 0L, a) && !day(b, zone) && b[0] - a[0] <= 1 && b[0] >= a[0] && b[1] < 1000000 && !zone[0] && !zone[1] && secs(&s) == s && s >= b[0] && s <= b[0] + 1);
+    CHECK(tell(12, a) == -EINVAL);
+    CHECK(!fork_reads(tell));
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "count")) return argc;
     alarm(60);
-    programs(), locks(), times(), others(), turns(), signals(), busy_time(), locked();
+    programs(), locks(), times(), others(), turns(), signals(), busy_time(), locked(), clocks();
     if (!failed) printf("odds: ok\n");
     return failed != 0;
 }

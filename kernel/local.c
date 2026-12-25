@@ -690,8 +690,8 @@ static long files_in(Proc *p, uint64_t at, uint64_t len, File ***file, uint32_t 
             else if (who[0] == ~0u) r = -ESRCH;
         }
         uint64_t n = r || c.type != SCM_RIGHTS ? 0 : (c.len - sizeof c) / 4;
-        if (n && (*file || n > FILES_MAX)) r = -EINVAL; /* (all in one) */
-        else if (n && !(*file = kmalloc(n * sizeof **file))) r = -ENOMEM;
+        if (n && n + *nfile > FILES_MAX) r = -EINVAL;
+        else if (n && !*file && !(*file = kmalloc(FILES_MAX * sizeof **file))) r = -ENOMEM; /* (there may be more words with files) */
         for (uint64_t i = 0; !r && i < n; i++) {
             int fd;
             File *f = nullptr;
@@ -769,7 +769,7 @@ static long local_msg(Proc *p, File *f, uint64_t umsg, uint64_t flags, bool send
     }
     if (s->type == DGRAM) {
         if ((r = fetch(f, flags, &q))) return r;
-        if (!q) return msg_done(umsg, 0, 0);
+        if (!q) return msg_done(umsg, 0, flags & (1u << 30));
         memcpy(who, q->who, sizeof who);
         Name none = {.len = 2}; /* (what is only looked at keeps its files) */
         if (m.name && name_out(m.name, umsg + 8, q->fromlen ? (memcpy(&name, q->data + q->len, sizeof name), &name) : &none, true)) return lot_put(q), -EFAULT;
@@ -782,7 +782,7 @@ static long local_msg(Proc *p, File *f, uint64_t umsg, uint64_t flags, bool send
     }
     uint64_t used = s->says_who && (r || q) ? who_out(m.control, m.controllen, who, &said) : 0;
     if (nfile) used += files_out(p, m.control + used, m.controllen - used, file, nfile, flags & MSG_CMSG_CLOEXEC, &said);
-    long bad = msg_done(umsg, used, said);
+    long bad = msg_done(umsg, used, said | (flags & (1u << 30))); /* (CMSG_CLOEXEC is said again) */
     return bad ? bad : r;
 }
 static long local_option(Local *s, bool set, uint64_t level, uint64_t name, uint64_t uval, uint64_t ulen)

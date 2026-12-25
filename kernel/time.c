@@ -133,6 +133,13 @@ void time_init(void)
 
 uint64_t now_ns(void) { return (uint64_t)((unsigned __int128)(rdtsc() - tsc_boot) * ns_per_tick >> 32); }
 uint64_t wall_ns(void) { return wall_base + now_ns(); }
+static uint64_t *told; /* the page that programs read the clock's numbers from (vdso_image.S) */
+void time_tell(uint64_t *page) { page[0] = wall_base, page[1] = tsc_boot, page[2] = ns_per_tick, told = page; }
+void wall_set(uint64_t base)
+{
+    wall_base = base;
+    if (told) *(volatile uint64_t *)told = base;
+}
 uint64_t ns_to_tsc(uint64_t ns) { return tsc_boot + (uint64_t)((unsigned __int128)ns * ticks_per_ns >> 32); }
 void udelay(uint64_t us)
 {

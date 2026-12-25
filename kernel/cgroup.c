@@ -416,7 +416,7 @@ void cgroup_settle(Proc *p)
         if (c && (!cap || c < cap)) cap = c;
     }
     spin_release(&lock);
-    for (Thread *t = p->threads; t; t = t->pnext) t->share = share == 1024 ? 0 : (uint32_t)share, t->cap = (uint32_t)cap;
+    for (Thread *t = p->threads; t; t = t->pnext) t->share = share == 1024 ? 0 : (uint32_t)share, thread_cap(t, (uint32_t)cap);
 }
 void cgroup_spend(Thread *t, uint64_t ns)
 {

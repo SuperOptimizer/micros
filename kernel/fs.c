@@ -1021,6 +1021,8 @@ static long open_new(Proc *p, uint64_t dirfd, char *path /* PATH_MAX */, uint64_
         if (!base.n) dir = resolve_here(p, dirfd, path, true, leaf, &err);
         else mutex_lock(&tree), dir = walk(base, path, true, leaf, &err), mutex_unlock(&tree), place_put(base);
         if (!dir.n) return err;
+        const size_t end = strlen(path);
+        if (end && path[end - 1] == '/') return place_put(dir), -EISDIR; /* no file is called so */
         mutex_lock(&tree);
         if (dots(leaf) || !leaf[0]) *got = place_ref(dir);
         else *got = walk(dir, leaf, false, nullptr, &err);
@@ -1394,7 +1396,7 @@ static long sys_access(Proc *p, uint64_t dirfd, uint64_t upath, uint64_t mode, u
     t->as_real = !(flags & EACCESS);
     Place n = (flags & AT_EMPTY_PATH) && is_empty(upath) ? place_of(p, dirfd) : resolve(p, dirfd, upath, !(flags & AT_SYMLINK_NOFOLLOW), nullptr, &err);
     if (n.n) {
-        err = node_may(n.n, (uint32_t)mode);
+        err = (mode & 1) && TYPE(n.n) == S_IFREG && n.m && (n.m->flags & MOUNT_NOEXEC) ? -EACCES : node_may(n.n, (uint32_t)mode);
         if (!err && (mode & 2) && (TYPE(n.n) == S_IFREG || TYPE(n.n) == S_IFDIR)) err = mount_ro(n.m);
         place_put(n);
     }

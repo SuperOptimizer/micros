@@ -548,7 +548,7 @@ static long sys_settime(uint64_t at, uint64_t unit) /* the time of day, in secon
     if (!can(CAP_SYS_TIME)) return -EPERM;
     uint64_t now = now_ns(), to = t[0] * 1000000000 + t[1] * (1000000000 / unit);
     if (to < now) return -EINVAL;
-    wall_base = to - now;
+    wall_set(to - now);
     clock_was_set();
     return 0;
 }
@@ -582,7 +582,7 @@ static long sys_adjtime(uint64_t at)
     } else if (x.modes & OFFSET) by = MIN(MAX(x.offset, -500000000 / unit), 500000000 / unit) * unit;
     if (by) {
         if ((long)wall_base + by < 0) return -EINVAL;
-        wall_base += (uint64_t)by;
+        wall_set(wall_base + (uint64_t)by);
         clock_was_set();
     }
     if (x.modes & STATUS) status = (status & ~SETTABLE) | (x.status & SETTABLE);
@@ -637,7 +637,8 @@ static long sys_sysinfo(uint64_t buf)
         uint16_t procs, pad;
         uint64_t totalhigh, freehigh;
         uint32_t unit;
-    } s = {.uptime = now_ns() / 1000000000, .totalram = pmm_total_bytes(), .freeram = pmm_free_bytes(), .procs = (uint16_t)MIN(proc_pids(this_thread()->proc->pids, nullptr, 0), 65535), .unit = 1};
+    } s = {.uptime = now_ns() / 1000000000, .totalram = pmm_total_bytes(), .freeram = pmm_free_bytes(), .procs = (uint16_t)MIN(proc_pids(this_thread()->proc->pids, nullptr, 0), 65535),   .unit = 1};
+    for (int i = 0; i < 3; i++) s.loads[i] = (uint64_t)load_avg[i] << 5; /* (16 bits after the point) */
     return copy_out(buf, &s, sizeof s);
 }
 /* sched_setparam, _getparam, _setscheduler, _getscheduler: 142 to 145. FIFO and RR: whoever has a higher one goes first. The others are names. */
@@ -791,6 +792,12 @@ static void side(Thread *t, bool kernel)
     t->in_kernel = kernel;
     irq_restore(f);
 }
+static long sys_clock(uint64_t at, int clock) /* pthread_getcpuclockid's and clock_getcpuclockid's */
+{
+    uint64_t ns;
+    const long r = proc_clock(clock, &ns);
+    return r || !at ? r : put_time(at, ns, 1);
+}
 static long call(Frame *f);
 void syscall(Frame *f)
 {
@@ -914,6 +921,7 @@ static long call(Frame *f) /* the call it was, or -1 if it is not one to be made
         r = p->persona;
         if ((uint32_t)a != 0xffffffff) p->persona = (uint32_t)a;
         break;
+    case 148: r = (int)a < 0 ? -EINVAL : (r = proc_rank((int)a, true, -1, 0, false)) < 0 ? r : put_time(b, r == 1 ? 0 : 10000000, 1); break; /* sched_rr_get_interval */
     case 142: case 143: case 144: case 145: r = sys_turns(p, nr, (int)a, b, c); break;
     case 146: case 147: r = a == 1 || a == 2 ? (nr == 146 ? 99 : 1) : a <= 6 && a != 4 ? 0 : -EINVAL; break; /* sched_get_priority_max, _min */
     case 103: r = sys_syslog((int)a, b, (int)c); break;
@@ -947,8 +955,8 @@ static long call(Frame *f) /* the call it was, or -1 if it is not one to be made
     case 159: r = sys_adjtime(a); break;
     case 305: r = a ? -EINVAL : sys_adjtime(b); break; /* clock_adjtime */
     case 227: r = a ? -EINVAL : sys_settime(b, 1000000000); break; /* clock_settime */
-    case 228: r = a > 11 ? -EINVAL : put_time(b, wall(a) ? wall_ns() : a == 2 || a == 3 ? cpu_ns(t, p, a == 3) : now_ns(), 1); break; /* clock_gettime */
-    case 229: r = a > 11 ? -EINVAL : b ? put_time(b, 1, 1) : 0; break;         /* clock_getres */
+    case 228: r = (int)a < 0 ? sys_clock(b, (int)a) : a > 11 ? -EINVAL : put_time(b, wall(a) ? wall_ns() : a == 2 || a == 3 ? cpu_ns(t, p, a == 3) : now_ns(), 1); break; /* clock_gettime */
+    case 229: r = (int)a < 0 ? sys_clock(0, (int)a) ? -EINVAL : b ? put_time(b, 1, 1) : 0 : a > 11 ? -EINVAL : b ? put_time(b, 1, 1) : 0; break;         /* clock_getres */
     case 230: r = a > 11 ? -EINVAL : a == 2 || a == 3 ? -EOPNOTSUPP : sys_sleep(c, d, b & 1, wall(a) ? wall_base : 0); break;            /* clock_nanosleep */
     case 322: r = proc_exec(f, (int)a, b, c, d, arg[4]); break;                /* execveat */
     case 273: r = b != 24 ? -EINVAL : (t->robust = a, 0); break;               /* set_robust_list */

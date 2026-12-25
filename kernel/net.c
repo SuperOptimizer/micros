@@ -365,11 +365,12 @@ static int ip_out(Ip src, Ip dst, const Via *via, uint8_t proto, uint8_t ttl, co
 {
     bool four = is4(dst);
     const size_t il = four ? 20 : 40;
+    const uint8_t tos = (uint8_t)((unsigned)how / NET_TOS);
     uint8_t f[14 + 40 + 60], *ip = f + 14;
     Piece p[3] = {{f, 14 + il + hlen}};
     size_t len = 0;
     NetWay w = {.nic = via ? via->nic : nullptr, .card = via ? via->nic->index : 0};
-    if (hlen > 60 || np > 2 || is4(src) != four || (!via && !(four && how >= NET_CARD && ip_wide(dst) ? net_way_by(how / NET_CARD, dst, &w) : net_way(dst, &w)))) return -1;
+    if (hlen > 60 || np > 2 || is4(src) != four || (!via && !(four && NET_CARD_OF(how) && ip_wide(dst) ? net_way_by(NET_CARD_OF(how), dst, &w) : net_way(dst, &w)))) return -1;
     Nic *n = w.nic;
     bool self = !n;
     for (int i = 0; i < np; i++) p[i + 1] = data[i], len += data[i].n;
@@ -379,13 +380,13 @@ static int ip_out(Ip src, Ip dst, const Via *via, uint8_t proto, uint8_t ttl, co
     const bool parts = proto != 6 && !self && il + hlen + len > mtu;
     if (cut ? !card || len > n->most : hlen + len > (self || parts ? 65515 : mtu - il)) return -1;
     if (four) {
-        ip[0] = 0x45, ip[1] = 0, put16(ip + 2, (uint32_t)(20 + hlen + len));
+        ip[0] = 0x45, ip[1] = tos, put16(ip + 2, (uint32_t)(20 + hlen + len));
         put16(ip + 4, atomic_fetch_add(&ip_id, 1)), put16(ip + 6, 0x4000); /* not to be fragmented */
         ip[8] = ttl, ip[9] = proto, put16(ip + 10, 0);
         put32(ip + 12, (uint32_t)src), put32(ip + 16, (uint32_t)dst);
         put16(ip + 10, fold(sum(ip, 20, 0)));
     } else {
-        put32(ip, 6u << 28), put16(ip + 4, (uint32_t)(hlen + len));
+        put32(ip, 6u << 28 | (uint32_t)tos << 20), put16(ip + 4, (uint32_t)(hlen + len));
         ip[6] = proto, ip[7] = ttl;
         ip_store(ip + 8, ip_bare(src)), ip_store(ip + 24, ip_bare(dst));
     }
@@ -490,17 +491,17 @@ void udp_unlisten(void *arg, uint16_t port)
     kfree(gone);
 }
 /* Who has that port is told: the one that asked for this very address before the one that takes any, and of a datagram to everybody all of them. */
-static bool udp_tell(Ip at, uint16_t port, bool all, Ip src, uint16_t sport, const uint8_t *data, size_t len)
+static bool udp_tell(Ip at, uint16_t port, bool all, Ip src, uint16_t sport, const uint8_t *data, size_t len, unsigned how)
 {
     bool told = false;
     uint64_t f = spin_lock(&doors);
     for (int exact = 1; exact >= 0; exact--)
         for (Port *p = ports[port & 255]; p && (all || !told); p = p->next)
-            if (p->port == port && p->net == net_now() && (exact ? p->ip == at : ip_any(p->ip) && ip_takes(p->ip, p->six, at))) p->fn(p->arg, src, sport, data, len, at), told = true;
+            if (p->port == port && p->net == net_now() && (exact ? p->ip == at : ip_any(p->ip) && ip_takes(p->ip, p->six, at))) p->fn(p->arg, src, sport, data, len, at, how), told = true;
     spin_unlock(&doors, f);
     return told;
 }
-void net_refused(Ip src, uint16_t sport, Ip dst, uint16_t dport) { udp_tell(src, sport, false, dst, dport, nullptr, 0); }
+void net_refused(Ip src, uint16_t sport, Ip dst, uint16_t dport) { udp_tell(src, sport, false, dst, dport, nullptr, 0, 0); }
 static int udp_out(Ip src, Ip dst, const Via *via, uint16_t sport, uint16_t dport, const void *data, size_t len, uint8_t ttl, int how)
 {
     uint8_t u[8];
@@ -513,7 +514,7 @@ static int udp_out(Ip src, Ip dst, const Via *via, uint16_t sport, uint16_t dpor
 int udp_send(Ip src, Ip dst, uint16_t sport, uint16_t dport, const void *data, size_t len, uint8_t ttl, int how) /* src any: the address we would speak to it from */
 {
     NetWay w;
-    if (ip_any(src)) src = how >= NET_CARD && is4(dst) && ip_wide(dst) ? net_way_by(how / NET_CARD, dst, &w) ? w.src : 0 : net_src(dst);
+    if (ip_any(src)) src = NET_CARD_OF(how) && is4(dst) && ip_wide(dst) ? net_way_by(NET_CARD_OF(how), dst, &w) ? w.src : 0 : net_src(dst);
     return src ? udp_out(src, dst, nullptr, sport, dport, data, len, ttl, how) : -1;
 }
 static void udp_in(Ip src, Ip dst, const uint8_t *ip, const Via *from, const uint8_t *u, size_t len, bool ours, bool one /* it is to us, and not to everybody */, bool good)
@@ -524,8 +525,8 @@ static void udp_in(Ip src, Ip dst, const uint8_t *ip, const Via *from, const uin
     if (!good && get16(u + 6) && fold(sum(u, len, net_pseudo(src, dst, 17, len)))) return;
     uint16_t port = get16(u + 2);
     if (!ours && !(port == 68 && asking && !net_primary())) return; /* (the answer to a request for an address comes to the one we do not have yet) */
-    if (udp_tell(dst, port, !one, src, get16(u), u + 8, len - 8)) return;
-    if (one && net_to(src) == 2) udp_tell(src, get16(u), false, dst, port, nullptr, 0); /* nobody is there: one of ours hears so at once, */
+    if (udp_tell(dst, port, !one, src, get16(u), u + 8, len - 8, is4(dst) ? ip[8] | (unsigned)ip[1] << 8 : ip[7] | (get16(ip) >> 4 & 0xffu) << 8)) return;
+    if (one && net_to(src) == 2) udp_tell(src, get16(u), false, dst, port, nullptr, 0, 0); /* nobody is there: one of ours hears so at once, */
     else if (one && ip_self(dst) == ip_self(src) && src) { /* and others by ICMP: the datagram's head back to them */
         bool four = is4(dst);
         size_t il = four ? 20 : 40;
@@ -717,7 +718,7 @@ static struct {
     uint32_t xid, ip, server, mask, gw, lease, dns[3];
     int want, got;
 } dh;
-static void dhcp_in(void *, Ip, uint16_t, const uint8_t *m, size_t len, Ip)
+static void dhcp_in(void *, Ip, uint16_t, const uint8_t *m, size_t len, Ip, unsigned)
 {
     if (len < 240 || m[0] != 2 || memcmp(m + 28, nic->mac, 6) || get32(m + 236) != 0x63825363) return;
     uint32_t mask = 0, gw = 0, lease = 0, server = 0, dns[3] = {};
@@ -814,7 +815,7 @@ static struct {
     atomic_bool have_mac;
     atomic_bool busy;      /* one sender at a time */
 } nc;
-static void netcon_in(void *, Ip src, uint16_t, const uint8_t *d, size_t len, Ip)
+static void netcon_in(void *, Ip src, uint16_t, const uint8_t *d, size_t len, Ip, unsigned)
 {
     if (src != ip4(nc.ip)) return;
     for (size_t i = 0; i < len; i++) tty_input((char)d[i]);

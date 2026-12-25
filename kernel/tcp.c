@@ -36,7 +36,7 @@ enum { FIN = 1, SYN = 2, RST = 4, PSH = 8, ACK = 16 };
 #define LT(a, b)  ((int32_t)((a) - (b)) < 0)
 #define MS        1000000ull
 #define RANGES    32
-#define ROOMY(c)  (BUF - (c)->s_len >= BUF / 4) /* writing goes on when there is this much room again, and not for every crumb */
+#define ROOMY(c)  ((c)->s_len <= (c)->smost - (c)->smost / 4) /* writing goes on when there is this much room again, and not for every crumb */
 #define CHUNK     65536u                        /* copied to or from a program at a time, before the other side hears of it */
 typedef struct {
     uint32_t a, b; /* from a up to but not including b */
@@ -49,6 +49,13 @@ struct Tcp {
     int state, err;
     bool orphan;  /* no process has it: it is freed when it is over */
     bool wr_shut; /* nothing more will be written: a FIN follows the data */
+    bool hard; /* SO_LINGER, for no time: it ends with a reset */
+    uint32_t smost, rmost;   /* how much of the buffers may be used: SO_SNDBUF, SO_RCVBUF */
+    uint64_t patience[2];    /* how long a reader and a writer wait: SO_RCVTIMEO, SO_SNDTIMEO */
+    bool alive;              /* SO_KEEPALIVE: whether the other side is still there is asked when nothing was heard */
+    uint64_t idle, gap;      /* ... for so long, and then every so often */
+    int asks, most;          /* how often it was; how often it may be */
+    atomic_ulong alive_at;
     bool rd_shut; /* nothing more is waited for by a reader */
     bool fin_sent, rcv_fin; /* fin_sent: it has gone at least once, as the number before snd_nxt */
     bool sack;              /* both sides do selective acknowledgement */
@@ -99,6 +106,7 @@ static void put32(uint8_t *p, uint32_t v) { put16(p, v >> 16), put16(p + 2, v); 
 
 static uint64_t set(atomic_ulong *t) { return atomic_load_explicit(t, memory_order_relaxed); }
 static void unset(atomic_ulong *t) { atomic_store_explicit(t, 0, memory_order_relaxed); }
+static uint64_t until(uint64_t patience) { return patience ? now_ns() + patience : 0; }
 static void timer(atomic_ulong *t, uint64_t when)
 {
     atomic_store(t, when);
@@ -153,7 +161,7 @@ static int segment(Tcp *c, uint32_t seq, uint8_t flags, uint32_t off, uint32_t n
 {
     uint8_t opt[40];
     size_t ol = 0;
-    uint32_t free = BUF - c->r_len, at = (c->s_head + off) % BUF, n1 = MIN(n, BUF - at);
+    uint32_t free = c->rmost > c->r_len ? c->rmost - c->r_len : 0, at = (c->s_head + off) % BUF, n1 = MIN(n, BUF - at);
     bool syn = flags & SYN;
     if (syn) { /* what we can do; in answer to a SYN, only what that one offered */
         uint32_t most = MIN(MSS, net_mtu(c->rip) - heads(c->rip));
@@ -235,7 +243,7 @@ static void finish(Tcp *c, int err)
     if (c->state == SYN_RCVD) c->orphan = true; /* (a listener's, that never got as far as being accepted) */
     c->state = CLOSED;
     if (err && !c->err) c->err = err;
-    unset(&c->resend_at), unset(&c->probe_at), unset(&c->end_at), unset(&c->ack_at);
+    unset(&c->resend_at), unset(&c->probe_at), unset(&c->end_at), unset(&c->ack_at), unset(&c->alive_at);
     c->news = true;
     wq_wake(&c->rwait, ALL), wq_wake(&c->wwait, ALL), wq_wake(&c->cwait, ALL);
     spin_acquire(&table);
@@ -412,10 +420,18 @@ static Tcp *alloc(void)
     c->sbuf = P2V(a), c->rbuf = P2V(b), c->net = net_ref(net_now()), c->keeps = true;
     atomic_store(&c->refs, 1);
     c->mss = 536, c->rcv_ws = WSCALE, c->sack = true, c->rto = 1000 * MS, c->cwnd = 10 * MSS, c->ssthresh = BUF;
+    c->smost = c->rmost = BUF, c->idle = 7200000 * MS, c->gap = 75000 * MS, c->most = 9;
     return c;
+}
+static void heard(Tcp *c)
+{
+    c->asks = 0;
+    if (c->alive) atomic_load(&c->alive_at) ? atomic_store(&c->alive_at, now_ns() + c->idle) : timer(&c->alive_at, now_ns() + c->idle); /* (it only gets later) */
+    else unset(&c->alive_at);
 }
 static void established(Tcp *c)
 {
+    heard(c);
     c->state = ESTABLISHED, unset(&c->resend_at), c->tries = 0, c->news = true;
     c->lost = c->again = c->recover = c->snd_una, c->wnd_seq = c->rcv_nxt;
     spin_acquire(&door);
@@ -483,6 +499,7 @@ static void come_in(Tcp *l, Ip dst, Ip src, uint16_t sport, const uint8_t *s, si
     Tcp *c = ok ? alloc() : nullptr;
     if (!ok) return;
     if (c) {
+        c->smost = l->smost, c->rmost = l->rmost, c->alive = l->alive, c->idle = l->idle, c->gap = l->gap, c->most = l->most, c->hard = l->hard, memcpy(c->patience, l->patience, sizeof c->patience);
         c->state = SYN_RCVD, c->six = l->six, c->lport = get16(s + 2);
         c->rip = src, c->rcv_nxt = get32(s + 4) + 1, c->snd_una = (uint32_t)rand64(), c->snd_nxt = c->snd_una + 1, c->snd_wnd = get16(s + 14);
         options(c, s, hl, true);
@@ -540,6 +557,7 @@ void tcp_in(Ip src, Ip dst, const uint8_t *s, size_t len, bool good)
     if (*b != c) tcp_in_end();
     spin_acquire(&c->lock);
     if (c->state == CLOSED) goto out; /* over since we found it */
+    if (c->alive && c->state >= ESTABLISHED) heard(c);
     if (c->state == SYN_SENT) {
         if ((fl & ACK) && ackn != c->snd_nxt) {
             if (!(fl & RST)) reset(dst, src, dport, sport, ackn, 0, RST);
@@ -659,6 +677,12 @@ static void due(Tcp *c, uint64_t now) /* its lock held */
     }
     if ((t = set(&c->ack_at)) && now >= t) unset(&c->ack_at), c->hasty = true, ack(c);
     if ((t = set(&c->probe_at)) && now >= t) unset(&c->probe_at), output(c, true);
+    if ((t = set(&c->alive_at)) && now >= t) {
+        if (c->state < ESTABLISHED || c->state == TIME_WAIT || !c->alive) unset(&c->alive_at);
+        else if (c->s_len || set(&c->resend_at)) timer(&c->alive_at, now + c->idle); /* what waits for an answer finds out by itself */
+        else if (c->asks >= c->most) return abort_conn(c, ETIMEDOUT);
+        else c->asks++, segment(c, c->snd_una - 1, ACK, 0, 0, false), timer(&c->alive_at, now + c->gap); /* (a number that it has had, so it answers) */
+    }
     if (!(t = set(&c->resend_at)) || now < t) return;
     if (++c->tries > (c->state == SYN_SENT || c->state == SYN_RCVD ? 5 : 9)) {
         abort_conn(c, ETIMEDOUT);
@@ -685,12 +709,16 @@ static void ticker(void *)
         Tcp *late[16];
         int n = 0;
         bool any = false;
+        uint64_t alive = 0; /* the first of the times that are far away: nobody looks at the clock until then for their sake */
         atomic_store(&tick_idle, true);
         uint64_t now = now_ns(), f = spin_lock(&table);
         for (Tcp *c = conns; c && n < (int)countof(late); c = c->next) {
             uint64_t t[] = {atomic_load(&c->resend_at), atomic_load(&c->probe_at), atomic_load(&c->end_at), atomic_load(&c->ack_at)};
             bool now_due = false;
             for (unsigned i = 0; i < countof(t); i++) any |= t[i] != 0, now_due |= t[i] && now >= t[i];
+            const uint64_t ask = atomic_load(&c->alive_at);
+            now_due |= ask && now >= ask;
+            if (ask && now < ask && (!alive || ask < alive)) alive = ask;
             if (now_due) atomic_fetch_add(&c->refs, 1), late[n++] = c;
         }
         spin_unlock(&table, f);
@@ -707,7 +735,7 @@ static void ticker(void *)
         if (any)
             atomic_store(&tick_idle, false), wq_wait(&tick_wait, &tick_lock, now_ns() + 20 * MS, 0);
         else if (atomic_load(&tick_idle))
-            wq_sleep(&tick_wait, &tick_lock);
+            wq_wait(&tick_wait, &tick_lock, alive, 0);
         spin_unlock(&tick_lock, f);
     }
 }
@@ -787,8 +815,9 @@ long tcp_connect(Tcp *c, Ip ip, uint16_t port, bool nonblock)
         segment(c, c->snd_una, SYN, 0, 0, false);
         timer(&c->resend_at, now_ns() + c->rto);
         if (nonblock) r = -EINPROGRESS;
-        while (!r && c->state == SYN_SENT)
-            if (wq_wait(&c->cwait, &c->lock, 0, ATT_SIG | ATT_KILL) == INTERRUPTED) r = -EINTR; /* it goes on; poll says when it is there */
+        const uint64_t end = until(c->patience[1]);
+        for (int why; !r && c->state == SYN_SENT;)
+            if ((why = wq_wait(&c->cwait, &c->lock, end, ATT_SIG | ATT_KILL)) != WOKEN) r = why == TIMEDOUT ? -EINPROGRESS : -EINTR; /* it goes on; poll says when it is there */
         if (!r && c->state != ESTABLISHED && c->err) r = -c->err, c->err = 0;
     }
     spin_unlock(&c->lock, f);
@@ -797,13 +826,15 @@ long tcp_connect(Tcp *c, Ip ip, uint16_t port, bool nonblock)
 Tcp *tcp_accept(Tcp *l, bool nonblock, long *err)
 {
     Tcp *c = nullptr;
+    int why;
+    const uint64_t end = until(l->patience[0]);
     uint64_t f = spin_lock(&door);
     *err = l->state == LISTEN ? 0 : -EINVAL;
     while (!*err && !l->naccept)
         if (nonblock)
             *err = -EAGAIN;
-        else if (wq_wait(&l->cwait, &door, 0, ATT_SIG | ATT_KILL) == INTERRUPTED)
-            *err = -ERESTART;
+        else if ((why = wq_wait(&l->cwait, &door, end, ATT_SIG | ATT_KILL)) != WOKEN)
+            *err = why == TIMEDOUT ? -EAGAIN : end ? -EINTR : -ERESTART;
         else if (l->state != LISTEN) /* (shut down by another thread) */
             *err = -EINVAL;
     if (!*err) {
@@ -831,6 +862,7 @@ long tcp_read(Tcp *c, uint64_t ubuf, uint64_t n, unsigned how, uint64_t before)
     uint32_t skip = peek ? (uint32_t)MIN(before, BUF) : 0;
     /* A peek at all of it waits first, but for no more than surely comes while nothing is taken out: a sender need not fill the buffer to the last byte. */
     uint32_t least = peek && (how & READ_ALL) ? (uint32_t)MIN(skip + MIN(MAX(n, 1), BUF), BUF / 2) : MIN(skip + 1, BUF);
+    const uint64_t end = until(c->patience[0]);
     uint64_t done = 0, f = spin_lock(&c->lock);
     if (!turn(c, &c->reading)) {
         spin_unlock(&c->lock, f);
@@ -845,14 +877,15 @@ again:
             r = -EAGAIN;
         } else {
             turn_over(c, &c->reading);
-            bool cut = wq_wait(&c->rwait, &c->lock, 0, ATT_SIG | ATT_KILL) == INTERRUPTED;
+            const int why = wq_wait(&c->rwait, &c->lock, end, ATT_SIG | ATT_KILL);
+            bool cut = why != WOKEN;
             if (cut && c->r_len > skip && !c->reading) { /* a part of what was to be looked at is there */
                 c->reading = true;
                 break;
             }
             if (cut || !turn(c, &c->reading)) {
                 spin_unlock(&c->lock, f);
-                return done ? (long)done : -ERESTART;
+                return done ? (long)done : cut && why == TIMEDOUT ? -EAGAIN : end ? -EINTR : -ERESTART;
             }
         }
     if (!r && !c->r_len && c->err && !c->rcv_fin) /* (after the other side's FIN all there was has been read: that is the end, whatever came later) */
@@ -874,8 +907,8 @@ again:
             continue;
         }
         c->r_head = (at + take) % BUF, c->r_len -= take;
-        uint32_t free = BUF - c->r_len;
-        if (c->state != CLOSED && !c->rcv_fin && (free - c->adv >= BUF / 4 || (c->adv < 2u * MSS && free >= 2u * MSS))) ack(c); /* the window has opened */
+        const uint32_t free = c->rmost > c->r_len ? c->rmost - c->r_len : 0;
+        if (c->state != CLOSED && !c->rcv_fin && free > c->adv && (free - c->adv >= c->rmost / 4 || (c->adv < 2u * MSS && free >= 2u * MSS))) ack(c); /* the window has opened */
     }
     if (!r && !peek && (how & READ_ALL) && done && done < n && (c->r_len || (!c->rcv_fin && !c->rd_shut && c->state != CLOSED))) goto again;
     turn_over(c, &c->reading);
@@ -890,6 +923,7 @@ static long unwritable(Tcp *c) /* why nothing more can be written, or 0 */
 }
 long tcp_write(Tcp *c, uint64_t ubuf, uint64_t n, bool nonblock)
 {
+    const uint64_t end = until(c->patience[1]);
     uint64_t done = 0, f = spin_lock(&c->lock);
     long r = 0;
     if (!turn(c, &c->writing)) {
@@ -897,20 +931,21 @@ long tcp_write(Tcp *c, uint64_t ubuf, uint64_t n, bool nonblock)
         return -ERESTART;
     }
     while (done < n && !(r = unwritable(c))) {
-        if (c->s_len == BUF) {
+        if (c->s_len >= c->smost) {
             c->full++;
             if (nonblock) r = -EAGAIN;
             else {
                 turn_over(c, &c->writing);
-                if (wq_wait(&c->wwait, &c->lock, 0, ATT_SIG | ATT_KILL) == INTERRUPTED || !turn(c, &c->writing)) {
+                const int why = wq_wait(&c->wwait, &c->lock, end, ATT_SIG | ATT_KILL);
+                if (why != WOKEN || !turn(c, &c->writing)) {
                     spin_unlock(&c->lock, f);
-                    return done ? (long)done : -ERESTART;
+                    return done ? (long)done : why == TIMEDOUT ? -EAGAIN : end ? -EINTR : -ERESTART;
                 }
             }
             if (r) break;
             continue;
         }
-        uint32_t take = (uint32_t)MIN(n - done, MIN(BUF - c->s_len, CHUNK)), at = (c->s_head + c->s_len) % BUF, n1 = MIN(take, BUF - at);
+        uint32_t take = (uint32_t)MIN(n - done, MIN(c->smost - c->s_len, CHUNK)), at = (c->s_head + c->s_len) % BUF, n1 = MIN(take, BUF - at);
         spin_unlock(&c->lock, f);
         bool bad = copy_in(c->sbuf + at, ubuf + done, n1) || copy_in(c->sbuf, ubuf + done + n1, take - n1);
         f = spin_lock(&c->lock);
@@ -958,6 +993,25 @@ static void deafen(Tcp *c) /* its lock held, which is let go meanwhile: nobody c
     }
     spin_acquire(&c->lock);
 }
+void tcp_want(Tcp *c, TcpWant what, uint64_t v)
+{
+    uint64_t f = spin_lock(&c->lock);
+    switch (what) {
+    case TCP_SMOST: c->smost = (uint32_t)MIN(MAX(v, 4608), BUF), c->news = c->writable = true; break;
+    case TCP_RMOST: c->rmost = (uint32_t)MIN(MAX(v, 8192), BUF); break;
+    case TCP_RPATIENCE: case TCP_WPATIENCE: c->patience[what == TCP_WPATIENCE] = v; break;
+    case TCP_HARD: c->hard = v; break;
+    case TCP_IDLE: c->idle = v; break;
+    case TCP_GAP: c->gap = v; break;
+    case TCP_MOST: c->most = (int)v; break;
+    case TCP_ALIVE: c->alive = v; break;
+    }
+    if (c->state >= ESTABLISHED && c->state != TIME_WAIT && (what == TCP_ALIVE || what == TCP_IDLE)) heard(c);
+    if (c->writable && ROOMY(c)) wq_wake(&c->wwait, ALL), c->writable = false;
+    spin_unlock(&c->lock, f);
+}
+bool tcp_over(const Tcp *c) { return c->state == CLOSED; }
+bool tcp_listens(const Tcp *c) { return c->state == LISTEN; }
 uint32_t tcp_left(Tcp *c, bool out) /* what is there to be read; or what the other side has not acknowledged */
 {
     uint64_t f = spin_lock(&c->lock);
@@ -992,7 +1046,7 @@ void tcp_close(Tcp *c)
         unlink(c);
     } else if (c->state == CLOSED || c->state == SYN_SENT)
         c->state = CLOSED, unlink(c);
-    else if (c->r_len) /* data nobody read: the other side is told that it was not */
+    else if (c->r_len || c->hard) /* data nobody read: the other side is told that it was not */
         abort_conn(c, 0);
     else {
         shut(c);

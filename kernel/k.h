@@ -326,6 +326,8 @@ uint64_t now_ns(void); /* monotonic, since boot (0 until time_init) */
 uint64_t ns_to_tsc(uint64_t ns); /* the counter's value at that time */
 uint64_t wall_ns(void); /* since 1970, by the machine's clock; since boot, if that says nothing */
 extern uint64_t wall_base; /* when the machine started, by that clock */
+void wall_set(uint64_t base);
+void time_tell(uint64_t *page);
 void udelay(uint64_t us);
 extern uint64_t tsc_hz, tsc_boot;
 
@@ -479,7 +481,11 @@ void thread_sleep(uint64_t ns);
 void thread_charge(Thread *t, uint64_t now); /* the calling thread: its time up to now is counted */
 bool thread_waits(const Thread *t); /* it sleeps, for something or for a time */
 void thread_times(Thread *t, uint64_t ns[2]); /* anyone's, added to ns */
+extern uint32_t load_avg[3]; /* times 2048 */
+uint32_t threads_running(void); /* the processes', now */
+void load_start(void);
 int thread_sleep_until(uint64_t deadline_ns, unsigned intr); /* TIMEDOUT, or INTERRUPTED by one of the ATT_ bits in intr */
+void thread_cap(Thread *t, uint32_t cap);
 void thread_attention(Thread *t, unsigned bits); /* sets t's ATT_ bits: a sleep that allows one ends, a thread in its program comes in */
 void user_root_set(uint64_t root); /* interrupts off: this processor onto that address space (0: the kernel's alone) */
 void sched(void);                /* interrupts off, no lock held: the next thread runs, and this returns when we do again */
@@ -660,7 +666,7 @@ typedef struct Nic {
     uint64_t ask_at, gone_at;
     uint64_t count[4]; /* bytes and frames that came and went, with their heads: NET_IN... Each is changed by one processor at a time */
 } Nic;
-typedef void (*UdpFn)(void *arg, Ip src, uint16_t sport, const uint8_t *data, size_t len, Ip dst); /* in an interrupt. data null: what was sent there was refused */
+typedef void (*UdpFn)(void *arg, Ip src, uint16_t sport, const uint8_t *data, size_t len, Ip dst, unsigned how /* ttl | tos << 8 */); /* in an interrupt. data null: what was sent there was refused */
 /* ifaces.c: the cards by number (1: the machine itself), addresses and routes */
 enum { NET_MOST = 32 /* cards, in one network */, NET_ADDRS = 64, NET_ROUTES = 256, NET_GROUPS = 64, ADDR_NOROUTE = 0x200, NET_IN = 0, NET_INS, NET_OUT, NET_OUTS };
 static inline void net_went(Nic *n, size_t bytes, const Rest *r) /* a frame has gone, or many that the card makes of one (its driver's lock held) */
@@ -812,7 +818,8 @@ uint32_t net_most(Ip dst);                              /* so much data goes the
 void ip_push(void);
 uint32_t net_sum(const uint8_t *p, size_t n, uint32_t s); /* the Internet checksum: summed, */
 uint16_t net_fold(uint32_t s);                          /* ... and folded and inverted */
-enum { NET_WAIT = 1, NET_MORE = 2, NET_QUIET = 4 /* what goes to a group is not heard here */, NET_CARD = 8 /* times the card's number: what goes to a group of IPv4's goes there */ };
+enum { NET_WAIT = 1, NET_MORE = 2, NET_QUIET = 4 /* what goes to a group is not heard here */, NET_CARD = 8 /* times the card's number: what goes to a group of IPv4's goes there */, NET_TOS = 1 << 23 /* times the byte that says what kind of service it wants */ };
+#define NET_CARD_OF(how) (((how) & (NET_TOS - 1)) / NET_CARD)
 int udp_send(Ip src /* any: the one we would use */, Ip dst, uint16_t sport, uint16_t dport, const void *data, size_t len, uint8_t ttl, int how); /* WAIT: a thread, which may sleep
                                                            until it is known whose the address is; 0, or -1 */
 void netcon_flush(void);                                /* the rest of the log to the network console, now */
@@ -852,6 +859,9 @@ enum { READ_NOWAIT = 1, READ_ALL = 2, READ_PEEK = 4 }; /* all: it waits for n by
 long tcp_read(Tcp *c, uint64_t ubuf, uint64_t n, unsigned how, uint64_t before); /* into the calling process's memory. before: how much the same call
                                                                      has read already; a peek goes on after that, and an error is left for the next call */
 long tcp_write(Tcp *c, uint64_t ubuf, uint64_t n, bool nonblock);
+typedef enum { TCP_SMOST, TCP_RMOST, TCP_RPATIENCE, TCP_WPATIENCE, TCP_HARD, TCP_ALIVE, TCP_IDLE, TCP_GAP, TCP_MOST } TcpWant;
+void tcp_want(Tcp *c, TcpWant what, uint64_t v); /* what a socket's options say of it; times in ns */
+bool tcp_listens(const Tcp *c), tcp_over(const Tcp *c);
 uint32_t tcp_left(Tcp *c, bool out);
 long tcp_shutdown(Tcp *c, bool rd, bool wr);                      /* nothing more will be read, or written; a listener does not listen any more */
 void tcp_gone(NetNs *net);
@@ -1208,6 +1218,7 @@ struct Proc {
 #define MMAP_BASE  0x0000600000000000ull /* mmap hands out addresses from MMAP_TOP down to here */
 #define MMAP_TOP   0x00007f0000000000ull
 #define STACK_TOP  0x00007fffffe00000ull
+#define VDSO       0x00007ffffffe0000ull /* vdso.c: and the page before */
 #define STACK_MAX  (8 * MiB)
 void proc_init(void);
 Proc *proc_spawn(const char *path, const char *const argv[], int cpu); /* a program of the tree, with the console; or null */
@@ -1222,6 +1233,7 @@ typedef struct {
 long proc_clone(Frame *f, const Clone *a); /* clone(2): fork, vfork, a thread */
 long sys_clone3(Frame *f, uint64_t uargs, uint64_t size);
 long proc_exec(Frame *f, int dirfd, uint64_t upath, uint64_t uargv, uint64_t uenvp, uint64_t flags);
+long proc_clock(int clock, uint64_t *ns);
 long proc_wait4(Proc *p, long pid, uint64_t status, uint64_t options, uint64_t rusage);
 void proc_times(Proc *p, uint64_t t[4]); /* ns: by the program, by the kernel for it, and both by the children it has waited for */
 long put_rusage(uint64_t to, const uint64_t t[2]); /* as getrusage says it, with nothing else counted */
@@ -1345,6 +1357,8 @@ typedef struct {
     uint64_t base, start; /* where its dynamic linker is, or 0; and where the process begins: in that, or at entry */
     char *interp;         /* the linker's path, the caller's to free; or null */
 } Loaded;
+void vdso_init(void);
+bool vdso_map(Space *s); /* false: no memory */
 bool image_load(Space *s, Place at, const char *path, Loaded *l);       /* the program; false: it is none, or there is no memory */
 bool image_load_linker(Space *s, Place at, const char *path, Loaded *l); /* and what it names as its interpreter, once l->interp is found */
 Image *image_ref(Image *m);

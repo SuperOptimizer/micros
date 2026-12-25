@@ -966,6 +966,29 @@ long proc_affinity(int tid, bool set, uint64_t mask[MAX_CPUS / 64]) /* the proce
     if (set && !r) thread_yield(); /* (if it is about the caller, he goes there now) */
     return r;
 }
+long proc_clock(int clock, uint64_t *ns) /* a clock of the time that a process or thread took, by its number: ~pid << 3 | 4, if it is one thread's | which kind */
+{
+    long r = -EINVAL;
+    const int id = ~(clock >> 3), tid = id > 0 ? pid_real(id) : 0;
+    uint64_t v[4] = {0};
+    if ((clock & 3) == 3 || id < 0) return r;
+    Proc *q = nullptr;
+    uint64_t f = spin_lock(&procs);
+    Thread *t = tid ? thread_of(tid, &q) : id ? nullptr : this_thread();
+    if (t && !tid) q = t->proc;
+    if (t && clock & 4) {
+        if (q == this_thread()->proc) thread_times(t, v), r = 0;
+    } else if (t && (!tid || q->pid == tid)) {
+        spin_acquire(&q->sig);
+        v[0] = q->spent[0], v[1] = q->spent[1];
+        for (Thread *o = q->threads; o; o = o->pnext) thread_times(o, v);
+        spin_release(&q->sig);
+        r = 0;
+    }
+    spin_unlock(&procs, f);
+    *ns = v[0] + v[1];
+    return r;
+}
 long proc_rank(int tid, bool policy, int how, int prio, bool plain)
 {
     long r = -ESRCH;
@@ -1181,7 +1204,7 @@ static uint64_t stack_build(Space *s, const char *path, const Args *a, const Loa
     uint64_t plen = strlen(path) + 1, strings = UP(a->len + plen + 7 + 16, 16), rnd[2] = {rand64(), rand64()};
     uint64_t aux[][2] = {{3, l->phdr}, {4, PHDR_SIZE}, {5, l->phnum}, {6, PAGE}, {7, l->base}, {8, 0}, {9, l->entry}, {11, uid_said(c->uid)}, {12, uid_said(c->euid)}, {13, gid_said(c->gid)},
                          {14, gid_said(c->egid)}, {16, id[3]},   {17, 100},  {23, c->raised},   {25, 0},   {26, id7[1] & 1 ? 2 : 0 /* fs and gs bases can be set in user mode */},
-                         {15, 0},   {31, 0},           {0, 0}};
+                         {15, 0},   {31, 0},   {33, VDSO},        {0, 0}};
     uint64_t nvec = 1 + (uint64_t)a->argc + 1 + (uint64_t)a->envc + 1 + 2 * countof(aux), total = strings + UP(nvec, 2) * 8;
     uint64_t base = STACK_TOP - total, at = base + total - strings;
     char *img = total <= STACK_MAX / 2 ? kzalloc(total) : nullptr, *str = a->buf;
@@ -1260,7 +1283,7 @@ static long image(Proc *p, bool weak /* it gets no powers from the program: who 
             if (n) node_put(n), mount_put(m), kfree(real);
         }
         kfree(l.interp);
-        ok = ok && (sp = stack_build(s, path, a, &l, c));
+        ok = ok && vdso_map(s) && (sp = stack_build(s, path, a, &l, c));
         if (!ok) {
             if (s) space_put(s);
             if (err) return kfree(*exe), *exe = nullptr, err;

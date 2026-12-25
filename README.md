@@ -160,7 +160,7 @@ real machine" is how to try, and what it will and will not do to the machine.
   open files that go along with what is written (`SCM_RIGHTS`), who is at the other end (`SO_PEERCRED`) or sent it (`SO_PASSCRED`), timeouts. And a process as an open file, to wait for its end with `poll` (`pidfd_open`).
 - **`/proc`, as much as our tools ask for:** `cpuinfo` (with the features under Linux's names, which is how
   `-march=native` finds them), `meminfo`, `self/exe`, `maps` and `smaps` (`kernel/areas.c`). Processes and threads know the processor time they took, their
-  own and the kernel's for them: `time`, `times`, `getrusage`, `wait4`, the CPU clocks.
+  own and the kernel's for them: `time`, `times`, `getrusage`, `wait4`, the CPU clocks. The clock is read without a system call (the vDSO, `kernel/vdso_image.S`).
 - **`/sys`, as udev and those who ask it need it** (`kernel/sysdev.c`): PCI devices, disks and partitions, network cards, terminals, processors, each with its `uevent`, by where it
   hangs and by its kind; whoever listens hears of what comes, goes or gets another name.
 - **Terminal:** the serial port (`/dev/console`, and `/dev/ttyS0`), input by interrupt, with the line discipline programs expect through termios: a line
@@ -174,7 +174,8 @@ real machine" is how to try, and what it will and will not do to the machine.
   `ip=` is given (`ip=dhcp` for DHCP by the kernel), too. **Set up by programs,** as on Linux: addresses (some for a time only), routes with metrics, cards' names, up and
   down, by netlink or `ioctl`, several cards at once (`kernel/ifaces.c`); packets as they come and go with a BPF filter (`AF_PACKET`), raw IP and echo sockets
   (`kernel/packet.c`); `/proc/net` and `sock_diag`, for `ss` and `ip`. A datagram may have all of its 65507 bytes: what is too long for the way
-  goes in pieces and is put together again (`kernel/pieces.c`; 4 MiB at most wait for the rest). Groups of IPv4's are joined by socket, and switches and routers told (IGMP, version 3, and 2 or 1 if asked so;
+  goes in pieces and is put together again (`kernel/pieces.c`; 4 MiB at most wait for the rest). Sockets' options that do something: timeouts, the size of the buffers (up to 1 MiB), `SO_KEEPALIVE`
+  with its three times, `SO_LINGER` with none, TTL and kind of service, both also told with a datagram, as are its card, address and time. UDP-Lite there is not. Groups of IPv4's are joined by socket, and switches and routers told (IGMP, version 3, and 2 or 1 if asked so;
   `kernel/igmp.c`); from chosen senders only, that is not there. **IPv6** (`kernel/ndp.c`): a card in use has a link-local address, asks for a router, and makes itself an address of each network that the router
   names (SLAAC; from the card's number, with no temporary ones), with routes, the MTU and, for `/proc/net/pnp`, whom to ask for names; an address is tried for a second before
   it is used, and not used if another machine has it. Groups are joined and switches told (MLDv2); a router that says "too big" is believed, for IPv4 as well. `/proc/sys/net/ipv6` has
@@ -250,7 +251,8 @@ alone can have all of these to itself, but mounts and users only the whole proce
 
 **Ubuntu itself starts, too:** with a whole Ubuntu 24.04 on a volume, and `root=LABEL=ubuntu init=/sbin/init` on the command line, its own systemd takes over: journald, udevd, resolved, logind, D-Bus,
 rsyslog and cron run, no unit fails, and one can log in on the screen, where Alt and F2 have a second login, and on the serial console. udev finds the disks (`/dev/disk/by-id`) and names the card (`enp0s4`), systemd-networkd gets it an address by DHCP and tells
-resolved whom to ask for names, and `ssh` gets in. In QEMU without KVM that takes 4 to 5 s, and `systemctl poweroff` stops all of it in order. The volume can be
+resolved whom to ask for names, and `ssh` gets in. From Ubuntu's archive come and work, among others, gcc, cmake, gdb, strace, git, Go, Node, Python (nearly all of
+its own tests of what it asks of a kernel pass; not those of UDP-Lite and `F_NOTIFY`), PostgreSQL, nginx, Redis and SQLite. In QEMU without KVM that takes 4 to 5 s, and `systemctl poweroff` stops all of it in order. The volume can be
 one of ours (`tools/mfs.py`) or an ext4.
 
 `bench` (`tests/glibc/bench.c`, in the initrd) says what the kernel's everyday work costs, and runs on Linux as well. Under the same QEMU without KVM, against
@@ -423,6 +425,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/proc.c        processes and their threads: clone, exec, exit and wait; image.c: executables, and what of them is shared; library.c: files that
                          programs map, and the same;
                          sys.c: system calls, and memory's; areas.c: what a process has mapped where; procfs.c: what is in /proc
+    kernel/vdso.c        the page beside every program that tells it the time; vdso_image.S: what is in it
     kernel/cred.c        users, groups and capabilities: who may do what; attr.c: attributes with names, access lists, the capabilities of programs
     kernel/ipc.c         System V's shared memory, semaphores and messages, POSIX's queues
     kernel/nses.c        namespaces: users and what they are called in each, the machine's names, and how one gets into another

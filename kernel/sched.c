@@ -558,6 +558,16 @@ void wq_wake(WaitQ *q, int n)
         spin_unlock(&c->lock, f);
     }
 }
+void thread_cap(Thread *t, uint32_t cap) /* how long it may run until somebody looks at what it has used. If it runs now, it may be in its program and never come out by itself */
+{
+    uint64_t f = irq_save();
+    Cpu *c = home(t);
+    const bool now = cap && t->cap != cap && t->on_cpu;
+    t->cap = cap;
+    if (now && c == this_cpu()) c->need_resched = true, timer_set(c, now_ns());
+    else if (now) lapic_ipi(c->apic_id, VEC_RESCHED);
+    spin_unlock(&c->lock, f);
+}
 void thread_attention(Thread *t, unsigned bits)
 {
     atomic_fetch_or(&t->attention, bits);
@@ -650,3 +660,28 @@ void sched_init(void)
     atomic_store(&this_cpu()->online, true);
     sched_up = true;
 }
+
+/* The load: how many of the processes' threads run or could, averaged over some one, five and fifteen minutes, as Linux reckons it. Looked at every five seconds. */
+uint32_t load_avg[3]; /* times 2048 */
+uint32_t threads_running(void)
+{
+    uint32_t n = 0;
+    for (int i = 0; i < ncpu; i++) {
+        if (!atomic_load(&cpus[i]->online)) continue;
+        uint64_t f = spin_lock(&cpus[i]->lock);
+        n += cpus[i]->cur->proc != nullptr;
+        for (const Thread *t = cpus[i]->rq_head; t; t = t->next) n += t->proc != nullptr;
+        spin_unlock(&cpus[i]->lock, f);
+    }
+    return n;
+}
+static void load(void *)
+{
+    static const uint32_t stays[3] = {1884, 2014, 2037}; /* e to the -5/60, -5/300, -5/900 */
+    for (uint64_t at = now_ns();;) {
+        thread_sleep_until(at += 5000000000, 0);
+        const uint32_t n = threads_running() * 2048;
+        for (int i = 0; i < 3; i++) load_avg[i] = (load_avg[i] * stays[i] + n * (2048 - stays[i]) + (n > load_avg[i] ? 2047 : 0)) / 2048;
+    }
+}
+void load_start(void) { thread_spawn(load, nullptr, "load", -1); }
