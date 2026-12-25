@@ -544,7 +544,10 @@ again:
     for (;;) {
         f = spin_lock(&lock);
         e = leaf(r, va, &level);
-        if (!e || (PTE_RD(e) & (PTE_P | PTE_FILE))) return spin_unlock(&lock, f), e && (PTE_RD(e) & PTE_P);
+        if (!e || (PTE_RD(e) & (PTE_P | PTE_FILE))) {
+            const bool is = e && (PTE_RD(e) & PTE_P); /* (read while it is held: on AArch64 an entry that is being changed is none for a moment, pte_put) */
+            return spin_unlock(&lock, f), is;
+        }
         if (PTE_RD(e) & PTE_SWAP) {
             spin_unlock(&lock, f);
             const int back = f & 0x200 ? swap_in(V2P(r), va) : -1; /* (it takes a while: not with a lock held) */
