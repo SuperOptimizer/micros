@@ -173,6 +173,7 @@ void space_put(Space *s) /* not the one this processor is on, if it is the last 
         if (s->image[i]) image_put(s->image[i]);
     for (Vma *v = s->vmas, *n; v; v = n) n = v->next, kfree(v);
     for (Vma *v = s->unforked, *n; v; v = n) n = v->next, kfree(v);
+    for (Vma *v = s->undumped, *n; v; v = n) n = v->next, kfree(v);
     for (Vma *v = s->wiped, *n; v; v = n) n = v->next, kfree(v);
     for (Vma *v = s->locked, *n; v; v = n) n = v->next, kfree(v);
     kfree(s);
@@ -195,6 +196,7 @@ static Space *space_clone(Space *from) /* the caller's own, copied: fork */
     }
     for (const Vma *v = from->wiped; ok && v; v = v->next) ok = vma_add(&s->wiped, v->start, v->end) && !uvm_forget(s->root, v->start, v->end - v->start);
     for (const Vma *v = from->unforked; ok && v; v = v->next) ok = vma_remove(&s->wiped, v->start, v->end);
+    for (const Vma *v = from->undumped; ok && v; v = v->next) ok = vma_add(&s->undumped, v->start, v->end);
     if (ok) areas_copy(s, from, from->unforked);
     ok = ok && share_copy(s, from, from->unforked) && shm_fork(s, from);
     if (!ok) space_put(s), s = nullptr;
@@ -464,7 +466,7 @@ static long wait_for(Proc *p, long pid, uint32_t how, int *status, uint64_t t[2]
         }
         if (c) {
             bool keep = how & KEEP;
-            id = called(c, p->pids), *code = c->status & 0x7f ? 2 : 1;
+            id = called(c, p->pids), *code = c->status & 0x80 ? 3 : c->status & 0x7f ? 2 : 1;
             *status = c->status;
             t[0] = c->spent[0] + c->kids[0], t[1] = c->spent[1] + c->kids[1];
             if (!keep) *pp = c->sibling, unlist(c), p->kids[0] += t[0], p->kids[1] += t[1];
@@ -509,7 +511,7 @@ long proc_waitid(Proc *p, int which, long id, uint64_t uinfo, uint64_t options, 
     if (!r && nowait) return -EAGAIN;
     if (r) {
         info[0] = 17, info[4] = (int)r, info[2] = code; /* 1 it ended, 2 was killed, 4 is stopped by us who trace it, 5 stopped, 6 goes on */
-        info[6] = code == 6 ? 18 : code == 2 ? status & 0x7f : status >> 8;
+        info[6] = code == 6 ? 18 : code == 2 || code == 3 ? status & 0x7f : status >> 8;
     }
     return (uinfo && copy_out(uinfo, info, sizeof info)) || (r && rusage && put_rusage(rusage, t)) ? -EFAULT : 0;
 }
@@ -869,7 +871,7 @@ long proc_pgid(Proc *p, int pid, int set)
         int g = set ? set : t->pid;
         Proc *in = all;
         while (in && (in->pgid != g || in->sid != p->sid)) in = in->next;
-        r = t->sid == t->pid || t->sid != p->sid || (g != t->pid && !in) ? -EPERM : 0; /* who began a session leads its first group for good */
+        r = t != p && t->ran ? -EACCES : t->sid == t->pid || t->sid != p->sid || (g != t->pid && !in) ? -EPERM : 0; /* who began a session leads its first group for good */
         if (!r) t->pgid = g, memmove(t->gr, g == t->pid ? t->nr : in->gr, sizeof t->gr);
     }
     spin_unlock(&procs, f);
@@ -1143,6 +1145,7 @@ bool proc_trap(Frame *f)
             there = touch(s, addr, f->err & 2 ? PTE_W : 0, f->err & 16);
             Thread *t = me();
             while (there == -1 && t->tight && (f->rflags & 0x200) && cgroup_tight()) there = touch(s, addr, f->err & 2 ? PTE_W : 0, f->err & 16);
+            if (!there && !(f->err & 1) && (f->rflags & 0x200) && s->areas && !uvm_flags(s->root, addr) && stack_grow(s, addr)) there = touch(s, addr, f->err & 2 ? PTE_W : 0, f->err & 16);
             t->tight = false;
             if (t->squeezed && (f->cs & 3)) cgroup_squeeze();
             irq_off();
@@ -1183,7 +1186,7 @@ bool proc_trap(Frame *f)
         kprintf(" from? sp %lx, before it %lx %lx, on it %lx %lx %lx %lx %lx %lx; ax %lx bx %lx cx %lx dx %lx si %lx di %lx bp %lx r11 %lx\n", f->rsp, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], f->rax, f->rbx, f->rcx, f->rdx, f->rsi, f->rdi, f->rbp, f->r11);
     }
     irq_on();
-    proc_exit(sig);
+    proc_exit(core_dump(-1, sig, &(SigInfo){.code = code, .val = addr}) ? sig | 0x80 : sig);
 }
 
 /* ---- a program into an address space ---- */
@@ -1557,7 +1560,9 @@ long proc_exec(Frame *f, int dirfd, uint64_t upath, uint64_t uargv, uint64_t uen
     uint64_t fl = spin_lock(&p->sig);
     p->execing++; /* nobody begins to trace it now */
     spin_unlock(&p->sig, fl);
+    t->no_links = flags & 0x100;
     if (!r) r = image(p, trace_weak(p), path, &a, &s, &start, name, &exe, &cred);
+    t->no_links = false;
     kfree(path), kfree(a.buf);
     if (r) fl = spin_lock(&p->sig), p->execing--, spin_unlock(&p->sig, fl);
     if (r) return r;
@@ -1576,7 +1581,7 @@ long proc_exec(Frame *f, int dirfd, uint64_t upath, uint64_t uargv, uint64_t uen
     if (t->robust) futex_robust(t);
     char *was = p->exe;
     fl = spin_lock(&p->sig); /* (others look: proc_part) */
-    p->execing--;
+    p->execing--, p->ran = true;
     p->space = s, p->exe = exe, cred.groups = p->cred.groups, p->cred = cred;
     if (cred.raised) p->pdeath = 0;
     user_root_set(s->root);

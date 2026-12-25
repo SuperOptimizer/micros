@@ -110,7 +110,7 @@ static uint64_t mapped(Space *s, uint64_t va, uint64_t end);
 static bool forget(Space *s, uint64_t start, uint64_t end) /* nothing is mapped there any more, say the lists. False: no memory to say that, and all of it still is */
 {
     area_remove(s, start, end);
-    return share_split(s, start) && share_split(s, end) && vma_remove(&s->unforked, start, end) && vma_remove(&s->wiped, start, end) && vma_remove(&s->locked, start, end) && vma_remove(&s->vmas, start, end);
+    return share_split(s, start) && share_split(s, end) && vma_remove(&s->unforked, start, end) && vma_remove(&s->undumped, start, end) && vma_remove(&s->wiped, start, end) && vma_remove(&s->locked, start, end) && vma_remove(&s->vmas, start, end);
 }
 /* file: or null, the reference is taken; at, m: what ipc.c has it noted by */
 long file_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64_t flags, File *file, uint64_t off, void *at, void *m)
@@ -186,7 +186,7 @@ long file_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64_t fla
     }
     if (!r && !dm && ((flags & LOCKED) || s->upfront)) vma_remove(&s->locked, addr, addr + len), vma_add(&s->locked, addr, addr + len);
     if (!r && at) shm_mapped(s, at, m, addr, len);
-    if (!r) area_add(s, addr, addr + len, (uint32_t)prot | (file && (flags & SHARED) && ((file->flags & 3) != 2 || file_sealed(file)) ? AREA_READ : 0), (flags & 3) != 2, file ? file_place(file) : dm ? file_place(dm->f) : (Place){0}, off);
+    if (!r) area_add(s, addr, addr + len, (uint32_t)prot | (!file && (flags & 0x100) ? AREA_GROWS : 0) | (file && (flags & SHARED) && ((file->flags & 3) != 2 || file_sealed(file)) ? AREA_READ : 0), (flags & 3) != 2, file ? file_place(file) : dm ? file_place(dm->f) : (Place){0}, off);
     mutex_unlock(&s->lock);
     if (file) file_put(file);
     return r ? r : (long)addr;
@@ -197,7 +197,7 @@ static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64
     File *f = nullptr;
     if (off & (PAGE - 1)) return -EINVAL;
     if (!(flags & ANON) && !(f = fd_get(p, fd))) return -EBADF;
-    const uint64_t kind = flags & 15, known = 0x1ff0ff0 /* FIXED to HUGETLB, and what is only a hint */ | 15;
+    const uint64_t kind = flags & 15, known = 0x1ff0970 /* FIXED to HUGETLB, and what is only a hint */ | 15;
     if (!len || !kind || kind > 3 || ((flags & 0x10) && (addr & (PAGE - 1)))) return f ? file_put(f) : (void)0, -EINVAL;
     if (len > USER_END) return f ? file_put(f) : (void)0, -ENOMEM;
     if (kind == 3) { /* SHARED_VALIDATE: nothing that is not known */
@@ -255,8 +255,8 @@ static long sys_mremap(Space *s, uint64_t addr, uint64_t old, uint64_t len, uint
     long r = 0;
     mutex_lock(&s->lock);
     uint64_t keep = MIN(old, len), prot;
-    Vma **const kinds[3] = {&s->unforked, &s->wiped, &s->locked};
-    bool is[3], ours, any; /* is: of that kind; that goes with it, and is so for what is new; ours: it is a file's on a disk */
+    Vma **const kinds[4] = {&s->unforked, &s->wiped, &s->locked, &s->undumped};
+    bool is[4], ours, any; /* is: of that kind; that goes with it, and is so for what is new; ours: it is a file's on a disk */
     if (devs_in(s, addr, addr + old, false) || ((flags & FIXED) && devs_in(s, to, to + len, true))) {
         r = -EINVAL;
         goto out;
@@ -266,7 +266,7 @@ static long sys_mremap(Space *s, uint64_t addr, uint64_t old, uint64_t len, uint
         r = -EFAULT;
         goto out;
     }
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         is[i] = vma_overlap(*kinds[i], addr, addr + old);
         if (is[i] && !vma_covers(*kinds[i], addr, addr + old)) { /* (two mappings, for Linux) */
             r = -EFAULT;
@@ -295,7 +295,7 @@ static long sys_mremap(Space *s, uint64_t addr, uint64_t old, uint64_t len, uint
         goto out;
     }
     any = false;
-    for (int i = 0; i < 3; i++) any |= is[i] && (to != addr ? !vma_add(kinds[i], to, to + len) : len > old && !vma_add(kinds[i], addr + old, addr + len));
+    for (int i = 0; i < 4; i++) any |= is[i] && (to != addr ? !vma_add(kinds[i], to, to + len) : len > old && !vma_add(kinds[i], addr + old, addr + len));
     if (any ||
         (ours ? share_move(s, addr, old, to, len, prot) != 0 : (len > old && prot && memory(s, to + old, len - old, prot)) || (to != addr && uvm_move(s->root, addr, to, keep)))) {
         if (len > old) give_back(s, to + old, len - old);
@@ -345,8 +345,8 @@ static uint64_t mapped(Space *s, uint64_t va, uint64_t end)
 static long sys_msync(Space *s, uint64_t addr, uint64_t len, uint64_t flags)
 {
     enum { ASYNC = 1, INVALIDATE = 2, SYNC = 4 };
-    if ((flags & INVALIDATE) && vma_overlap(s->locked, addr, addr + len)) return -EBUSY;
     if ((addr & (PAGE - 1)) || (flags & ~7ull) || (flags & (ASYNC | SYNC)) == (ASYNC | SYNC)) return -EINVAL;
+    if ((flags & INVALIDATE) && vma_overlap(s->locked, addr, addr + len)) return -EBUSY;
     if (!len) return 0;
     if (!urange(addr, len)) return -ENOMEM;
     uint64_t end = UP(addr + len, PAGE);
@@ -451,12 +451,23 @@ static long sys_mlockall(Space *s, uint64_t how)
     mutex_unlock(&s->lock);
     return r;
 }
+bool stack_grow(Space *s, uint64_t va) /* (a page fault) there is nothing at va: does it belong to a mapping that grows down? */
+{
+    uint32_t prot;
+    mutex_lock(&s->lock);
+    const uint64_t to = DOWN(va, PAGE), from = area_below(s, va, this_thread()->proc->lim[3][0], &prot);
+    const bool r = from && !vma_overlap(s->vmas, to, from) && vma_add(&s->vmas, to, from) && !uvm_promise(s->root, to, from - to, prot_flags(prot & 7));
+    if (r) area_add(s, to, from, prot, false, (Place){0}, 0);
+    mutex_unlock(&s->lock);
+    return r;
+}
 static long madvise(Space *s, uint64_t addr, uint64_t len, uint64_t how)
 {
     enum { DONTNEED = 4, DONTFORK = 10, DOFORK = 11, WIPEONFORK = 18, KEEPONFORK = 19, POPULATE_READ = 22, POPULATE_WRITE = 23 };
     if ((addr & (PAGE - 1)) || !urange(addr, len)) return -EINVAL;
     len = UP(len, PAGE);
     if (how == DONTFORK || how == DOFORK) return set_forked(s, &s->unforked, addr, addr + len, how == DONTFORK);
+    if (how == 16 || how == 17) return set_forked(s, &s->undumped, addr, addr + len, how == 16); /* DONTDUMP, DODUMP */
     if (how == WIPEONFORK || how == KEEPONFORK) return set_forked(s, &s->wiped, addr, addr + len, how == WIPEONFORK);
     if (how == POPULATE_READ || how == POPULATE_WRITE) return lock_range(s, addr, len);
     if (how > 25 || (how > 4 && how < 8) || how == 12 || how == 13 /* MERGEABLE and not: nothing looks for equal pages here */) return -EINVAL;
@@ -487,7 +498,7 @@ static long sys_brk(Space *s, uint64_t addr)
     else if (new > old && (too_much(new - old, false) || memory(s, old, new - old, PTE_U | PTE_W | PTE_NX)))
         give_back(s, old, new - old), addr = s->brk;
     else if (new < old)
-        vma_remove(&s->unforked, new, old), vma_remove(&s->wiped, new, old), vma_remove(&s->locked, new, old) /* (its end, so nothing is cut in two) */, give_back(s, new, old - new);
+        vma_remove(&s->unforked, new, old), vma_remove(&s->undumped, new, old), vma_remove(&s->wiped, new, old), vma_remove(&s->locked, new, old) /* (its end, so nothing is cut in two) */, give_back(s, new, old - new);
     s->brk = addr;
     mutex_unlock(&s->lock);
     return (long)addr;

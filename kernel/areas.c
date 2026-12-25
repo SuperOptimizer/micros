@@ -70,14 +70,14 @@ static void add(Space *s, uint64_t start, uint64_t end, uint32_t prot, bool shar
     area_remove(s, start, end);
     Area *a = kmalloc(sizeof *a);
     if (!a) return;
-    *a = (Area){nullptr, start, end, at.n || name ? off : 0, ref(at), name_ref(name), (uint8_t)(prot & 15), shared};
+    *a = (Area){nullptr, start, end, at.n || name ? off : 0, ref(at), name_ref(name), (uint8_t)(prot & 31), shared};
     put(s, a);
 }
 void area_add(Space *s, uint64_t start, uint64_t end, uint32_t prot, bool shared, Place at, uint64_t off) { add(s, start, end, prot, shared, at, nullptr, off); }
 void area_program(Space *s, uint64_t start, uint64_t end, uint32_t prot, AreaName *name, uint64_t off) { add(s, start, end, prot, false, (Place){0}, name, off); }
 void area_protect(Space *s, uint64_t start, uint64_t end, uint32_t prot)
 {
-    for (Area *a = *from(s, start, end); a && a->start < end; a = a->next) a->prot = (uint8_t)((prot & 7) | (a->prot & AREA_READ));
+    for (Area *a = *from(s, start, end); a && a->start < end; a = a->next) a->prot = (uint8_t)((prot & 7) | (a->prot & (AREA_READ | AREA_GROWS)));
     merge(s, s->areas);
     for (Area *a = s->areas; a; a = a->next)
         if (a->next && a->end >= start && a->start <= end) merge(s, a);
@@ -107,6 +107,15 @@ void areas_drop(Space *s)
 {
     for (Area *a = s->areas, *n; a; a = n) n = a->next, drop(s, a);
     s->areas = nullptr;
+}
+uint64_t area_below(const Space *s, uint64_t va, uint64_t most, uint32_t *prot)
+{
+    enum { APART = 256 * PAGE }; /* so far it stays from what is below it */
+    uint64_t under = 0;
+    const Area *a = s->areas;
+    for (; a && a->end <= va; a = a->next) under = a->end;
+    if (!a || a->start <= va || !(a->prot & AREA_GROWS) || a->end - va > most || (under && DOWN(va, PAGE) < under + APART)) return 0;
+    return *prot = a->prot, a->start;
 }
 bool area_read(const Space *s, uint64_t start, uint64_t end)
 {

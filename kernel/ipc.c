@@ -262,7 +262,7 @@ static long sys_shmctl(IpcNs *ns, int id, int cmd, uint64_t arg)
     static_assert(sizeof d == 112);
     long r;
     if (cmd == INFO || cmd == SHM_INFO) {
-        uint64_t f = spin_lock(&lock), pages = 0, i[9] = {pmm_total_bytes(), 1, SLOTS, SLOTS, pmm_total_bytes() / PAGE};
+        uint64_t f = spin_lock(&lock), pages = 0, i[9] = {18446744073692774399ull, 1, SLOTS, SLOTS, 18446744073692774399ull}; /* (as /proc/sys/kernel has it) */
         for (int k = 0; ns->t[SHM] && k < SLOTS; k++)
             if (ns->t[SHM]->v[k]) pages += UP(((Shm *)ns->t[SHM]->v[k])->size, PAGE) / PAGE;
         if (cmd == SHM_INFO) memset(i, 0, sizeof i), i[0] = ns->t[SHM] ? ns->t[SHM]->used : 0, i[1] = i[2] = pages;
@@ -541,7 +541,9 @@ static long sys_msgrcv(IpcNs *ns, int id, uint64_t umsg, uint64_t n, long type, 
     enum { NOERROR = 010000, EXCEPT = 020000, COPY = 040000 };
     long r;
     if (id < 0 || (long)n < 0) return -EINVAL;
-    if (flags & COPY) return -ENOSYS;
+    if ((flags & COPY) && (!(flags & NOWAIT) || (flags & EXCEPT) || type < 0)) return -EINVAL;
+    Letter *copy = flags & COPY ? kmalloc(sizeof *copy + MSG_BIG) : nullptr;
+    if ((flags & COPY) && !copy) return -ENOMEM;
     Letter *m = nullptr;
     uint64_t f = spin_lock(&lock);
     Queue *q = queue_of(ns, id, 4, &r);
@@ -550,6 +552,14 @@ static long sys_msgrcv(IpcNs *ns, int id, uint64_t umsg, uint64_t n, long type, 
         for (Letter **at = &q->head; *at; at = &(*at)->next) {
             const long is = (*at)->type;
             if (type < 0 ? (type == (long)(1ull << 63) || is <= -type) && (!got || is < (*got)->type) : !got && (!type || (flags & EXCEPT ? is != type : is == type))) got = at;
+        }
+        if (copy && !q->o.gone) { /* the one at that place, which stays */
+            Letter *at = q->head;
+            for (long i = type; at && i; i--) at = at->next;
+            if (!at) r = -ENOMSG;
+            else if (at->n > n && !(flags & NOERROR)) r = -E2BIG;
+            else memcpy(copy, at, sizeof *copy + at->n), m = copy, copy = nullptr;
+            break;
         }
         if (q->o.gone) r = -EIDRM;
         else if (got && (*got)->n > n && !(flags & NOERROR)) r = -E2BIG;
@@ -564,6 +574,7 @@ static long sys_msgrcv(IpcNs *ns, int id, uint64_t umsg, uint64_t n, long type, 
     }
     spin_unlock(&lock, f);
     if (q) obj_put(&q->o, MSG);
+    kfree(copy);
     if (!m) return r;
     n = MIN(n, m->n);
     r = copy_out(umsg, &m->type, 8) || copy_out(umsg + 8, m->data, n) ? -EFAULT : (long)n;

@@ -78,6 +78,15 @@ static void forget(Node *n)
 }
 /* The file has other contents now, or is going. Counted after the change was made: an image read while it was being made has the
    old count, and is nobody's but the program's that was being started. */
+bool image_runs(Node *n) /* somebody runs that file: it is not to be written to */
+{
+    if (!atomic_load(&n->image)) return false;
+    uint64_t f = spin_lock(&lock);
+    const Image *m = atomic_load(&n->image);
+    const bool r = m && m->users;
+    spin_unlock(&lock, f);
+    return r;
+}
 void image_stale(Node *n)
 {
     atomic_fetch_add(&n->changes, 1);

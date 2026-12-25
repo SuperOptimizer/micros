@@ -375,7 +375,8 @@ static Place walk(Place at, const char *path, bool follow, char *leaf, long *err
         if (!c)
             *err = -ENOENT;
         else if (TYPE(c) == S_IFLNK && (*rest || follow || path[l])) {
-            if ((how & NO_LINKS) || ++links > 40) *err = -ELOOP;
+            if ((how & NO_MAGIC) && c->made == PID_EXE) *err = -ELOOP;
+            else if ((how & NO_LINKS) || ++links > 40) *err = -ELOOP;
             else if (straight(c)) {
                 to = how & NO_MAGIC ? (*err = -ELOOP, nowhere) : how & (BENEATH | IN_ROOT) ? (*err = -EXDEV, nowhere) : leads_to(c, err);
                 if (!to.n) break;
@@ -468,11 +469,15 @@ Node *fs_exec(Proc *p, const char *path, char **real, bool *bare, Mount **m, lon
     Thread *t = this_thread();
     Proc *was = t->proc;
     if (!was) t->proc = p; /* the kernel starts one: as it would itself */
-    Place f = walk(at, path, true, nullptr, err);
+    Place f = walk(at, path, !t->no_links, nullptr, err);
     Node *n = f.n;
+    if (n && TYPE(n) == S_IFLNK) *err = -ELOOP, node_put(n), n = nullptr;
     if (n && TYPE(n) == S_IFREG) *real = came.e && came.e->node == n ? spell(came.dir, came.e, &why) : said_of(f, &why);
     if (n && (TYPE(n) != S_IFREG || n->made || !(n->mode & 0111) || node_may(n, 1) || (f.m && (f.m->flags & MOUNT_NOEXEC)))) {
         *err = -EACCES;
+        node_put(n), n = nullptr;
+    } else if (n && atomic_load(&n->writers)) {
+        *err = -ETXTBSY;
         node_put(n), n = nullptr;
     }
     t->proc = was;
@@ -554,6 +559,7 @@ static long node_rw(Node *n, uint64_t buf, uint64_t len, uint64_t off, bool writ
     return done ? (long)done : err;
 }
 long node_read(Node *n, void *buf, uint64_t len, uint64_t off) { return node_rw(n, (uint64_t)buf, len, off, false, false); }
+long node_put_in(Node *n, const void *buf, uint64_t len, uint64_t off) { return node_rw(n, (uint64_t)buf, len, off, true, false); }
 static long node_truncate(Node *n, uint64_t size)
 {
     if (TYPE(n) == S_IFREG && n->made && (n->mode & 0222)) return 0; /* what is written there takes the place of what was, in any case */
@@ -820,6 +826,7 @@ void file_put(File *f)
     if (f->owned) sigio_gone(f);
     if (f->ops->close) f->ops->close(f);
     locks_drop(f, f);
+    if (f->ops == &reg_ops && f->node && (f->flags & O_ACCMODE) && f->mount) atomic_fetch_sub(&f->node->writers, 1);
     if (f->node && f->ops != &path_ops) inotify_did(f->node, f->flags & O_ACCMODE ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE);
     place_put((Place){f->mount, f->node});
     if (f->held) node_put(f->held);
@@ -987,6 +994,7 @@ static long open_place(Proc *p, Place at /* the references are taken */, uint64_
     if (!r && !new && ops != &path_ops && (flags & 0x40000) && !node_mine(n)) r = -EPERM; /* O_NOATIME */
     if (!r && !new && ops != &path_ops) r = node_may(n, (acc == O_RDONLY ? 4 : acc == O_WRONLY ? 2 : 6) | (flags & O_TRUNC ? 2 : 0));
     if (!r && TYPE(n) == S_IFREG && (acc || (flags & O_TRUNC)) && !new) r = mount_ro(at.m);
+    if (!r && ops == &reg_ops && (acc || (flags & O_TRUNC)) && image_runs(n)) r = -ETXTBSY;
     if (!r && (TYPE(n) == S_IFCHR || TYPE(n) == S_IFBLK) && ops != &path_ops && at.m && (at.m->flags & MOUNT_NODEV)) r = -EACCES;
     if (!r && (n->made == PID_ENVIRON || n->made == PID_MAPS || n->made == PID_SMAPS || n->made == PID_PAGEMAP || n->made == PID_MEM || n->made == PID_AUXV) && ops != &path_ops && !proc_sees(n->pid)) r = -EACCES;
     if (!r && TYPE(n) == S_IFREG && (flags & O_TRUNC) && acc && !new) ids_off(n);
@@ -997,6 +1005,7 @@ static long open_place(Proc *p, Place at /* the references are taken */, uint64_
         return r ? r : -ENOMEM;
     }
     f->mount = at.m;
+    if (ops == &reg_ops && acc) atomic_fetch_add(&n->writers, 1);
     if (n->made == PID_UIDS || n->made == PID_GIDS || n->made == PID_SETGROUPS) {
         Ns *u = proc_ns(n->pid, 0, NS_USER);
         if (u) f->priv = (void *)user_opened((UserNs *)u, n->made != PID_UIDS), ns_put(u);
@@ -1061,6 +1070,17 @@ static long open_new(Proc *p, uint64_t dirfd, char *path /* PATH_MAX */, uint64_
     mutex_unlock(&tree);
     place_put(dir);
     return got->n ? 0 : err;
+}
+long core_file(Proc *p, char *path, Place *at)
+{
+    bool new = false;
+    long err = open_new(p, (uint64_t)AT_FDCWD, path, O_CREAT | O_NOFOLLOW | O_WRONLY, 0600, at, &new);
+    if (err || !at->n) return err ? err : -ENOENT;
+    Node *n = at->n;
+    if (TYPE(n) != S_IFREG || n->nlink != 1 || n->made || (!new && (!node_mine(n) || node_may(n, 2)))) err = -EACCES;
+    if (!err && !(err = mount_ro(at->m))) err = node_truncate(n, 0);
+    if (err) place_put(*at), *at = nowhere;
+    return err;
 }
 static long sys_open(Proc *p, uint64_t dirfd, uint64_t upath, uint64_t flags, uint64_t mode)
 {
@@ -1192,6 +1212,10 @@ static long rwv2(Proc *p, const uint64_t a[6], bool write) /* preadv2, pwritev2:
 {
     enum { DSYNC = 2, SYNC = 4 };
     if (a[5] & ~7ull) return -EOPNOTSUPP;
+    File *pipe = a[3] == ~0ull ? nullptr : fd_get(p, a[0]);
+    const bool no = pipe && pipe->node && TYPE(pipe->node) == S_IFIFO;
+    if (pipe) file_put(pipe);
+    if (no) return -ESPIPE;
     long r = rwv(p, a[0], a[1], a[2], write, a[3] == ~0ull ? nullptr : &a[3]);
     File *f = r > 0 && write && (a[5] & (DSYNC | SYNC)) ? fd_get(p, a[0]) : nullptr;
     long e = f && f->node ? node_sync(f->node) : 0;

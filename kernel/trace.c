@@ -318,7 +318,7 @@ void trace_ended(Thread *t, Proc *p, int status) /* procs held: t is no more of 
     if (!r->by) return gone(r);
     r->pgid = p->pgid, r->status = status;
     t->traced = false, t->trace = nullptr, r->t = nullptr, r->of = nullptr, r->ended = true;
-    sig_news(r->by, p, r->num, status & 0x7f ? 2 : 1, status & 0x7f ? status & 0x7f : status >> 8);
+    sig_news(r->by, p, r->num, status & 0x80 ? 3 : status & 0x7f ? 2 : 1, status & 0x7f ? status & 0x7f : status >> 8);
     wq_wake(&r->by->child_wait, ALL);
 }
 /* procs held: the process has ended. Whom it traces it traces no longer. True: another than its parent traces it, and hears of it before that one. */
@@ -334,7 +334,7 @@ bool trace_over(Proc *p)
     if (!r->by || r->by == p->parent) return gone(r), false;
     r->pgid = p->pgid, r->status = p->status, r->ended = true;
     int low = p->status & 0x7f;
-    sig_news(r->by, p, r->num, low ? 2 : 1, low ? low : p->status >> 8);
+    sig_news(r->by, p, r->num, p->status & 0x80 ? 3 : low ? 2 : 1, low ? low : p->status >> 8);
     wq_wake(&r->by->child_wait, ALL);
     return true;
 }
@@ -349,7 +349,7 @@ int trace_wait(Proc *p, long pid, bool stay, int *status, int *code, uint64_t t[
         if (pid > 0 ? r->tid != pid : pid != -1 && group != (pid ? -pid : p->pgid)) continue;
         *any = true;
         if (r->ended) {
-            *status = r->status, *code = r->status & 0x7f ? 2 : 1;
+            *status = r->status, *code = r->status & 0x80 ? 3 : r->status & 0x7f ? 2 : 1;
             if (!stay) let_go(r);
             return num;
         }

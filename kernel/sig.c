@@ -159,7 +159,7 @@ bool sig_child(Proc *parent, Proc *child)
     bool killed = child->status & 0x7f;
     const int sig = child->parting;
     if (sig && !(sig == SIGCHLD && a.handler == SIG_IGN))
-        sig_send(parent, 0, sig, &(SigInfo){.code = killed ? 2 : 1, .pid = num_in(child->pids, child->nr, parent->pids), .uid = (int32_t)uid_said_to(parent, child->cred.uid), .val = (uint64_t)(killed ? child->status & 0x7f : child->status >> 8)});
+        sig_send(parent, 0, sig, &(SigInfo){.code = killed ? child->status & 0x80 ? 3 : 2 : 1, .pid = num_in(child->pids, child->nr, parent->pids), .uid = (int32_t)uid_said_to(parent, child->cred.uid), .val = (uint64_t)(killed ? child->status & 0x7f : child->status >> 8)});
     return sig == SIGCHLD && (a.handler == SIG_IGN || (a.flags & SA_NOCLDWAIT));
 }
 bool sig_fault(int sig, int code, uint64_t addr) { return sig_fault_with(sig, (SigInfo){.code = code, .val = addr}); }
@@ -322,6 +322,7 @@ void sig_deliver(Frame *f, long nr)
         if (!atomic_load(&t->attention)) break;
         irq_on();
         if (atomic_fetch_and(&t->attention, ~ATT_CPU) & ATT_CPU) cgroup_rest(t);
+        if (p->dump && core_wait(nr)) continue;
         uint64_t fl = spin_lock(&p->sig);
         if (p->exiting && p->survivor != t) {
             spin_unlock(&p->sig, fl);
@@ -375,7 +376,7 @@ void sig_deliver(Frame *f, long nr)
         spin_unlock(&p->sig, fl);
         if (stop) proc_halt(p, sig);
         if (skip) continue;
-        if (act.handler == SIG_DFL) proc_exit(sig);
+        if (act.handler == SIG_DFL) proc_exit(core_dump(nr, sig, &info) ? sig | 0x80 : sig);
         t->due = 0;
         if (nr >= 0 && cut_short(f)) { /* the call the signal cut short: again after the handler, or failed */
             if ((act.flags & SA_RESTART) && (long)f->rax == -ERESTART)

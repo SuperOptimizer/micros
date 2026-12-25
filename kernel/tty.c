@@ -15,6 +15,10 @@ enum { ISTRIP = 0x20, INLCR = 0x40, IGNCR = 0x80, ICRNL = 0x100, IXON = 0x400, I
        OUT = 16384 /* bytes on their way to a master */, ORDER = 2, END = 0x100 /* in `buf`: here a file or a line without \n ends */, NPTS = 1024,
        NVT = TTYS };
 typedef struct {
+    uint16_t iflag, oflag, cflag, lflag;
+    uint8_t line, cc[8], pad;
+} Termio;
+typedef struct {
     uint32_t iflag, oflag, cflag, lflag;
     uint8_t line, cc[19];
     uint32_t ispeed, ospeed; /* in the second, longer form of the structure only */
@@ -589,6 +593,25 @@ static long tty_ioctl(File *file, uint64_t cmd, uint64_t arg)
     mine = p->tty == y && y->sid == p->sid;
     spin_unlock(&p->sig, f);
     switch (cmd) {
+    case 0x5405: { /* TCGETA: the same, as it was before there were many settings */
+        f = spin_lock(&y->lock), t = y->t, spin_unlock(&y->lock, f);
+        Termio o = {(uint16_t)t.iflag, (uint16_t)t.oflag, (uint16_t)t.cflag, (uint16_t)t.lflag, t.line, {0}, 0};
+        memcpy(o.cc, t.cc, sizeof o.cc);
+        return copy_out(arg, &o, sizeof o) ? -EFAULT : 0;
+    }
+    case 0x5406: case 0x5407: case 0x5408: { /* TCSETA, W, F */
+        Termio o;
+        if (!master && (r = behind(y, SIGTTOU))) return r;
+        if (copy_in(&o, arg, sizeof o)) return -EFAULT;
+        f = spin_lock(&y->lock);
+        if (cmd == 0x5408) drop_input(y);
+        if ((y->t.lflag & ICANON) && !(o.lflag & ICANON)) line_done(y);
+        y->t.iflag = (y->t.iflag & 0xffff0000) | o.iflag, y->t.oflag = (y->t.oflag & 0xffff0000) | o.oflag, y->t.cflag = (y->t.cflag & 0xffff0000) | o.cflag, y->t.lflag = (y->t.lflag & 0xffff0000) | o.lflag, y->t.line = o.line;
+        memcpy(y->t.cc, o.cc, sizeof o.cc);
+        if (!(y->t.iflag & IXON)) y->stopped = false, wq_wake(&y->room, ALL);
+        spin_unlock(&y->lock, f);
+        return 0;
+    }
     case 0x5401: /* TCGETS */
     case 0x802c542a: /* TCGETS2 */
         f = spin_lock(&y->lock), t = y->t, spin_unlock(&y->lock, f);

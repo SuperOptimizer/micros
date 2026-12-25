@@ -424,6 +424,7 @@ struct Thread {
     bool kbuf;         /* what it now hands to a file's read or write is the kernel's own memory */
     int still;         /* it has a file locked: a fault may not wait for one (share.c) */
     bool as_real;      /* access: what the real user may is asked for */
+    bool no_links; /* the program that it starts is not to be named by a link (execveat) */
     uint32_t walk_how; /* openat2: what the way to the file may not be (fs.c, walk) */
     /* ptrace (trace.c; procs) */
     struct Trace *trace; /* what it is traced with */
@@ -900,7 +901,7 @@ bool initrd_next(uint64_t *pos, InitrdFile *f); /* the file at *pos (0 at first)
    that a signal interrupted before it did anything, to be made again or to fail with EINTR (sig.c). */
 enum { EPERM = 1, ENOENT = 2, ESRCH = 3, EINTR = 4, EIO = 5, ENXIO = 6, E2BIG = 7, ENOEXEC = 8, EBADF = 9, ECHILD = 10, EAGAIN = 11, ENOMEM = 12,
        EACCES = 13, EFAULT = 14, ENOTBLK = 15, EBUSY = 16, EEXIST = 17, EXDEV = 18, EROFS = 30, ENODEV = 19, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ENFILE = 23,
-       EMFILE = 24, ENOTTY = 25, EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EPIPE = 32, EDOM = 33, ERANGE = 34, EDEADLK = 35, ENAMETOOLONG = 36, ENOLCK = 37, ENOSYS = 38, ENODATA = 61,
+       EMFILE = 24, ENOTTY = 25, ETXTBSY = 26, EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EPIPE = 32, EDOM = 33, ERANGE = 34, EDEADLK = 35, ENAMETOOLONG = 36, ENOLCK = 37, ENOSYS = 38, ENODATA = 61,
        ENOTEMPTY = 39, ELOOP = 40, EOVERFLOW = 75, ENOTSOCK = 88, EDESTADDRREQ = 89, EMSGSIZE = 90, EPROTOTYPE = 91, EPROTONOSUPPORT = 93, EOPNOTSUPP = 95,
        EAFNOSUPPORT = 97, ENOPROTOOPT = 92, ESOCKTNOSUPPORT = 94, ECANCELED = 125, EADDRINUSE = 98, EADDRNOTAVAIL = 99, ENETDOWN = 100, ENETUNREACH = 101, ECONNABORTED = 103, ECONNRESET = 104, ENOBUFS = 105,
        EISCONN = 106, ENOTCONN = 107, ETIMEDOUT = 110, ECONNREFUSED = 111, EHOSTUNREACH = 113, EALREADY = 114, EINPROGRESS = 115,
@@ -1039,6 +1040,7 @@ typedef struct Space_ { /* an address space and what is where in it: shared by a
     uint32_t nareas;    /* how many of them */
     struct MapArea *areas; /* what the process asked for, and may do, where (areas.c): only to be told */
     Vma *vmas;          /* the ranges mmap gave out, highest first, neighbours merged */
+    Vma *undumped;      /* those that are not to be in a core file (MADV_DONTDUMP) */
     Vma *unforked;      /* the ranges, of all that is mapped, that a child is not to have (MADV_DONTFORK), in the same order */
     Vma *locked;        /* and those that mlock has been asked for: nothing is ever taken from a process anyway */
     Vma *wiped;         /* and those that a child has without their contents (MADV_WIPEONFORK) */
@@ -1180,8 +1182,10 @@ struct Proc {
     int stopsig;
     int parting;    /* the signal its end is to its parent: SIGCHLD, unless clone says another, or none */
     uint32_t halts; /* (sig) how many times it has been */
+    bool ran;       /* it has started a program: its parent leaves its group alone */
     bool killed;    /* SIGKILL has come */
     int execing;    /* (sig) threads of it that are just starting a program: whom it may be traced by is settled then */
+    struct Dump *dump; /* (sig) a thread is writing what is left of it (core.c) */
     struct Trace *trace, *tracees; /* (procs) its first thread's; those that its threads trace */
     WaitQ stop_wait; /* its threads, meanwhile */
     bool heir;     /* what its descendants leave behind becomes its children (PR_SET_CHILD_SUBREAPER) */
@@ -1344,7 +1348,7 @@ void library_trim(void); /* after a process may have given some back */
 
 /* areas.c: the space's lock held. shared, at, off: as mmap was told */
 void area_add(Space *s, uint64_t start, uint64_t end, uint32_t prot, bool shared, Place at, uint64_t off);
-enum { AREA_READ = 8 /* with prot: it may never be written to: a file that was opened only to be read, mapped shared */, MOST_AREAS = 65530 };
+enum { AREA_GROWS = 16 /* a stack of the program's own: what is touched below it becomes part of it (MAP_GROWSDOWN) */, AREA_READ = 8 /* with prot: it may never be written to: a file that was opened only to be read, mapped shared */, MOST_AREAS = 65530 };
 bool area_read(const Space *s, uint64_t start, uint64_t end), area_shared(const Space *s, uint64_t start, uint64_t end); /* is some of it so? */
 void area_remove(Space *s, uint64_t start, uint64_t end), area_protect(Space *s, uint64_t start, uint64_t end, uint32_t prot);
 void area_move(Space *s, uint64_t start, uint64_t old, uint64_t to, uint64_t len);
@@ -1358,7 +1362,10 @@ typedef struct {
     char *interp;         /* the linker's path, the caller's to free; or null */
 } Loaded;
 void vdso_init(void);
+bool stack_grow(Space *s, uint64_t va);
 bool vdso_map(Space *s); /* false: no memory */
+uint64_t area_below(const Space *s, uint64_t va, uint64_t most, uint32_t *prot); /* where the area starts that is to grow down to va; or 0 */
+bool image_runs(Node *n);
 bool image_load(Space *s, Place at, const char *path, Loaded *l);       /* the program; false: it is none, or there is no memory */
 bool image_load_linker(Space *s, Place at, const char *path, Loaded *l); /* and what it names as its interpreter, once l->interp is found */
 Image *image_ref(Image *m);
@@ -1406,6 +1413,8 @@ int trace_signal(long *nr, int sig, SigInfo *info);
 void trace_look(long *nr);
 void trace_handler(void);
 bool trace_seccomp(Frame *f, uint32_t data, long *result);
+bool core_wait(long nr);
+bool core_dump(long nr, int sig, const SigInfo *info); /* true: the end by that signal left a file */
 void trace_exec(void);
 bool trace_weak(const Proc *p);
 Trace *trace_room(void); /* or null */

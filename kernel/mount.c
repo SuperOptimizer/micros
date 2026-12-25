@@ -684,10 +684,10 @@ long mount_pivot(Proc *p, Place new, Place old) /* pivot_root */
     View *ns = p->ns;
     long r = 0;
     old = mount_down(old);
-    if (new.n != new.m->root || was.n != was.m->root || !new.m->parent || !was.m->parent || new.m->ns != ns || was.m->ns != ns || old.m->ns != ns || new.m->stays) r = -EINVAL;
+    if (TYPE(new.n) != S_IFDIR || TYPE(old.n) != S_IFDIR) r = -ENOTDIR;
+    else if (new.n != new.m->root || was.n != was.m->root || !new.m->parent || !was.m->parent || new.m->ns != ns || was.m->ns != ns || old.m->ns != ns || new.m->stays) r = -EINVAL;
     else if (new.m == was.m || old.m == was.m) r = -EBUSY;
     else if (new.m->parent->group || was.m->parent->group || old.m->group) r = -EINVAL;
-    else if (TYPE(new.n) != S_IFDIR || TYPE(old.n) != S_IFDIR) r = -ENOTDIR;
     else {
         mark(new.m);
         if (old.m->mark != stamp || (old.m == new.m && !under(old.n, new.n))) r = -EINVAL; /* it is to be below the new one */

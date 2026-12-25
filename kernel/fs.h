@@ -77,6 +77,7 @@ struct Node {
     uint32_t nwriting;       /* and of them, how many may write to it */
     bool scribbled;          /* somebody could once: there may be anything in its last page after its end */
     uint32_t dirty, ndirty;  /* cache.c: its pages that the disk does not have yet */
+    _Atomic uint32_t writers; /* open files that may write to it: it is not to be run meanwhile */
     _Atomic uint32_t nheld;  /* ... and those of them that have no place there yet */
     Node *dnext, *dprev;
 };
@@ -370,6 +371,9 @@ void file_drop(Node *n); /* n is going: so do its pages */
 long file_read(Node *n, uint64_t buf, uint64_t len, uint64_t off, bool user);
 long file_direct(Node *n, uint64_t buf, uint64_t len, uint64_t off); /* the same into the running program's memory, and not into the cache */
 long file_direct_write(Node *n, uint64_t buf, uint64_t len, uint64_t off); /* and from there */
+long node_put_in(Node *n, const void *buf, uint64_t len, uint64_t off); /* the kernel's own bytes, into any file */
+long core_file(Proc *p, char *path, Place *at); /* path: PATH_MAX bytes, that change; a file of p's, empty; 0 or why not */
+void knob_said(const char *name, char *to, size_t cap); /* procfs.c: what /proc/sys/kernel has under that name */
 long file_write(Node *n, uint64_t buf, uint64_t len, uint64_t off, bool user);
 /* for share.c, which has the file locked: for writing if `write`. The first two: a page that is to be mapped, counted as such (cache_left) */
 uint64_t file_page(Node *n, uint64_t at, bool write, long *err); /* write: it is dirty from now on. 0: *err; -EAGAIN: there is no page to be had just now */

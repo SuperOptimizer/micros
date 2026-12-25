@@ -5,6 +5,14 @@
 
 enum { KNOB = 128 }; /* so much of what was written to one is kept */
 static Mutex knob;
+static const Node *cores[2]; /* those that core.c wants to know */
+void knob_said(const char *name, char *to, size_t cap)
+{
+    const Node *n = cores[strcmp(name, "core_pattern") != 0];
+    mutex_lock(&knob);
+    strlcpy(to, n && n->link ? n->link : "", cap);
+    mutex_unlock(&knob);
+}
 
 /* The features of cpuid under the names Linux gives them, which are what programs look for: a register's bits from 0 up,
    "-" where a bit has no name or is something that this kernel does not turn on for programs (AMX, protection keys). */
@@ -603,6 +611,8 @@ Node *proc_files_init(Node *(*make)(Node *dir, const char *name, uint32_t mode),
     for (unsigned i = 0; i < countof(knobs); i++) {
         n = make(make_path(make, sys, knobs[i].dir), knobs[i].name, S_IFREG | 0644), n->made = PROC_KNOB;
         if ((n->link = kzalloc(KNOB))) memcpy(n->link, knobs[i].text, strlen(knobs[i].text));
+        for (int c = 0; c < 2; c++)
+            if (!strcmp(knobs[i].name, c ? "core_uses_pid" : "core_pattern")) cores[c] = n;
     }
     n = make(proc, "cmdline", S_IFREG | 0444), n->ro = (const uint8_t *)cmdline_text(), n->size = strlen((const char *)n->ro);
     for (unsigned i = 0; i < countof(links); i++) {
