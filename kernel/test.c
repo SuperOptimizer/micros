@@ -1,6 +1,7 @@
 /* The kernel's self tests: `test` on the command line runs them once everything is up, and under an emulator the
    result is the emulator's exit status (tests/run.sh). They run as a thread, on real devices: tools/mkdisk.py's disk. */
 #include "fs.h"
+#include "input.h"
 
 static int failed;
 #define CHECK(x)                                                                                                       \
@@ -327,6 +328,21 @@ static int run(const char *path, const char *arg)
     Proc *p = proc_spawn(path, (const char *const[]){path, arg, nullptr}, -1);
     return p ? proc_wait(p) : -1;
 }
+static void test_input(void) /* a joypad and a touch screen that a program plays on by itself; then they go while it has one open */
+{
+    Input *pad = input_new("test pad", "test/input0", 0x19, 0x1234, 2, 3), *glass = input_new("test screen", "", 0x18, 0x1234, 4, 5);
+    CHECK(pad && glass);
+    if (!pad || !glass) return;
+    for (uint16_t i = 0; i < 8; i++) input_can(pad, EV_KEY, (uint16_t)(0x130 + i));
+    input_axis(pad, ABS_X, -16384, 16383, 64, 512), input_axis(pad, ABS_Y, -16384, 16383, 0, 0), input_fingers(glass, 5, 720, 480);
+    CHECK(input_there(pad) && input_there(glass));
+    CHECK(run("input", "all") == 0);
+    Proc *p = proc_spawn("input", (const char *const[]){"input", "wait", nullptr}, -1);
+    thread_sleep(300000000);
+    input_gone(pad), input_gone(glass);
+    CHECK(p && proc_wait(p) == 0);
+    CHECK(run("input", "none") == 0);
+}
 static atomic_bool parked_go;
 static void parked(void *)
 {
@@ -429,6 +445,7 @@ static void test_user(void)
         CHECK(run("limits", "all") == 0); /* control groups with bounds */
         CHECK(run("ipc", "all") == 0);   /* what is shared by a number */
         CHECK(run("nets", "all") == 0);  /* networks of one's own */
+        test_input();
         if (fb_there()) CHECK(run("fb", "all") == 0);
         if (render_there()) CHECK(run("render", "all") == 0); /* a GPU, or something that says it is one */
         CHECK(run("tunnel", "all") == 0); /* a card whose other end is a program */

@@ -5,6 +5,7 @@
    When something comes, goes or gets another name, whoever listens hears so ("uevents", netlink.c); and who writes a word to a device's file
    `uevent` has it said again, which is how udev learns of what was there before it. */
 #include "fs.h"
+#include "input.h"
 
 enum { DIR = S_IFDIR | 0755, SAID = 512, WHERE = 160 };
 typedef struct Dev {
@@ -130,7 +131,7 @@ static void links(const Dev *d, bool gone) /* the ways to it from elsewhere */
     d->rdev = rdev, d->blk = blk, d->id = ++id;
     size_t at = 0;
     if (rdev) {
-        at = (size_t)ksnprintf(d->env, sizeof d->env, "MAJOR=%u\nMINOR=%u\nDEVNAME=%s%s\n", (unsigned)(rdev >> 8 & 0xfff), (unsigned)((rdev & 0xff) | (rdev >> 12 & 0xfff00)), rdev == RENDER_RDEV ? "dri/" : "", last(path));
+        at = (size_t)ksnprintf(d->env, sizeof d->env, "MAJOR=%u\nMINOR=%u\nDEVNAME=%s%s\n", (unsigned)(rdev >> 8 & 0xfff), (unsigned)((rdev & 0xff) | (rdev >> 12 & 0xfff00)), rdev == RENDER_RDEV ? "dri/" : rdev >> 8 == INPUT_MAJOR ? "input/" : "", last(path));
         number(n, sizeof n, rdev), textf(dir, "dev", "%s\n", n);
     }
     va_list ap;
@@ -337,6 +338,62 @@ void sys_disk(const Blk *b, uint64_t rdev, bool gone, const char *more) /* one h
     mutex_unlock(&tree);
     if (d) event(d, gone ? "remove" : "add", more); /* (only who has `taking` takes any away: part.c) */
     if (gone) kfree(d);
+}
+
+/* Buttons, sticks and the like: what one is, by which udev, SDL and others tell a joypad from a keyboard. */
+static const char *bits(char *to, size_t cap, const uint64_t *m, int words) /* as Linux writes them: the highest first, without those that are 0 before it */
+{
+    size_t n = 0;
+    while (words > 1 && !m[words - 1]) words--;
+    while (words--) n += (size_t)ksnprintf(to + n, cap - n, words ? "%lx " : "%lx", m[words]);
+    return to;
+}
+static void one_gone(const char *path) /* (tree) */
+{
+    mutex_lock(&listed);
+    Dev *d = find(0, path);
+    for (Dev **p = &devs; d && *p; p = &(*p)->next)
+        if (*p == d) {
+            *p = d->next;
+            break;
+        }
+    mutex_unlock(&listed);
+    if (!d) return;
+    links(d, true);
+    char up[WHERE];
+    ksnprintf(up, sizeof up, "%s", path), *((char *)last(up) - 1) = 0;
+    drop(walk(up, false), last(path));
+    event(d, "remove", "");
+    kfree(d);
+}
+void sys_input(const Input *d, bool gone)
+{
+    enum { KEYS = INPUT_KEYS / 64 };
+    char path[WHERE], node[WHERE], key[KEYS * 17 + 1], b[24];
+    if (!root) return;
+    ksnprintf(path, sizeof path, "/devices/virtual/input/input%d", d->n), ksnprintf(node, sizeof node, "%s/event%d", path, d->n);
+    mutex_lock(&tree);
+    if (gone) one_gone(node), one_gone(path);
+    else if (!has(walk(path, false), "uevent")) {
+        bits(key, sizeof key, d->can[EV_KEY], KEYS);
+        Node *n = device(path, "input", 0, false, "PRODUCT=%x/%x/%x/%x\nNAME=\"%s\"\nPHYS=\"%s\"\nPROP=%lx\nEV=%lx\nKEY=%s\nABS=%lx\nMODALIAS=input:b%04Xv%04Xp%04Xe%04X-\n", d->id[0], d->id[1], d->id[2], d->id[3], d->name, d->phys, d->props,
+                         d->can[0][0], key, d->can[EV_ABS][0], d->id[0], d->id[1], d->id[2], d->id[3]);
+        if (n) {
+            static const char *const ids[] = {"bustype", "vendor", "product", "version"}, *const kinds[] = {"ev", "key", "rel", "abs", "msc", "sw"}, *const none[] = {"led", "snd", "ff"};
+            textf(n, "name", "%s\n", d->name), textf(n, "phys", "%s\n", d->phys), text(n, "uniq", "\n"), textf(n, "properties", "%lx\n", d->props);
+            Node *id = put(n, "id", DIR), *can = put(n, "capabilities", DIR);
+            for (unsigned i = 0; i < countof(ids); i++) textf(id, ids[i], "%04x\n", d->id[i]);
+            for (unsigned i = 0; i < countof(kinds); i++) textf(can, kinds[i], "%s\n", i == EV_KEY ? key : bits(b, sizeof b, d->can[i], 1));
+            for (unsigned i = 0; i < countof(none); i++) text(can, none[i], "0\n");
+        }
+        device(node, "input", DEV(INPUT_MAJOR, INPUT_MINOR + d->n), false, "%s", "");
+        mutex_lock(&listed);
+        const Dev *one = find(0, path), *two = find(0, node);
+        mutex_unlock(&listed);
+        if (one) event(one, "add", "");
+        if (two) event(two, "add", "");
+    }
+    mutex_unlock(&tree);
 }
 
 static Node *disk_dir(const Blk *b) /* (tree) */

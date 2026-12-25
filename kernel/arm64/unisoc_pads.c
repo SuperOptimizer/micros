@@ -219,6 +219,19 @@ static int touch_ask(Finger f[FINGERS]) /* 1: something new; 0: not; -1: no answ
 
 /* ---- both ---- */
 
+int32_t stick_value(int axis, uint16_t now, uint16_t rest) /* up is more here, and less for programs */
+{
+    const int32_t v = (now - rest) * 8;
+    if (axis >= L2) return MIN(v < 0 ? -v : v, PULL_FAR); /* (which way it goes is not said) */
+    return MAX(-STICK_FAR, MIN(axis == LEFT_Y || axis == RIGHT_Y ? -v : v, STICK_FAR - 1));
+}
+static Input *glass_make(void) /* the places are the picture's in memory, not those of who holds the machine: the panel, and what is touched, are mounted a quarter turn round */
+{
+    enum { I2C = 0x18, GOODIX = 0x416 };
+    Input *d = input_new("Goodix Capacitive TouchScreen", "input/ts", I2C, GOODIX, 911, 0x1060);
+    if (d) input_fingers(d, FINGERS, (int32_t)board.pads.high, (int32_t)board.pads.wide);
+    return d && input_there(d) ? d : nullptr;
+}
 static int side(int v, int was, int far) { return v > far ? 1 : v < -far ? -1 : v < far / 2 && v > -far / 2 ? 0 : was; } /* (what is in between changes nothing) */
 static void pads(void *)
 {
@@ -229,10 +242,15 @@ static void pads(void *)
     uint64_t again = 0;
     const bool say = cmdline_get("buttons");
     bool sticks = sticks_find(rest), touch = touch_find();
+    Input *const pad = joypad(), *const glass = touch ? glass_make() : nullptr;
     if (sticks) kprintf("sticks: at rest %u %u, %u %u; L2 %u, R2 %u\n", rest[LEFT_X], rest[LEFT_Y], rest[RIGHT_X], rest[RIGHT_Y], rest[L2], rest[R2]);
     for (uint32_t round = 0; sticks || touch; round++, thread_sleep(8 * 1000000ull)) {
         if (sticks && sticks_ask(now)) {
             bad = 0;
+            static const uint16_t codes[AXES] = {ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_Z, ABS_RZ};
+            for (int i = 0; i < AXES; i++) input_say(pad, EV_ABS, codes[i], stick_value(i, now[i], rest[i]));
+            input_end(pad);
+            const bool taken = input_taken(pad);
             for (int i = 0; i < AXES; i++) {
                 int v = now[i] - rest[i];
                 if (i >= L2 && v < 0) v = -v; /* (which way it goes is not said) */
@@ -241,7 +259,7 @@ static void pads(void *)
                 const bool new = s && s != is[i];
                 if (new || (s && i <= LEFT_Y && now_ns() > again)) { /* the left one is the arrows on the console, again and again */
                     const char *k = i == LEFT_X ? (s > 0 ? "\33[C" : "\33[D") : i == LEFT_Y ? (s > 0 ? "\33[A" : "\33[B") : i == L2 ? "\33[H" : i == R2 ? "\33[F" : nullptr;
-                    if (k) tty_key(k, strlen(k));
+                    if (k && !taken) tty_key(k, strlen(k));
                     if (i <= LEFT_Y) again = now_ns() + (new ? 400 : 100) * 1000000ull;
                 }
                 is[i] = s;
@@ -254,13 +272,22 @@ static void pads(void *)
         if (t >= 0) mute = 0;
         for (int i = 0; i < FINGERS && t > 0; i++) {
             if (say && f[i].down != was[i].down) kprintf("touch: finger %d %s at %u, %u\n", i, f[i].down ? "down" : "up", f[i].x, f[i].y);
+            if (f[i].down || was[i].down) input_finger(glass, i, f[i].down, (int32_t)MIN(f[i].y, board.pads.high - 1), (int32_t)MIN(f[i].x, board.pads.wide - 1));
             was[i] = f[i];
         }
+        if (t > 0) input_end(glass);
     }
 }
 void pads_start(volatile uint32_t *p)
 {
     if ((pins = p) && (board.pads.spi || board.pads.i2c)) thread_spawn(pads, nullptr, "pads", -1);
+}
+static int values_test(void)
+{
+    int wrong = 0;
+    static const struct { uint8_t axis; uint16_t now, rest; int32_t is; } a[] = {{LEFT_X, 0, 1971, -15768}, {LEFT_X, 4095, 1971, 16383}, {LEFT_Y, 4095, 1882, -16384}, {LEFT_Y, 100, 1882, 14256}, {RIGHT_Y, 2075, 2074, -8}, {L2, 1840, 1840, 0}, {L2, 100, 1840, 13920}, {R2, 3648, 1848, 14300}};
+    for (unsigned i = 0; i < countof(a); i++) wrong += stick_value(a[i].axis, a[i].now, a[i].rest) != a[i].is;
+    return wrong;
 }
 int pads_test(void) /* what they say, without them */
 {
@@ -279,5 +306,5 @@ int pads_test(void) /* what they say, without them */
     wrong += touch_said(point, 2, f) != 1 || !f[3].down || f[3].x != 300 || f[3].y != 511 || f[0].down || f[5].down;
     board.pads = keep;
     wrong += side(900, 0, 1000) != 0 || side(900, 1, 1000) != 1 || side(400, 1, 1000) != 0 || side(-1200, 1, 1000) != -1;
-    return wrong;
+    return values_test() + wrong;
 }
