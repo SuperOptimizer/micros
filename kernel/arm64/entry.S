@@ -30,6 +30,7 @@ cpu_low:
     b.ne 1f
     mov x9, #(1 << 31)          /* EL1 is AArch64 */
     msr hcr_el2, x9
+    isb                         /* (a kernel before us may have left EL2 with EL1's view of its registers) */
     mrs x9, cnthctl_el2
     orr x9, x9, #3              /* the counter and timer are EL1's */
     msr cnthctl_el2, x9

@@ -89,7 +89,9 @@ static inline void call_again(Frame *f, long) { f->rip -= 4, f->x0_set = true; }
 
 /* the machine, from its device tree (board.c) */
 typedef struct {
-    uint64_t gicd, gicr, gicr_size, uart, rtc;
+    uint64_t gicd, gicr, gicr_size, uart, rtc, dpu, ramlog;
+    uint32_t dpu_was[8]; /* what the boot loader, or a kernel before us, had there */
+    uint32_t ramlog_size;
     uint32_t uart_irq, uart_kind;
     bool psci_smc, emulated;
     char model[64];
@@ -97,6 +99,8 @@ typedef struct {
 enum { UART_NONE, UART_PL011, UART_SPRD };
 extern Machine board;
 #define UART_VA 0xfffffd0000000000ull /* where boot.c maps its registers */
+#define DPU_VA    (UART_VA + 0x10000)
+#define RAMLOG_VA (UART_VA + 0x20000)
 void gic_route(uint32_t intid, int vec, uint32_t cpu, bool edge); /* that interrupt comes as vec */
 void gic_unroute(uint32_t intid);
 uint64_t psci(uint64_t fn, uint64_t a, uint64_t b, uint64_t c);

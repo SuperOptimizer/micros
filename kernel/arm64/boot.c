@@ -15,6 +15,7 @@ static BootInfo info;
 static BootMem mem[256];
 static uint32_t nmem;
 static char cmdline[2048];
+extern const char first_files[], first_files_end[]; /* files.S: an archive inside the image, or nothing */
 alignas(4096) static uint64_t pool[128][512];
 static uint32_t npool;
 static uint64_t kphys;
@@ -56,7 +57,11 @@ static void add(uint64_t base, uint64_t size)
 {
     uint64_t a = UP(base, PAGE), b = DOWN(base + size, PAGE);
     uint32_t i = 0;
-    while (i < nmem && mem[i].base < a) i++;
+    while (i < nmem && mem[i].base + mem[i].len < a) i++;
+    while (i < nmem && mem[i].base <= b) { /* said twice, or next to it: one piece */
+        a = MIN(a, mem[i].base), b = MAX(b, mem[i].base + mem[i].len);
+        memmove(mem + i, mem + i + 1, (--nmem - i) * sizeof *mem);
+    }
     if (a < b) put(i, (BootMem){a, b - a, MEM_FREE, 0});
 }
 static void take(uint64_t base, uint64_t size, uint32_t type, bool hidden) /* what there is of that is no more free */
@@ -82,6 +87,8 @@ static void memory(uint64_t dtb)
     for (int r = fdt_node("/reserved-memory"), n = -1; r >= 0 && (n = fdt_child(r, n)) >= 0;)
         for (uint32_t i = 0; fdt_reg(n, i, &base, &size); i++) take(base, size, MEM_RESERVED, fdt_prop(n, "no-map", nullptr));
     for (uint32_t i = 0; fdt_reserved(i, &base, &size); i++) take(base, size, MEM_RESERVED, false);
+    if (info.fb_phys) take(info.fb_phys, info.fb_size, MEM_RESERVED, true); /* (mapped in another way) */
+    if (board.ramlog) take(board.ramlog, board.ramlog_size, MEM_RESERVED, true);
     take(kphys, (uint64_t)(__kernel_end - __kernel_start), MEM_KERNEL, false);
     take(dtb, fdt_size(), MEM_LOADER, false);
     if (info.initrd) take(info.initrd, info.initrd_size, MEM_LOADER, false);
@@ -100,7 +107,7 @@ static void look(void)
     static const struct {
         const char *is;
         uint32_t kind;
-    } uarts[] = {{"arm,pl011", UART_PL011}, {"sprd,ums9620-uart", UART_SPRD}, {"sprd,sc9836-uart", UART_SPRD}};
+    } uarts[] = {{"arm,pl011", UART_PL011}};
     uint64_t size;
     int n = fdt_node("/");
     const char *s = fdt_prop(n, "model", nullptr);
@@ -111,6 +118,13 @@ static void look(void)
     if ((n = fdt_find("arm,pl031", -1)) >= 0) fdt_reg(n, 0, &board.rtc, &size);
     for (unsigned i = 0; i < countof(uarts) && !board.uart; i++)
         if ((n = fdt_find(uarts[i].is, -1)) >= 0 && fdt_reg(n, 0, &board.uart, &size)) board.uart_kind = uarts[i].kind, board.uart_irq = interrupt(n);
+    /* Of Unisoc's there are several, and one whose clock is off does not answer, ever: only the one that the command line names. */
+    const char *early = fdt_prop(fdt_node("/chosen"), "bootargs", nullptr), *is = "earlycon=sprd_serial,0x";
+    for (; early && *early && strncmp(early, is, strlen(is)); early++) {}
+    if (early && *early && !board.uart) {
+        for (early += strlen(is); (*early >= '0' && *early <= '9') || (*early >= 'a' && *early <= 'f'); early++) board.uart = board.uart << 4 | (uint64_t)(*early <= '9' ? *early - '0' : *early - 'a' + 10);
+        board.uart_kind = UART_SPRD;
+    }
     for (int cpus = fdt_node("/cpus"), c = -1; cpus >= 0 && (c = fdt_child(cpus, c)) >= 0;) {
         const char *is = fdt_prop(c, "device_type", nullptr);
         uint32_t len;
@@ -123,6 +137,65 @@ static uint64_t number(int node, const char *name)
     uint32_t n;
     const char *p = fdt_prop(node, name, &n);
     return !p ? 0 : n == 8 ? (uint64_t)fdt_be32(p) << 32 | fdt_be32(p + 4) : fdt_be32(p);
+}
+
+/* ---- the screen, and a log that outlives us ---- */
+
+static uint32_t colour_order(const char *s) { return !s ? FB_NONE : !strcmp(s, "a8r8g8b8") || !strcmp(s, "x8r8g8b8") ? FB_BGRX : !strcmp(s, "a8b8g8r8") || !strcmp(s, "x8b8g8r8") ? FB_RGBX : FB_NONE; }
+static void screen_find(void)
+{
+    uint64_t base, size;
+    int n = fdt_find("simple-framebuffer", -1);
+    if (n >= 0 && fdt_reg(n, 0, &base, &size)) { /* somebody has set one up and says so */
+        info.fb_phys = base, info.fb_size = size, info.fb_width = fdt_u32(n, "width", 0), info.fb_height = fdt_u32(n, "height", 0), info.fb_pitch = fdt_u32(n, "stride", 0);
+        info.fb_format = colour_order(fdt_prop(n, "format", nullptr));
+    } else if ((n = fdt_find("sprd,qogirn6pro-dpu", -1)) >= 0 && fdt_reg(n, 0, &board.dpu, &size)) { /* Unisoc's: with the boot loader's picture, in this memory */
+        const int logo = fdt_node("/reserved-memory/logobuffer");
+        if (logo >= 0 && fdt_reg(logo, 0, &base, &size)) info.fb_phys = base, info.fb_size = size, info.fb_format = FB_BGRX;
+        else board.dpu = 0;
+    }
+    if (info.fb_format == FB_NONE) info.fb_phys = 0;
+}
+/* The display controller goes on as it was set up, for whatever panel that is; only what it reads is ours: layer 0, the size of the panel, 32 bits a dot.
+   (Its registers as in Linux's drivers/gpu/drm/sprd, version r6p0. A layer's size is that of the picture which was there.) */
+static void screen_take(void)
+{
+    enum { CTRL = 2, ENABLED = 0x2c / 4, BASE = 0x30 / 4, LAYER = 0x40 / 4, SIZE, SHOWN, PITCH, POS, ALPHA, CROP = 0x60 / 4, H = 0x264 / 4 };
+    volatile uint32_t *r = (volatile uint32_t *)DPU_VA;
+    const uint32_t was[8] = {r[CTRL], r[ENABLED], r[LAYER], r[SIZE], r[SHOWN], r[PITCH], r[BASE], r[H]};
+    memcpy(board.dpu_was, was, sizeof was);
+    uint32_t w = info.fb_width, h = info.fb_height;
+    if (!w || !h) w = was[4] & 0xffff, h = was[4] >> 16; /* as large as what was shown last, then */
+    if (!w || !h || w > 4096 || h > 4096 || (uint64_t)w * h * 4 > info.fb_size) return;
+    info.fb_width = w, info.fb_height = h;
+    info.fb_pitch = w * 4;
+    memset((void *)(FB_BASE + info.fb_phys % FB_ALIGN), 0, (uint64_t)info.fb_pitch * h);
+    dsb();
+    r[BASE] = (uint32_t)info.fb_phys, r[BASE + 1] = 0, r[BASE + 2] = 0;
+    r[POS] = 0, r[SIZE] = r[SHOWN] = h << 16 | w, r[CROP] = 0, r[ALPHA] = 0xff, r[PITCH] = w;
+    r[LAYER] = 1 /* on */ | 1 << 2 /* its alpha for all of it */ | 3 << 4 /* 32 bits: blue first */;
+    r[ENABLED] = 1;
+    dsb();
+    r[CTRL] |= 1 << 4; /* from the next picture on */
+    dsb();
+}
+static void size_from(const char *s) /* lcd_size=720x720, as Unisoc's boot loader says it */
+{
+    for (; s && *s && strncmp(s, "lcd_size=", 9); s++) {}
+    if (!s || !*s) return;
+    uint32_t v[2] = {0};
+    s += 9;
+    for (int i = 0; i < 2; i++, s++)
+        for (; *s >= '0' && *s <= '9'; s++) v[i] = v[i] * 10 + (uint32_t)(*s - '0');
+    if (v[0] && v[1] && v[0] <= 4096 && v[1] <= 4096 && (uint64_t)v[0] * v[1] * 4 <= info.fb_size) info.fb_width = v[0], info.fb_height = v[1];
+}
+static void ramlog_find(void) /* where Linux's ramoops has its console: what is written there, Linux finds after a restart (/sys/fs/pstore) */
+{
+    uint64_t base, size;
+    const int n = fdt_find("ramoops", -1);
+    const uint32_t con = fdt_u32(n, "console-size", 0), rest = con + fdt_u32(n, "ftrace-size", 0) + fdt_u32(n, "pmsg-size", 0);
+    if (n < 0 || !fdt_reg(n, 0, &base, &size) || con < PAGE || con > 0x40000 || rest > size || ((base + size - rest) & (PAGE - 1))) return;
+    board.ramlog = base + size - rest, board.ramlog_size = con;
 }
 
 uint64_t arm_boot(uint64_t dtb, uint64_t at)
@@ -138,10 +211,15 @@ uint64_t arm_boot(uint64_t dtb, uint64_t at)
 
     const int chosen = fdt_node("/chosen");
     const char *words = fdt_prop(chosen, "bootargs", nullptr);
+    const char *android = words;
+    while (android && *android && strncmp(android, "androidboot.", 12)) android++;
+    if (android && *android) words = "scale=2 init=/bin/stay restart"; /* that is said to Android, which we are not */
     if (words) strlcpy(cmdline, words, sizeof cmdline);
     info.initrd = number(chosen, "linux,initrd-start");
     if (info.initrd) info.initrd_size = number(chosen, "linux,initrd-end") - info.initrd;
-    memory(dtb), look();
+    look(), screen_find(), ramlog_find(), memory(dtb);
+    if (board.dpu) size_from(fdt_prop(chosen, "bootargs", nullptr));
+    if (!info.fb_width) info.fb_width = info.fb_height = 0, info.fb_format = board.dpu ? info.fb_format : FB_NONE;
 
     uint64_t *root = table(), top = 0;
     for (uint32_t i = 0; i < nmem;) { /* as few and as large pages as that makes */
@@ -157,9 +235,16 @@ uint64_t arm_boot(uint64_t dtb, uint64_t at)
     map(root, data, phys(__data_start), last - data, PTE_G | PTE_NX | PTE_W);
     map(root, kphys, kphys, UP(last - text, 2 * MiB), 0); /* where it is: other processors start there (smp_init), then it goes (vm_drop_low) */
     if (board.uart) map(root, UART_VA, DOWN(board.uart, PAGE), PAGE, PTE_W | PTE_NX | PTE_G | PTE_UC);
+    if (board.dpu) map(root, DPU_VA, board.dpu, PAGE, PTE_W | PTE_NX | PTE_G | PTE_UC);
+    if (board.ramlog) map(root, RAMLOG_VA, board.ramlog, UP(board.ramlog_size, PAGE), PTE_W | PTE_NX | PTE_G | PTE_WC);
+    if (info.fb_format) map(root, FB_BASE + DOWN(info.fb_phys, PAGE) % FB_ALIGN, DOWN(info.fb_phys, PAGE), UP(info.fb_size + info.fb_phys % PAGE, PAGE), PTE_W | PTE_NX | PTE_G | PTE_WC);
     dsb(), isb();
     ((void (*)(uint64_t))phys((const void *)tables_set))(phys(root));
     fdt_open(P2V(dtb));
+    if (board.dpu) screen_take();
+    if (!info.fb_width) info.fb_format = FB_NONE;
+    /* The first files: ours, if what came along is not an archive (Android's boot loader brings Android's). */
+    if (!info.initrd_size || info.initrd_size < 512 || memcmp((const char *)P2V(info.initrd) + 257, "ustar", 5)) info.initrd = phys(first_files), info.initrd_size = (uint64_t)(first_files_end - first_files);
 
     info.magic = BOOT_MAGIC, info.version = BOOT_VERSION, info.nmem = nmem, info.mem = phys(mem), info.dmap_size = top;
     info.kernel_phys = kphys, info.kernel_size = last - text;

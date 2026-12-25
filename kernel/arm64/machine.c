@@ -5,7 +5,13 @@
 uint32_t acpi_apic_ids[MAX_CPUS];
 int acpi_ncpu, acpi_necam;
 AcpiEcam acpi_ecam[16];
-void acpi_init(void) { kprintf("machine: %s, %d processors\n", board.model, acpi_ncpu); }
+void acpi_init(void)
+{
+    const uint32_t *d = board.dpu_was;
+    kprintf("machine: %s, %d processors\n", board.model, acpi_ncpu);
+    if (board.dpu) kprintf("screen: %ux%u at %lx; before us: control %x, layers %x, layer %x of size %x shown %x pitch %x at %x, lines %x\n", boot->fb_width, boot->fb_height, boot->fb_phys, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+    if (board.ramlog) kprintf("log: also at %lx, for after a restart\n", board.ramlog);
+}
 Sdt *acpi_find(const char *) { return nullptr; }
 Sdt *acpi_nth(int) { return nullptr; }
 void iommu_init(void) {}
@@ -15,17 +21,32 @@ int fwcfg_read(const char *, void *, int) { return -1; }
 
 static bool present;
 static void (*listener)(char);
+/* Linux's persistent_ram_buffer: what it is, where the next byte goes, how many there are */
+static void ramlog_putc(char c)
+{
+    static Spin l;
+    if (!board.ramlog) return;
+    volatile uint32_t *h = (volatile uint32_t *)RAMLOG_VA;
+    const uint64_t f = spin_lock(&l);
+    const uint32_t room = board.ramlog_size - 12, at = h[1] < room ? h[1] : 0;
+    ((volatile char *)(h + 3))[at] = c;
+    if (h[2] < room) h[2] = MAX(h[2], at + 1);
+    h[1] = at + 1 < room ? at + 1 : 0;
+    spin_unlock(&l, f);
+}
 #define UART(off) (*(volatile uint32_t *)(UART_VA + (board.uart & (PAGE - 1)) + (off)))
 void uart_init(void)
 {
+    if (board.ramlog) {
+        volatile uint32_t *h = (volatile uint32_t *)RAMLOG_VA;
+        h[1] = h[2] = 0, h[0] = 0x43474244;
+    }
     present = board.uart;
     if (board.uart_kind == UART_PL011) UART(0x38) = 0, UART(0x30) = 0x301; /* no interrupts; on, both ways. Its speed is what firmware set */
 }
 bool uart_present(void) { return present; }
-void uart_putc(char c)
+static void put(char c)
 {
-    if (!present) return;
-    if (c == '\n') uart_putc('\r');
     if (board.uart_kind == UART_PL011) {
         for (int i = 0; i < 1000000 && (UART(0x18) & 0x20); i++) cpu_relax();
         UART(0) = (uint8_t)c;
@@ -33,6 +54,13 @@ void uart_putc(char c)
         for (int i = 0; i < 1000000 && (UART(0xc) >> 8 & 0xff) >= 64; i++) cpu_relax(); /* so many wait to go */
         UART(0) = (uint8_t)c;
     }
+}
+void uart_putc(char c)
+{
+    ramlog_putc(c);
+    if (!present) return;
+    if (c == '\n') put('\r');
+    put(c);
 }
 static void rx_irq(Frame *, void *)
 {

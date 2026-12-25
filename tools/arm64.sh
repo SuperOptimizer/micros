@@ -1,6 +1,6 @@
 #!/bin/sh
 # arm64.sh [DIR]: the kernel for AArch64, into DIR (build/arm64): Image, which is what boot loaders for Linux start, and kernel.elf.
-# clang and lld. The x86-64 build (BUILD) knows nothing of it, and it takes from there the sources that are not about a PC.
+# FILES=an archive (tar) to have inside, as the first files where the boot loader brings none. clang and lld. The x86-64 build (BUILD) knows nothing of it, and it takes from there the sources that are not about a PC.
 set -e
 cd "$(dirname "$0")/.."
 o=${1:-build/arm64}
@@ -11,7 +11,8 @@ pids=
 for s in kernel/*.c kernel/arm64/*.c kernel/arm64/*.S; do
     case $s in kernel/cpu.c | kernel/apic.c | kernel/acpi.c | kernel/iommu.c | kernel/power.c | kernel/fwcfg.c | kernel/uart.c) continue ;; esac
     n=$o/obj/$(echo "$s" | tr / _ | sed 's/\.[cS]$//').o
-    clang $F -c "$s" -o "$n" &
+    case $s in */files.S) [ -z "$FILES" ] || set -- "-DFILES=\"$FILES\"" ;; *) set -- ;; esac
+    clang $F "$@" -c "$s" -o "$n" &
     pids="$pids $!" objs="$objs $n"
 done
 for p in $pids; do wait "$p" || bad=1; done
