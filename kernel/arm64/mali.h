@@ -62,3 +62,4 @@ void gpu_power_off(void);
 int gpu_power_test(void);
 #define GPU_NO_HEAT (-1000000)
 int gpu_heat(void);
+int gpu_rests_test(void);
