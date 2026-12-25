@@ -53,6 +53,7 @@ void node_put(Node *n)
     if (atomic_fetch_sub(&n->refs, 1) != 1) return;
     image_stale(n);
     if (n->vol) vol_node_gone(n);
+    if (n->fuse) fuse_node_gone(n);
     if (n->heard) inotify_gone(n);
     if (n->mq) mq_free(n->mq);
     attrs_free(n);
@@ -191,7 +192,7 @@ static Node *node_in(Node *dir, uint32_t mode /* umask or not is seen to here */
     told(n);
     return n;
 }
-static long may_remove(Node *dir, Node *n) /* that name, from there */
+long fs_may_remove(Node *dir, Node *n) /* that name, from there */
 {
     uint32_t uid = my_uid();
     return node_may(dir, 3) ? -EACCES : (dir->marks | n->marks) & (MARK_FIXED | MARK_LONGER) ? -EPERM : (dir->mode & 01000) && uid != n->uid && uid != dir->uid && !can_over(n, CAP_FOWNER) ? -EPERM : 0;
@@ -199,7 +200,7 @@ static long may_remove(Node *dir, Node *n) /* that name, from there */
 static void ids_off(Node *n) /* it is about to be other contents: they do not run as its owner unless root wrote them */
 {
     uint32_t bits = (n->mode & 04000) | ((n->mode & 02010) == 02010 ? 02000 : 0);
-    if (bits && TYPE(n) == S_IFREG && !can_over(n, CAP_FSETID)) n->mode &= ~bits, told(n);
+    if (bits && TYPE(n) == S_IFREG && !can_over(n, CAP_FSETID)) n->fuse ? (void)fuse_change(n, &(uint32_t){n->mode & ~bits & 07777}, nullptr, nullptr) : (n->mode &= ~bits, told(n));
     if (n->attrs) attr_powers_off(n);
 }
 
@@ -375,6 +376,7 @@ static Place walk(Place at, const char *path, bool follow, char *leaf, long *err
         while (path[l] && path[l] != '/') l++;
         const char *rest = path + l;
         while (*rest == '/') rest++;
+        if (n->fuse && (*err = fuse_fresh(n, nullptr, 0))) break;
         if ((*err = TYPE(n) != S_IFDIR ? -ENOTDIR : l > NAME_MAX ? -ENAMETOOLONG : node_may(n, 1))) break;
         if (leaf && !*rest) {
             memcpy(leaf, path, l), leaf[l] = 0;
@@ -389,6 +391,7 @@ static Place walk(Place at, const char *path, bool follow, char *leaf, long *err
         }
         if (!to.n) {
             if (n->made) proc_fresh(n, path, l);
+            if (n->fuse && (*err = fuse_fresh(n, path, l))) break;
             came.dir = here, came.e = ent_find(n, path, l);
             if (came.e) to = mount_down((Place){here.m, came.e->node});
         }
@@ -430,6 +433,19 @@ static Place walk(Place at, const char *path, bool follow, char *leaf, long *err
     kfree(spliced);
     return r;
 }
+/* The same, where a program that serves a file system may have to be asked first: the tree is let go of meanwhile, and nothing seen before is to be relied on. */
+static Place walk_on(Place at, const char *path, bool follow, char *leaf, long *err)
+{
+    this_thread()->fuse_since = now_ns();
+    for (;;) {
+        const Place r = walk(at, path, follow, leaf, err);
+        if (*err != -WANTED) return r;
+        mutex_unlock(&tree);
+        *err = fuse_ask();
+        mutex_lock(&tree);
+        if (*err) return came.dir = nowhere, came.e = nullptr, nowhere;
+    }
+}
 /* For calls that take a file and an empty path as well as a directory and a path below it. */
 static bool is_empty(uint64_t upath)
 {
@@ -449,7 +465,7 @@ static Place resolve_here(Proc *p, uint64_t dirfd, const char *path, bool follow
     Place at = place_of(p, *path == '/' ? (uint64_t)AT_FDCWD : dirfd);
     if (!at.n) return *err = -EBADF, nowhere;
     mutex_lock(&tree);
-    Place r = walk(at, path, follow, leaf, err);
+    Place r = walk_on(at, path, follow, leaf, err);
     mutex_unlock(&tree);
     place_put(at);
     return r;
@@ -492,7 +508,7 @@ Node *fs_exec(Proc *p, const char *path, char **real, bool *bare, Mount **m, lon
     Thread *t = this_thread();
     Proc *was = t->proc;
     if (!was) t->proc = p; /* the kernel starts one: as it would itself */
-    Place f = walk(at, path, !t->no_links, nullptr, err);
+    Place f = walk_on(at, path, !t->no_links, nullptr, err);
     Node *n = f.n;
     if (n && TYPE(n) == S_IFLNK) *err = -ELOOP, node_put(n), n = nullptr;
     if (n && TYPE(n) == S_IFREG) *real = came.e && came.e->node == n ? spell(came.dir, came.e, &why) : said_of(f, &why);
@@ -507,6 +523,7 @@ Node *fs_exec(Proc *p, const char *path, char **real, bool *bare, Mount **m, lon
     mutex_unlock(&tree);
     *bare = f.m && ((f.m->flags & MOUNT_NOSUID) || f.m->ns != p->ns || !user_below(p->cred.user, f.m->sb->user ? f.m->sb->user : &user0));
     place_put(at), *m = n ? f.m : nullptr;
+    if (n && n->fuse && (*err = fuse_fill(n, nullptr))) node_put(n), n = nullptr;
     if (!n) mount_put(f.m), kfree(*real), *real = nullptr;
     return n;
 }
@@ -606,6 +623,7 @@ static long node_truncate(Node *n, uint64_t size)
     if (TYPE(n) != S_IFREG || n->made) return TYPE(n) == S_IFDIR ? -EISDIR : -EINVAL;
     if (n->marks & (MARK_FIXED | MARK_LONGER)) return -EPERM;
     if (n->swapped) return -ETXTBSY;
+    if (n->fuse) return size > FILE_MAX ? -EFBIG : fuse_truncate(n, size);
     if (size > (n->vol && n->vol->fat ? 0xffffffff : FILE_MAX)) return -EFBIG;
     if (n->vol && n->vol->fat && size > n->size) { /* it has no holes: that much is written */
         long r = file_fill(n, n->size, size, false);
@@ -674,6 +692,7 @@ static long within(uint64_t off, uint64_t *n)
 static long sealed(const Node *n, uint64_t end /* of what is to be written */) { return n->seals & 24 || ((n->seals & 4) && end > n->size) ? -EPERM : 0; }
 static long reg_read(File *f, uint64_t buf, uint64_t n, uint64_t off)
 {
+    if (f->node->fuse) return fuse_read(f, buf, n, off, true);
     return (f->flags & O_DIRECT) && f->node->vol ? file_direct(f->node, buf, n, off) : node_rw(f->node, buf, n, off, false, true);
 }
 static long reg_write(File *f, uint64_t buf, uint64_t n, uint64_t off)
@@ -684,6 +703,10 @@ static long reg_write(File *f, uint64_t buf, uint64_t n, uint64_t off)
     if (no) return no;
     if (f->node->swapped) return -ETXTBSY;
     if ((f->node->mode & 06000) || f->node->attrs) ids_off(f->node);
+    if (f->node->fuse) {
+        const long w = fuse_write(f, buf, n, off, true), bad = w > 0 && (f->flags & O_DSYNC) ? fuse_sync(f, true) : 0;
+        return bad ? bad : w;
+    }
     long r = direct ? file_direct_write(f->node, buf, n, off) : node_rw(f->node, buf, n, off, true, true);
     if (direct) image_stale(f->node);
     long e = r > 0 && (f->flags & O_DSYNC) ? node_sync(f->node) : 0;
@@ -802,7 +825,7 @@ static const struct {
     uint16_t rdev; /* major << 8 | minor, Linux's numbers */
     const FileOps *ops;
 } devs[] = {{"null", 0x103, &null_ops},     {"zero", 0x105, &zero_ops}, {"full", 0x107, &full_ops}, {"random", 0x108, &random_ops}, {"urandom", 0x109, &random_ops}, {"kmsg", 0x10b, &kmsg_ops},
-            {"tty", 0x500, &tty_ops},       {"console", 0x501, &tty_ops}, {"ptmx", 0x502, &ptm_ops}, {"ttyS0", TTYS0, &tty_ops},  {"vfio/vfio", VFIO_RDEV, &vfio_ops}, {"mapper/control", DM_RDEV, &dm_ops}, {"loop-control", LOOP_RDEV, &loop_ops}, {"net/tun", TUN_RDEV, &tun_ops},
+            {"tty", 0x500, &tty_ops},       {"console", 0x501, &tty_ops}, {"ptmx", 0x502, &ptm_ops}, {"ttyS0", TTYS0, &tty_ops},  {"vfio/vfio", VFIO_RDEV, &vfio_ops}, {"mapper/control", DM_RDEV, &dm_ops}, {"loop-control", LOOP_RDEV, &loop_ops}, {"net/tun", TUN_RDEV, &tun_ops}, {"fuse", FUSE_RDEV, &fuse_ops},
 #ifdef __aarch64__
             {"dri/renderD128", RENDER_RDEV, &render_ops},
 #endif
@@ -815,7 +838,16 @@ bool file_only_place(File *f) { return f->ops == &path_ops; }
 Place file_place(File *f) { return (Place){f->mount, f->node}; }
 bool file_sealed(File *f) { return f->node && (f->node->seals & 24); }
 bool node_shares(File *f, bool write) { return f->ops == &reg_ops && !f->node->made && (f->node->vol || write || !f->node->ro); }
-bool node_plain(File *f) { return f->ops == &reg_ops && !f->node->made; }
+bool node_plain(File *f) { return f->ops == &reg_ops && !f->node->made && !f->node->fuse; }
+long file_kept(File *f, bool write) /* it is to be mapped: what it has is in memory, or not to be had there */
+{
+    if (f->ops != &reg_ops || !f->node->fuse) return 0;
+    return write ? -ENODEV : fuse_fill(f->node, f);
+}
+long file_copied(File *f, uint64_t buf, uint64_t n, uint64_t off) /* (after that) its contents, into the running program's memory */
+{
+    return f->ops == &reg_ops && f->node->fuse ? node_rw(f->node, buf, n, off, false, true) : f->ops->read(f, buf, n, off);
+}
 char *file_path(File *f, char *end, long *err)
 {
     mutex_lock(&tree);
@@ -823,7 +855,7 @@ char *file_path(File *f, char *end, long *err)
     mutex_unlock(&tree);
     return s;
 }
-long file_sync(File *f) { return node_sync(f->node); }
+long file_sync(File *f) { return f->node->fuse ? fuse_sync(f, false) : node_sync(f->node); }
 Node *node_private(File *f) { return f->ops == &reg_ops && !f->node->made && !atomic_load(&f->node->mapped) ? f->node : nullptr; } /* (nobody tells of what is written to a mapped one) */
 long node_map(File *f, uint64_t root, uint64_t va, uint64_t len, uint64_t off, uint64_t flags)
 {
@@ -887,6 +919,7 @@ void file_put(File *f)
     if (f->owned) lease_gone(f), dnotify_gone(f), sigio_gone(f);
     if (f->ops->close) f->ops->close(f);
     locks_drop(f, f);
+    if (f->node && f->node->fuse && (f->ops == &reg_ops || f->ops == &dir_ops)) fuse_close(f);
     if (f->ops == &reg_ops && f->node && f->mount) atomic_fetch_sub(f->flags & O_ACCMODE ? &f->node->writers : &f->node->readers, 1);
     if (f->node && f->ops != &path_ops) inotify_did(f->node, f->flags & O_ACCMODE ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE);
     place_put((Place){f->mount, f->node});
@@ -931,6 +964,7 @@ static uint64_t fd_limit(void)
 }
 /* f, whose reference becomes the table's, under the lowest free number from min up; or under exactly `at`, in place
    of whatever was there. The number, or an error (and the reference is still the caller's). */
+static long fd_flush(File *f) { return f->node && f->node->fuse && f->ops == &reg_ops ? fuse_flush(f) : 0; } /* one of its numbers goes */
 static long fd_put(Files *fs, File *f, uint64_t min, long at, bool cloexec)
 {
     uint64_t limit = fd_limit(), i, fl;
@@ -949,7 +983,7 @@ static long fd_put(Files *fs, File *f, uint64_t min, long at, bool cloexec)
         fs->cloexec[i / 64] = (fs->cloexec[i / 64] & ~(1ull << i % 64)) | (uint64_t)cloexec << i % 64;
     }
     spin_unlock(&fs->lock, fl);
-    if (old) locks_drop(old, fs), file_put(old);
+    if (old) locks_drop(old, fs), fd_flush(old), file_put(old);
     return ok ? (long)i : -EMFILE;
 }
 long fd_install(Proc *p, File *f, bool cloexec) { return fd_put(p->files, f, 0, -1, cloexec); }
@@ -959,8 +993,9 @@ static long fd_close(Files *fs, uint64_t fd)
     File *f = fd < fs->n ? fs->fd[fd] : nullptr;
     if (f) fs->fd[fd] = nullptr;
     spin_unlock(&fs->lock, fl);
-    if (f) locks_drop(f, fs), file_put(f);
-    return f ? 0 : -EBADF;
+    long r = f ? 0 : -EBADF;
+    if (f) locks_drop(f, fs), r = fd_flush(f), file_put(f);
+    return r;
 }
 void fd_drop(Proc *p, uint64_t fd) { fd_close(p->files, fd); }
 long fd_install2(Proc *p, File *f[2], bool cloexec, uint64_t ufds)
@@ -1019,7 +1054,7 @@ void files_put(Files *fs)
 {
     if (atomic_fetch_sub(&fs->refs, 1) != 1) return;
     for (uint32_t i = 0; i < fs->n; i++)
-        if (fs->fd[i]) locks_drop(fs->fd[i], fs), file_put(fs->fd[i]);
+        if (fs->fd[i]) locks_drop(fs->fd[i], fs), fd_flush(fs->fd[i]), file_put(fs->fd[i]);
     if (fs->fd != fs->fd0) kfree(fs->fd);
     kfree(fs);
 }
@@ -1076,6 +1111,7 @@ static long open_place(Proc *p, Place at /* the references are taken */, uint64_
         Ns *u = proc_ns(n->pid, 0, NS_USER);
         if (u) f->priv = (void *)user_opened((UserNs *)u, n->made != PID_UIDS), ns_put(u);
     }
+    if (n->fuse && (ops == &reg_ops || ops == &dir_ops)) r = fuse_open(f);
     if (ops == &pipe_ops) r = pipe_open(f);
     if (ops == &blk_ops) r = blk_open(f, flags & O_EXCL);
     if (ops == &mounts_ops) mounts_read(f, 0, 0, 0);
@@ -1093,7 +1129,7 @@ long fs_open_for(Place at, File **f)
 {
     const bool disk = TYPE(at.n) == S_IFBLK;
     *f = nullptr;
-    if ((!disk && TYPE(at.n) != S_IFREG) || at.n->made) return place_put(at), -EINVAL;
+    if ((!disk && TYPE(at.n) != S_IFREG) || at.n->made || at.n->fuse) return place_put(at), -EINVAL;
     if (!(*f = file_new(disk ? &blk_ops : &reg_ops, 2, at.n))) return place_put(at), -ENOMEM;
     (*f)->mount = at.m;
     if (!disk) return atomic_fetch_add(&at.n->writers, 1), 0;
@@ -1122,19 +1158,19 @@ static long open_new(Proc *p, uint64_t dirfd, char *path /* PATH_MAX */, uint64_
     Place base = nowhere, dir;
     for (int links = 0;; links++) {
         if (!base.n) dir = resolve_here(p, dirfd, path, true, leaf, &err);
-        else mutex_lock(&tree), dir = walk(base, path, true, leaf, &err), mutex_unlock(&tree), place_put(base);
+        else mutex_lock(&tree), dir = walk_on(base, path, true, leaf, &err), mutex_unlock(&tree), place_put(base);
         if (!dir.n) return err;
         const size_t end = strlen(path);
         if (end && path[end - 1] == '/') return place_put(dir), -EISDIR; /* no file is called so */
         mutex_lock(&tree);
         if (dots(leaf) || !leaf[0]) *got = place_ref(dir);
-        else *got = walk(dir, leaf, false, nullptr, &err);
+        else *got = walk_on(dir, leaf, false, nullptr, &err);
         if (got->n && TYPE(got->n) == S_IFLNK && !(flags & (O_NOFOLLOW | O_EXCL))) {
             Place was = *got;
             Node *l = was.n;
             size_t len;
             const char *to;
-            if ((*got = walk(dir, leaf, true, nullptr, &err)).n || err != -ENOENT || l->made || links == 8) {
+            if ((*got = walk_on(dir, leaf, true, nullptr, &err)).n || err != -ENOENT || l->made || links == 8) {
                 if (!got->n && links == 8) err = -ELOOP;
                 place_put(was);
                 break;
@@ -1152,6 +1188,14 @@ static long open_new(Proc *p, uint64_t dirfd, char *path /* PATH_MAX */, uint64_
             break;
         }
         Node *n = nullptr;
+        if (dir.n->fuse) {
+            mutex_unlock(&tree);
+            err = fuse_create(dir, leaf, mode & 07777, flags, &n);
+            if (err == -EEXIST && !(flags & O_EXCL)) /* somebody was quicker */
+                mutex_lock(&tree), *got = walk_on(dir, leaf, !(flags & O_NOFOLLOW), nullptr, &err), mutex_unlock(&tree);
+            else if (!err) *got = (Place){mount_ref(dir.m), n}, *new = true;
+            return place_put(dir), err;
+        }
         if (!dir.n->nlink) {
         } else if ((err = can_change(dir)) || (err = node_may(dir.n, 3)) || (err = name_may(dir.n, leaf, S_IFREG))) {
         } else if (!(n = node_in(dir.n, S_IFREG | (mode & 07777), 0)) || !link(dir.n, leaf, n)) {
@@ -1171,7 +1215,7 @@ long core_file(Proc *p, char *path, Place *at)
     long err = open_new(p, (uint64_t)AT_FDCWD, path, O_CREAT | O_NOFOLLOW | O_WRONLY, 0600, at, &new);
     if (err || !at->n) return err ? err : -ENOENT;
     Node *n = at->n;
-    if (TYPE(n) != S_IFREG || n->nlink != 1 || n->made || (!new && (!node_mine(n) || node_may(n, 2)))) err = -EACCES;
+    if (TYPE(n) != S_IFREG || n->nlink != 1 || n->made || n->fuse || (!new && (!node_mine(n) || node_may(n, 2)))) err = -EACCES;
     if (!err && !(err = mount_ro(at->m))) err = node_truncate(n, 0);
     if (err) place_put(*at), *at = nowhere;
     return err;
@@ -1186,7 +1230,7 @@ static long sys_open(Proc *p, uint64_t dirfd, uint64_t upath, uint64_t flags, ui
         Place dir = resolve(p, dirfd, upath, true, nullptr, &err);
         if (!dir.n) return err;
         mutex_lock(&tree);
-        err = TYPE(dir.n) != S_IFDIR ? -ENOTDIR : !dir.n->nlink ? -ENOENT : dir.n->vol && dir.n->vol->fat ? -EOPNOTSUPP : (err = can_change(dir)) ? err : node_may(dir.n, 3);
+        err = TYPE(dir.n) != S_IFDIR ? -ENOTDIR : !dir.n->nlink ? -ENOENT : (dir.n->vol && dir.n->vol->fat) || dir.n->fuse ? -EOPNOTSUPP : (err = can_change(dir)) ? err : node_may(dir.n, 3);
         if (!err && !(n.n = node_in(dir.n, S_IFREG | (mode & 07777), 0))) err = -ENOMEM;
         if (n.n) n.m = mount_ref(dir.m), n.n->linkable = !(flags & O_EXCL);
         mutex_unlock(&tree);
@@ -1289,6 +1333,7 @@ static void been_read(const File *f) /* its time is only another if it would els
     enum { O_NOATIME = 0x40000 };
     Node *n = f->node;
     const uint32_t how = f->mount ? f->mount->flags : 0;
+    if (n->fuse) return; /* (the server's to know) */
     if ((!(how & MOUNT_STRICTATIME) && n->atime > n->mtime && n->atime > n->ctime && wall_ns() - n->atime < 86400000000000ull) || n->made || n->marks & (MARK_NOATIME | MARK_FIXED) || (TYPE(n) == S_IFDIR && (how & MOUNT_NODIRATIME)) || (f->flags & O_NOATIME) || (f->mount && (f->mount->flags & (1 | MOUNT_NOATIME)))) return;
     n->atime = wall_ns();
 }
@@ -1307,6 +1352,7 @@ static long rw(Proc *p, uint64_t fd, uint64_t buf, uint64_t n, bool write, const
         r = f->ops == &dir_ops && !write ? -EISDIR : -EINVAL;
     else if (!f->ops->seek)
         r = at ? -ESPIPE : op(f, buf, n, 0);
+    else if (write && (f->flags & O_APPEND) && f->node && f->node->fuse && (r = fuse_attrs(f->node))) {} /* (where its end is) */
     else if (at)
         r = op(f, buf, n, write && (f->flags & O_APPEND) && f->node ? f->node->size : *at); /* (as on Linux: such a file is only ever added to) */
     else {
@@ -1380,7 +1426,8 @@ static long copy_between(File *in, uint64_t *iat, File *out, uint64_t *oat, uint
     uint64_t from = iat ? *iat : in->off;
     n = MIN(n, 0x7ffff000);
     while (done < n && !err) {
-        long c = node_rw(in->node, (uint64_t)b, MIN(n - done, PAGE << ORDER), from + done, false, false), w;
+        const uint64_t want = MIN(n - done, PAGE << ORDER);
+        long c = in->node->fuse ? fuse_read(in, (uint64_t)b, want, from + done, false) : node_rw(in->node, (uint64_t)b, want, from + done, false, false), w;
         if (c <= 0) {
             err = c;
             break;
@@ -1391,7 +1438,7 @@ static long copy_between(File *in, uint64_t *iat, File *out, uint64_t *oat, uint
             uint64_t some = (uint64_t)c;
             w = within(at, &some);
             if (!w && out->node->seals) w = sealed(out->node, at + some);
-            if (!w) w = node_rw(out->node, (uint64_t)b, some, at, true, false);
+            if (!w) w = out->node->fuse ? fuse_write(out, (uint64_t)b, some, at, false) : node_rw(out->node, (uint64_t)b, some, at, true, false);
             if (!oat && w > 0) out->off = at + (uint64_t)w;
             if (!oat) mutex_unlock(&out->lock);
         } else
@@ -1448,11 +1495,12 @@ static long sys_lseek(Proc *p, uint64_t fd, uint64_t off, uint64_t whence)
     else if (f->ops->seek) {
         mutex_lock(&f->lock);
         if (whence == 3 || whence == 4) { /* SEEK_DATA, SEEK_HOLE */
-            r = f->ops == &reg_ops ? node_seek(f->node, off, whence == 4) : -EINVAL;
+            r = f->ops == &reg_ops && f->node->fuse ? fuse_seek(f, off, whence == 4) : f->ops == &reg_ops ? node_seek(f->node, off, whence == 4) : -EINVAL;
             if (r >= 0) f->off = (uint64_t)r;
             mutex_unlock(&f->lock), file_put(f);
             return r;
         }
+        if (whence == 2 && f->node && f->node->fuse && (r = fuse_attrs(f->node))) return mutex_unlock(&f->lock), file_put(f), r;
         uint64_t base = whence == 0 ? 0 : whence == 1 ? f->off : whence == 2 ? f->ops == &blk_ops ? blk_size(f) : f->ops->size ? f->ops->size(f) : f->node ? f->node->size : ~0ull : ~0ull;
         if (base == ~0ull || (int64_t)(base + off) < 0)
             r = -EINVAL;
@@ -1488,7 +1536,18 @@ static void stat_node(Stat *s, Node *n)
     uint32_t uid, gid;
     node_owner(n, &uid, &gid);
     *s = (Stat){.dev = node_dev(n), .ino = n->ino, .nlink = n->nlink + (TYPE(n) == S_IFDIR), .mode = n->mode, .uid = uid_said(uid), .gid = gid_said(gid), .rdev = n->made || TYPE(n) == S_IFDIR ? 0 : n->rdev, .size = TYPE(n) == S_IFBLK ? 0 : n->size,
-                .blksize = PAGE, .blocks = n->vol ? (n->nmapped + atomic_load(&n->nheld)) * (PAGE / 512) : TYPE(n) == S_IFBLK ? 0 : (n->ro ? UP(n->size, PAGE) / PAGE : TYPE(n) == S_IFREG ? n->nmapped : 0) * (PAGE / 512), .times = {a / 1000000000, a % 1000000000, n->mtime / 1000000000, n->mtime % 1000000000, c / 1000000000, c % 1000000000}};
+                .blksize = PAGE, .blocks = n->fuse ? 0 : n->vol ? (n->nmapped + atomic_load(&n->nheld)) * (PAGE / 512) : TYPE(n) == S_IFBLK ? 0 : (n->ro ? UP(n->size, PAGE) / PAGE : TYPE(n) == S_IFREG ? n->nmapped : 0) * (PAGE / 512), .times = {a / 1000000000, a % 1000000000, n->mtime / 1000000000, n->mtime % 1000000000, c / 1000000000, c % 1000000000}};
+}
+static long stat_said(Stat *s, Node *n) /* the same, and what a server says is asked for if need be */
+{
+    const long r = n->fuse ? fuse_attrs(n) : 0;
+    if (r) return r;
+    stat_node(s, n);
+    if (!n->fuse) return 0;
+    uint64_t ino, nlink, blocks, blksize;
+    fuse_stat(n, &ino, &nlink, &blocks, &blksize);
+    s->ino = ino, s->nlink = (typeof(s->nlink))nlink, s->blocks = blocks, s->blksize = (typeof(s->blksize))blksize, s->times[4] = n->ctime / 1000000000, s->times[5] = n->ctime % 1000000000;
+    return 0;
 }
 char *place_said(Place at, uint64_t *dev, uint64_t *ino)
 {
@@ -1503,8 +1562,9 @@ char *place_said(Place at, uint64_t *dev, uint64_t *ino)
 static long stat_out(uint64_t ust, Node *n, File *f)
 {
     Stat s = {.dev = 2, .ino = (uint64_t)f >> 6, .nlink = 1, .mode = f && sock_is(f) ? S_IFSOCK | 0777 : S_IFIFO | 0600, .blksize = PAGE};
-    if (n) stat_node(&s, n);
-    else if (f && !sock_is(f)) s.mode = 0600; /* (what is of no kind) */
+    const long r = n ? stat_said(&s, n) : 0;
+    if (r) return r;
+    if (!n && f && !sock_is(f)) s.mode = 0600; /* (what is of no kind) */
     return copy_out(ust, &s, sizeof s);
 }
 static long sys_fstat(Proc *p, uint64_t fd, uint64_t ust)
@@ -1555,7 +1615,7 @@ static long sys_statx(Proc *p, uint64_t dirfd, uint64_t upath, uint64_t flags, u
     if (f && !n) s = (Stat){.dev = 2, .ino = (uint64_t)f >> 6, .nlink = 1, .mode = sock_is(f) ? S_IFSOCK | 0777 : 0600};
     if (f) file_put(f);
     if (!n && !f) return err ? err : -EBADF;
-    if (n) stat_node(&s, n);
+    if (n && (err = stat_said(&s, n))) return place_put(at), err;
     if (n && n->vol && TYPE(n) == S_IFREG) x.mask |= 0x2000, x.direct_memory = x.direct_offset = PAGE; /* what O_DIRECT has to be aligned to, to be that */
     if (at.m) x.mask |= 0x1000, x.mount = (uint64_t)at.m->id, x.attributes_mask = 0x2000, x.attributes = n == at.m->root ? 0x2000 : 0; /* the top of what is mounted */
     if (n) x.attributes |= n->marks & (MARK_FIXED | MARK_LONGER | MARK_NODUMP), x.attributes_mask |= MARK_FIXED | MARK_LONGER | MARK_NODUMP; /* (the same bits) */
@@ -1577,7 +1637,7 @@ static long sys_access(Proc *p, uint64_t dirfd, uint64_t upath, uint64_t mode, u
     Place n = (flags & AT_EMPTY_PATH) && is_empty(upath) ? place_of(p, dirfd) : resolve(p, dirfd, upath, !(flags & AT_SYMLINK_NOFOLLOW), nullptr, &err);
     if (n.n) {
         if (n.m) n.m->expires = false;
-        err = (mode & 1) && TYPE(n.n) == S_IFREG && n.m && (n.m->flags & MOUNT_NOEXEC) ? -EACCES : node_may(n.n, (uint32_t)mode);
+        err = (mode & 1) && TYPE(n.n) == S_IFREG && n.m && (n.m->flags & MOUNT_NOEXEC) ? -EACCES : n.n->fuse ? fuse_access(n.n, (uint32_t)mode) : node_may(n.n, (uint32_t)mode);
         if (!err && (mode & 2) && (TYPE(n.n) == S_IFREG || TYPE(n.n) == S_IFDIR)) err = mount_ro(n.m);
         place_put(n);
     }
@@ -1597,6 +1657,7 @@ static long sys_getdents(Proc *p, uint64_t fd, uint64_t ubuf, uint64_t cap)
     Node *dir = f->node;
     long r = !dir || TYPE(dir) != S_IFDIR ? -ENOTDIR : !dir->nlink && dir->parent == nullptr && f->mount && f->mount->sb->root != dir ? -ENOENT : 0;
     uint64_t pos = 0;
+    if (!r && dir->fuse) return r = f->ops == &path_ops ? -EBADF : fuse_list(f, ubuf, cap), file_put(f), r;
     mutex_lock(&f->lock);
     mutex_lock(&tree);
     if (!r && dir->made && !f->off) proc_fresh(dir, nullptr, 0);
@@ -1633,6 +1694,10 @@ static long make_in(Place at /* the references are taken */, const char *leaf, u
 {
     long err;
     Node *n = nullptr, *dir = at.n;
+    if (dir->fuse) {
+        if (!(err = fuse_make(at, leaf, mode, target, existing, rdev, made))) kfree(target);
+        return place_put(at), err;
+    }
     mutex_lock(&tree);
     if (!leaf[0] || dots(leaf) || find(dir, leaf))
         err = -EEXIST;
@@ -1720,6 +1785,7 @@ static long sys_unlink(Proc *p, uint64_t dirfd, uint64_t upath, uint64_t flags)
     Place at = resolve(p, dirfd, upath, true, leaf, &err);
     Node *dir = at.n;
     if (!dir) return err;
+    if (dir->fuse) return err = fuse_remove(at, leaf, flags & AT_REMOVEDIR), place_put(at), err;
     mutex_lock(&tree);
     Ent *e = ent_find(dir, leaf, strlen(leaf));
     Node *n = e ? e->node : nullptr;
@@ -1728,7 +1794,7 @@ static long sys_unlink(Proc *p, uint64_t dirfd, uint64_t upath, uint64_t flags)
         err = rmdir ? -EINVAL : -EISDIR;
     else if (!n)
         err = -ENOENT;
-    else if ((err = may_remove(dir, n))) {
+    else if ((err = fs_may_remove(dir, n))) {
     } else if (rmdir != isdir)
         err = rmdir ? -ENOTDIR : -EISDIR;
     else if (n->made == CG_DIR) {
@@ -1752,6 +1818,7 @@ static long sys_rename(Proc *p, uint64_t odirfd, uint64_t uold, uint64_t ndirfd,
     Place oat = resolve(p, odirfd, uold, true, oleaf, &err), nat = oat.n ? resolve(p, ndirfd, unew, true, nleaf, &err) : nowhere;
     Node *od = oat.n, *nd = nat.n;
     if (!nd) return place_put(oat), err;
+    if (od->fuse || nd->fuse) return err = fuse_rename(oat, oleaf, nat, nleaf, (uint32_t)flags), place_put(oat), place_put(nat), err;
     Ent *e = ent_new(nleaf, strlen(nleaf)), *back = swap ? ent_new(oleaf, strlen(oleaf)) : nullptr;
     mutex_lock(&tree);
     /* A file on a disk that takes another's place is how programs replace one safely, and many forget to sync it first:
@@ -1771,8 +1838,8 @@ static long sys_rename(Proc *p, uint64_t odirfd, uint64_t uold, uint64_t ndirfd,
     Node *n = op ? op->node : nullptr, *over = np ? np->node : nullptr;
     bool ndir = n && TYPE(n) == S_IFDIR, odir = over && TYPE(over) == S_IFDIR;
     err = !e || (swap && !back) ? -ENOMEM : !oleaf[0] || !nleaf[0] || dots(oleaf) || dots(nleaf) ? -EINVAL : !n || !nd->nlink || (swap && !over) ? -ENOENT : 0;
-    if (!err) err = may_remove(od, n);
-    if (!err) err = over ? may_remove(nd, over) : node_may(nd, 3);
+    if (!err) err = fs_may_remove(od, n);
+    if (!err) err = over ? fs_may_remove(nd, over) : node_may(nd, 3);
     if (!err && ndir && od != nd) err = node_may(n, 2); /* its ".." is another */
     if (!err) err = oat.m != nat.m ? -EXDEV : can_change(nat);
     if (!err && !np) err = name_may(nd, nleaf, S_IFREG);
@@ -1931,7 +1998,7 @@ static long node_ioctl(File *f, uint32_t what, uint64_t arg) /* of any file or d
     uint32_t flags;
     struct { uint32_t flags, unit, count, project, more, zero[2]; } x = {};
     const bool disk = n && n->vol && !n->vol->fat && (TYPE(n) == S_IFREG || TYPE(n) == S_IFDIR);
-    const bool plain = n && !n->made && (TYPE(n) == S_IFREG || TYPE(n) == S_IFDIR) && !(n->vol && n->vol->fat) && f->ops != &path_ops;
+    const bool plain = n && !n->made && !n->fuse && (TYPE(n) == S_IFREG || TYPE(n) == S_IFDIR) && !(n->vol && n->vol->fat) && f->ops != &path_ops;
     if (plain) switch (what) {
     case 0x80086601: return flags = n->marks | always, copy_out(arg, &flags, 4) ? -EFAULT : 0; /* FS_IOC_GETFLAGS */
     case 0x40086602: /* FS_IOC_SETFLAGS */
@@ -1969,6 +2036,7 @@ static long sys_fallocate(Proc *p, uint64_t fd, uint64_t mode, uint64_t off, uin
     uint64_t end = off + len, grown;
     long r = !(f->flags & O_ACCMODE) || f->ops == &path_ops ? -EBADF : !n ? -ESPIPE : TYPE(n) == S_IFIFO ? -ESPIPE : TYPE(n) == S_IFDIR ? -EISDIR : f->ops != &reg_ops || n->made ? -ENODEV : end > FILE_MAX ? -EFBIG : 0;
     const bool over = mode & (PUNCH | ZERO);
+    if (!r && n->fuse) return r = !(mode & KEEP) && end > n->size && (r = within(end, &(uint64_t){1})) ? r : fuse_allocate(f, (uint32_t)mode, off, len), file_put(f), r;
     if (!r && n->vol && n->vol->fat) r = over ? -EOPNOTSUPP : end > 0xffffffff ? -EFBIG : (off = MIN(off, n->size), 0); /* (no holes) */
     if (!r && (n->marks & MARK_FIXED || (n->marks & MARK_LONGER && over))) r = -EPERM;
     if (!r && n->swapped) r = -ETXTBSY;
@@ -2119,6 +2187,10 @@ static long sys_attr(Proc *p, uint64_t fd, uint64_t dirfd, uint64_t upath, bool 
     if (f) file_put(f);
     if (!n) return err ? err : f && !upath ? 0 /* a socket */ : -EBADF;
     if ((err = mount_ro(at.m))) {}
+    else if (n->fuse) {
+        if (!(err = fuse_change(n, mode, own, t))) inotify_did(n, IN_ATTRIB);
+        return place_put(at), err;
+    }
     else if (n->marks & MARK_FIXED || (n->marks & MARK_LONGER && (mode || own || !t || t[1] != 0x3fffffff || t[3] != 0x3fffffff))) err = -EPERM;
     else if (mode) err = TYPE(n) == S_IFLNK ? -EOPNOTSUPP /* a link has none of its own */ : (n->made && !(n->made >= CG_DIR && n->made <= CG_KILL)) || !node_mine(n) ? -EPERM : 0;
     else if (t && !node_mine(n)) err = t[1] != 0x3fffffff || t[3] != 0x3fffffff ? -EPERM : node_may(n, 2);
@@ -2157,6 +2229,11 @@ static long sys_statfs(Place at /* n: null, or the references are taken */, uint
     Vol *v = at.n ? at.n->vol : nullptr;
     uint64_t size, how = 0x20 | (at.m ? (at.m->flags & 15) | (at.m->sb->ro ? 1 : 0) | (at.m->flags & (MOUNT_NOATIME | MOUNT_NODIRATIME)) | (at.m->flags & (MOUNT_NOATIME | MOUNT_STRICTATIME) ? 0 : 0x1000) | (at.m->flags & MOUNT_NOLINKS ? 0x2000 : 0) : 0), left = pmm_free_bytes() / PAGE;
     uint32_t magic = mount_magic(at.m, &size);
+    if (at.n && at.n->fuse) {
+        uint64_t s[15] = {[10] = how};
+        const long r = fuse_statfs(at.n, s);
+        return place_put(at), r ? r : copy_out(ubuf, s, 120);
+    }
     const uint64_t used = at.m && at.m->sb->room ? (uint64_t)atomic_load(&at.m->sb->room->used) : 0;
     place_put(at);
     if (v) {
@@ -2183,7 +2260,7 @@ static long sys_xattr(Proc *p, uint64_t nr, const uint64_t a[6])
     if (!err && change && n->vol && atomic_load(&n->vol->failed)) err = -EIO;
     if (!err && kind != 2 && n->vol && n->vol->fat) err = -EOPNOTSUPP;
     if (!err && change && n->marks & (MARK_FIXED | MARK_LONGER)) err = -EPERM;
-    if (!err) err = kind == 0 ? attr_set(n, a[1], a[2], a[3], a[4]) : kind == 1 ? attr_read(n, a[1], a[2], a[3]) : kind == 2 ? attr_list(n, a[1], a[2]) : attr_remove(n, a[1]);
+    if (!err) err = n->fuse ? fuse_xattr(n, (int)kind, a) : kind == 0 ? attr_set(n, a[1], a[2], a[3], a[4]) : kind == 1 ? attr_read(n, a[1], a[2], a[3]) : kind == 2 ? attr_list(n, a[1], a[2]) : attr_remove(n, a[1]);
     if (!err && change) inotify_did(n, IN_ATTRIB);
     place_put(at);
     return err;
@@ -2534,7 +2611,7 @@ bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
     case 33: *r = sys_dup(p, a[0], a[1], 0, false); break;
     case 72: *r = sys_fcntl(p, a[0], a[1], a[2]); break;
     case 74: case 75: /* fsync, fdatasync */
-        *r = (f = fd_get(p, a[0])) ? (f->ops == &path_ops ? -EBADF : f->node && TYPE(f->node) != S_IFIFO && TYPE(f->node) != S_IFCHR ? node_sync(f->node) : -EINVAL) : -EBADF;
+        *r = (f = fd_get(p, a[0])) ? (f->ops == &path_ops ? -EBADF : f->node && TYPE(f->node) != S_IFIFO && TYPE(f->node) != S_IFCHR ? (f->node->fuse ? fuse_sync(f, nr == 75) : node_sync(f->node)) : -EINVAL) : -EBADF;
         if (f) file_put(f);
         break;
     case 162: fs_sync(), *r = 0; break; /* sync */
@@ -2779,7 +2856,7 @@ void fs_init(void)
     cgroup_init();
     for (unsigned i = 0; i < countof(devs); i++)
         if (!apart(devs[i].rdev)) make(dev, devs[i].name, S_IFCHR | (devs[i].ops == &kmsg_ops ? 0644 : devs[i].ops == &loop_ops ? 0660 : 0666))->rdev = devs[i].rdev;
-    make(make(dev, "mapper", S_IFDIR | 0755), "control", S_IFCHR | 0600)->rdev = DM_RDEV, make(make(dev, "net", S_IFDIR | 0755), "tun", S_IFCHR | 0666)->rdev = TUN_RDEV;
+    make(make(dev, "mapper", S_IFDIR | 0755), "control", S_IFCHR | 0600)->rdev = DM_RDEV, make(make(dev, "net", S_IFDIR | 0755), "tun", S_IFCHR | 0666)->rdev = TUN_RDEV, make(dev, "fuse", S_IFCHR | 0666)->rdev = FUSE_RDEV;
     if (render_there()) make(make(dev, "dri", S_IFDIR | 0755), "renderD128", S_IFCHR | 0666)->rdev = RENDER_RDEV;
     dev_each(screen_node);
     if (blks) parts_find();

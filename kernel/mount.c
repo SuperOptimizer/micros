@@ -57,19 +57,22 @@ static Super *super_of(const char *type)
         if (!strcmp(only[i]->type, type)) return only[i];
     return nullptr;
 }
-static void clear(Node *dir) /* (tree) a file system in memory that nobody has any more */
+void tree_clear(Node *dir) /* (tree) a file system in memory that nobody has any more */
 {
     for (Ent *e; (e = dir->ents);) {
-        if (TYPE(e->node) == S_IFDIR) clear(e->node);
+        if (TYPE(e->node) == S_IFDIR) tree_clear(e->node);
         ent_remove(dir, e);
     }
 }
 static void super_free(Super *s)
 {
     mutex_lock(&tree);
-    clear(s->root), s->root->nlink = 0;
+    if (s->fuse) fuse_leave(s->fuse);
+    tree_clear(s->root), s->root->nlink = 0;
     mutex_unlock(&tree);
-    node_put(s->root), room_back(s->room, 1), kfree(s->opts), ns_put(s->user ? &s->user->ns : nullptr), kfree(s);
+    node_put(s->root);
+    if (s->fuse) fuse_unmount(s->fuse);
+    room_back(s->room, 1), kfree(s->opts), ns_put(s->user ? &s->user->ns : nullptr), kfree(s);
 }
 
 void super_let(Super *s) /* it is his no more; who has mounted it may have it still */
@@ -639,7 +642,7 @@ long mount_take(Place from, Place to, bool deep) /* a copy of it, into a view of
     mutex_unlock(&tree);
     return r;
 }
-bool mount_knows(const char *type) { return !strcmp(type, "tmpfs") || !strcmp(type, "ramfs") || mount_volume(type) || super_of(type); }
+bool mount_knows(const char *type) { return fuse_type(type) || !strcmp(type, "tmpfs") || !strcmp(type, "ramfs") || mount_volume(type) || super_of(type); }
 bool mount_hint(const char *name)
 {
     static const char *const any[] = {"sync", "async", "dirsync", "lazytime", "nolazytime", "mand", "nomand"};
@@ -666,6 +669,7 @@ long mount_again(const Blk *b, Place to)
 bool mount_option(const char *type, const char *name)
 {
     static const char *const mine[] = {"size", "mode", "uid", "gid", "nr_inodes", "nr_blocks", "huge", "inode64", "inode32", "mpol", "noswap", "ptmxmode", "newinstance", "hidepid", "subset", "nsdelegate", "memory_recursiveprot", "favordynmods", "memory_localevents"};
+    if (fuse_type(type)) return true; /* (what is wanting is seen when it is mounted) */
     for (unsigned i = 0; i < countof(mine); i++)
         if (!strcmp(mine[i], name)) return !mount_volume(type);
     return mount_volume(type); /* (ext4 has many, which change nothing here) */
@@ -678,6 +682,12 @@ long mount_do(Proc *p, const char *source, Place from, Place to, const char *typ
     uint32_t change = flags & (MS_SHARED | MS_PRIVATE | MS_SLAVE | MS_UNBINDABLE);
     if (flags & ~(uint32_t)(ANY | MS_REMOUNT | MS_BIND | MS_MOVE | MS_REC | change)) return -EINVAL;
     if (change & (change - 1)) return -EINVAL;
+    const bool fuse = !(flags & (MS_REMOUNT | MS_BIND | MS_MOVE | change)) && fuse_type(type);
+    const char *called = type;
+    char *said = nullptr;
+    Super *never = nullptr;
+    Node *served = fuse ? fuse_mount(type, opts ? opts : "", &called, &said, &r) : nullptr;
+    if (r) return r;
     mutex_lock(&tree);
     to = mount_down(to);
     if (!to.m || !to.m->ns || (to.m->ns != p->ns && !to.m->ns->loose)) r = -EINVAL;
@@ -699,13 +709,15 @@ long mount_do(Proc *p, const char *source, Place from, Place to, const char *typ
     else {
         bool memory = !strcmp(type, "tmpfs") || !strcmp(type, "ramfs"), proc = !strcmp(type, "proc") && p->pids != &pids0, pts = !strcmp(type, "devpts");
         UserNs *u = p->cred.user;
-        Node *root = memory ? node_new(S_IFDIR | 01777, nullptr) : proc && can_in(p->pids->ns.user, CAP_SYS_ADMIN) ? proc_make() :
+        Node *root = fuse ? served : memory ? node_new(S_IFDIR | 01777, nullptr) : proc && can_in(p->pids->ns.user, CAP_SYS_ADMIN) ? proc_make() :
                      pts ? pts_make(id_in(u, 1, option(opts, "gid", 10, ~0u)), option(opts, "mode", 8, 0600), option(opts, "ptmxmode", 8, 0)) : nullptr;
         Node *part = nullptr;
-        memory |= proc | pts; /* one of its own each time */
-        Super *s = memory ? root ? super_new(proc ? "proc" : pts ? "devpts" : *type == 't' ? "tmpfs" : "ramfs", root, *source ? source : type, nullptr) : nullptr : super_of(type);
+        memory |= proc | pts | fuse; /* one of its own each time */
+        Super *s = memory ? root ? super_new(fuse ? called : proc ? "proc" : pts ? "devpts" : *type == 't' ? "tmpfs" : "ramfs", root, *source ? source : type, nullptr) : nullptr : super_of(type);
         if (memory && s && u != &user0) s->user = (UserNs *)ns_ref(&u->ns);
-        if (memory && !proc && !pts && s) options(s, opts ? opts : "", true);
+        if (fuse && s) s->fuse = fuse_of(served), s->opts = said, said = nullptr;
+        if (fuse) served = nullptr; /* (s has it) */
+        if (memory && !proc && !pts && !fuse && s) options(s, opts ? opts : "", true);
         if (s && !strcmp(s->type, "cgroup2")) part = cgroup_dir(nses()->cg->root);
         if (s && !strcmp(s->type, "cgroup2") && !part) r = -ENOENT; /* (it has been removed) */
         else if (!s) r = proc && !root && !can_in(p->pids->ns.user, CAP_SYS_ADMIN) ? -EPERM : memory ? -ENOMEM : -ENODEV;
@@ -715,10 +727,17 @@ long mount_do(Proc *p, const char *source, Place from, Place to, const char *typ
             if (memory) s->ro = flags & MS_RDONLY;
             Mount *m = mount_new(s, part ? part : s->root, flags & KEPT & ~(memory ? MS_RDONLY : 0u), to.m->ns);
             r = m ? attach(m, to) : -ENOMEM;
-            if (!m && memory) kfree(s->opts), node_put(s->root), room_back(s->room, 1), ns_put(s->user ? &s->user->ns : nullptr), kfree(s);
+            if ((!m || r) && fuse) never = s;
+            else if (!m && memory) kfree(s->opts), node_put(s->root), room_back(s->room, 1), ns_put(s->user ? &s->user->ns : nullptr), kfree(s);
         }
     }
     mutex_unlock(&tree);
+    if (never) super_free(never);
+    else if (served) { /* it did not get that far */
+        void *c = fuse_of(served);
+        node_put(served), fuse_unmount(c);
+    }
+    kfree(said);
     return r;
 }
 long mount_attrs(Place at, uint32_t set, uint32_t clear, uint32_t how, bool deep) /* mount_setattr: MS_ flags; all of it or none */
@@ -873,6 +892,7 @@ uint32_t mount_magic(const Mount *m, uint64_t *size)
         uint32_t magic;
     } known[] = {{"proc", 0x9fa0}, {"sysfs", 0x62656572}, {"devpts", 0x1cd1}, {"cgroup2", 0x63677270}, {"ramfs", 0x858458f6}, {"nsfs", 0x6e736673}, {"mqueue", 0x19800202}};
     *size = m ? m->sb->size : 0;
+    if (m && m->sb->fuse) return 0x65735546;
     for (unsigned i = 0; m && i < countof(known); i++)
         if (!strcmp(m->sb->type, known[i].type)) return known[i].magic;
     return 0x01021994; /* tmpfs, and devtmpfs is one */

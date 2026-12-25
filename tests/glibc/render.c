@@ -23,6 +23,12 @@ int main(void) { return 0; } /* (there is no such device, and mcc's library and 
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#if __STDC_VERSION__ < 202311 /* older compilers and headers */
+#define nullptr NULL
+#endif
+#ifndef PANFROST_JD_REQ_CYCLE_COUNT
+#define PANFROST_JD_REQ_CYCLE_COUNT 2
+#endif
 
 static int bad;
 static int dry;

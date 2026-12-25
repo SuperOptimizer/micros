@@ -90,6 +90,10 @@ long node_asked(const Node *n, uint32_t want)
     Thread *t = this_thread();
     uint32_t mode = n->mode, uid, gid;
     if (!t->proc) return 0;
+    if (n->fuse) {
+        const long r = fuse_may(n, want);
+        if (r <= 0) return r;
+    }
     bool dir = TYPE(n) == S_IFDIR;
     uint64_t c = caps(t);
     if (t->proc->cred.user != &user0 && (c & (CAP(CAP_DAC_OVERRIDE) | CAP(CAP_DAC_READ_SEARCH))) && !can_over(n, c & CAP(CAP_DAC_OVERRIDE) ? CAP_DAC_OVERRIDE : CAP_DAC_READ_SEARCH)) c &= CAP(CAP_NET_ADMIN);
@@ -98,7 +102,7 @@ long node_asked(const Node *n, uint32_t want)
     if ((c & CAP(CAP_DAC_READ_SEARCH)) && (dir ? !(want & 2) : want == 4)) return 0;
     if ((n->made == PID_FDS || n->made == PID_FDINFOS) && n->pid == t->proc->pid) return 0; /* one's own, whoever one has become */
     node_owner(n, &uid, &gid);
-    if (n->listed && my_uid() != uid) return acl_may(n, gid, want);
+    if (n->listed && !n->fuse && my_uid() != uid) return acl_may(n, gid, want);
     mode >>= my_uid() == uid ? 6 : in_group(gid) ? 3 : 0;
     return (mode & want) == want ? 0 : -EACCES;
 }

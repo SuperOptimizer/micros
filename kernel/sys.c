@@ -140,7 +140,8 @@ long file_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64_t fla
             return -ENODEV;
         }
     }
-    long r = 0;
+    long r = file ? file_kept(file, (flags & SHARED) && (prot & 2)) : 0;
+    if (r) return file_put(file), r;
     uint64_t common = (flags & (ANON | SHARED)) == (ANON | SHARED) ? PTE_COMMON : 0;
     bool mem = !dm && !shares && (file || common || (prot & 7));
     mutex_lock(&s->lock);
@@ -182,7 +183,7 @@ long file_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64_t fla
     else if (lib) give_back(s, addr, len);
     if (!r && (flags & (LOCKED | POPULATE)) && lib) uvm_populate(s->root, addr, len);
     if (!r && mem) {
-        if ((file ? uvm_alloc(s->root, addr, len, prot_flags(prot | 3)) : memory(s, addr, len, prot_flags(prot) | common)) || (file && file->ops->read(file, addr, len, off) < 0)) {
+        if ((file ? uvm_alloc(s->root, addr, len, prot_flags(prot | 3)) : memory(s, addr, len, prot_flags(prot) | common)) || (file && file_copied(file, addr, len, off) < 0)) {
             give_back(s, addr, len);
             forget(s, addr, addr + len); /* if even that fails, the range stays reserved and empty */
             r = -ENOMEM;

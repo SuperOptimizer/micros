@@ -83,6 +83,7 @@ struct Node {
     bool scribbled;          /* somebody could once: there may be anything in its last page after its end */
     uint32_t dirty, ndirty;  /* cache.c: its pages that the disk does not have yet */
     struct Lease *leases;
+    struct Fuse *fuse;       /* fuse.c: a program is the server of what it is on; or null */
     _Atomic uint32_t readers; /* open files that do not */
     _Atomic uint32_t writers; /* open files that may write to it: it is not to be run meanwhile */
     _Atomic uint32_t nheld;  /* ... and those of them that have no place there yet */
@@ -178,6 +179,29 @@ char *file_path(File *f, char *end, long *err); /* the same, of what is open */
 bool node_plain(File *f); /* a file that has its contents in memory or on a volume */
 char *place_path(Place at, Place root, char *end, long *err); /* (tree) where it is, written so that it ends at `end`, in the PATH_MAX - 1 bytes before it ("" for the root): its start, or null and why */
 
+/* fuse.c. (tree) says that it is held; else it may not be */
+enum { WANTED = 600 /* negated, and only among ourselves: it has to be asked for first */ };
+extern const FileOps fuse_ops;
+void fuse_node_gone(Node *n);
+long fuse_fresh(Node *dir, const char *name, size_t len) /* (tree) */, fuse_ask(void);
+long fuse_attrs(Node *n), fuse_may(const Node *n, uint32_t want), fuse_access(Node *n, uint32_t want);
+void fuse_stat(const Node *n, uint64_t *ino, uint64_t *nlink, uint64_t *blocks, uint64_t *blksize);
+long fuse_statfs(Node *n, uint64_t v[15]);
+long fuse_make(Place at, const char *name, uint32_t mode, const char *target, Node *existing, uint64_t rdev, Node **made /* or null: with a reference */);
+long fuse_create(Place at, const char *name, uint32_t mode, uint64_t flags, Node **made);
+long fuse_remove(Place at, const char *name, bool isdir), fuse_rename(Place from, const char *old, Place to, const char *name, uint32_t flags);
+long fuse_change(Node *n, const uint32_t *mode, const uint32_t *own, const uint64_t t[4]), fuse_truncate(Node *n, uint64_t size), fuse_xattr(Node *n, int kind, const uint64_t a[6]);
+long fuse_open(File *f), fuse_flush(File *f), fuse_sync(File *f, bool data), fuse_seek(File *f, uint64_t off, bool hole), fuse_allocate(File *f, uint32_t mode, uint64_t off, uint64_t len), fuse_list(File *f, uint64_t ubuf, uint64_t cap);
+void fuse_close(File *f);
+long fuse_read(File *f, uint64_t buf, uint64_t len, uint64_t off, bool user), fuse_write(File *f, uint64_t buf, uint64_t len, uint64_t off, bool user);
+long fuse_fill(Node *n, File *f);
+bool fuse_type(const char *type);
+Node *fuse_mount(const char *type, const char *opts, const char **called, char **said, long *err);
+void *fuse_of(const Node *root);
+void fuse_leave(void *conn) /* (tree) */, fuse_unmount(void *conn);
+long fs_may_remove(Node *dir, Node *n); /* (tree) fs.c: that name, from there */
+void tree_clear(Node *dir); /* (tree) mount.c */
+
 /* mount.c */
 typedef struct Room { /* a tmpfs's size= */
     atomic_long used;       /* pages, and one more for the file system itself */
@@ -195,6 +219,7 @@ typedef struct Super { /* a file system */
     UserNs *user;  /* or null, for the first: who mounted it */
     uint64_t size; /* what it was told to hold at most, */
     Room *room;    /* and sees to, or null */
+    void *fuse;    /* fuse.c's, or null */
 } Super;
 struct Mount {
     atomic_int refs; /* the view it is in, what is mounted in it, open files, working directories */
@@ -372,7 +397,7 @@ const char *dm_name(const Blk *b, char *to, size_t cap);
 /* loop.c */
 extern const FileOps loop_ops, tun_ops; /* and tun.c */
 void loop_start(void);
-enum { DM_RDEV = DEV(10, 236), LOOP_RDEV = DEV(10, 237), TUN_RDEV = DEV(10, 200) };
+enum { FUSE_RDEV = DEV(10, 229), DM_RDEV = DEV(10, 236), LOOP_RDEV = DEV(10, 237), TUN_RDEV = DEV(10, 200) };
 
 /* arm64/render.c: a GPU for programs */
 enum { RENDER_RDEV = DEV(226, 128) };

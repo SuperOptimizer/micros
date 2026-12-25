@@ -467,6 +467,10 @@ struct Thread {
     int still;         /* it has a file locked: a fault may not wait for one (share.c) */
     bool as_real;      /* access: what the real user may is asked for */
     bool no_links; /* the program that it starts is not to be named by a link (execveat) */
+    struct Node *fuse_dir, *fuse_new; /* fuse.c: where a walk has to know a name first, which is; when it began. And a file that it has just made, which is open already: */
+    char *fuse_name;
+    uint64_t fuse_since, fuse_fh;
+    uint32_t fuse_how;
     uint32_t walk_how; /* openat2: what the way to the file may not be (fs.c, walk) */
     /* ptrace (trace.c; procs) */
     struct Trace *trace; /* what it is traced with */
@@ -1047,6 +1051,7 @@ bool file_zeroes(File *f); /* /dev/zero */
 bool file_only_place(File *f); /* it was opened with O_PATH */
 bool file_sealed(File *f); /* against being written to */
 bool node_shares(File *f, bool write); /* does mmap with MAP_SHARED give the file itself? */
+long file_kept(File *f, bool write), file_copied(File *f, uint64_t buf, uint64_t n, uint64_t off); /* one that is to be mapped: what a program is the server of is fetched, or cannot be; and then its contents, into the running program */
 struct Node *node_private(File *f); /* the file whose contents mmap may share out copies of (library.c), or null */
 long node_map(File *f, uint64_t root, uint64_t va, uint64_t len, uint64_t off, uint64_t flags); /* then: so */
 File *file_new(const FileOps *ops, uint32_t flags, Node *n); /* an open file that is not of the tree, with one reference */
