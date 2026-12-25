@@ -782,6 +782,8 @@ long mount_undo(Proc *p, Place at /* the reference is taken */, uint64_t flags) 
     Mount *m = top.m;
     node_put(top.n);
     if (!m || top.n != m->root || !m->ns || m->ns != p->ns || !m->parent || m->stays) r = -EINVAL;
+    else if ((flags & FORCE) && m->sb->fuse) fuse_cut(m->sb->fuse);
+    if (r) {}
     else if ((flags & EXPIRE) && busy(m)) r = -EBUSY;
     else if ((flags & EXPIRE) && !m->expires) m->expires = true, r = -EAGAIN; /* it goes if nobody has been there when it is asked for again */
     else if (!(flags & DETACH) && m->sb->vol && m->sb->mounts == 1) {

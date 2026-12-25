@@ -447,7 +447,16 @@ int main(int argc, char **argv)
         if (secs) break;
         int st;
         const pid_t q = begin(9); /* one that is unmounted: its server finds out */
-        CHECK(q > 0 && makes("a", "b") && !umount(at) && waitpid(q, &st, 0) == q && !st && !rmdir(at));
+        CHECK(q > 0 && makes("a", "b"));
+        pid_t w = fork(); /* somebody waits for it, for ever, until it is cut off */
+        if (!w) {
+            char b[9];
+            _exit(read(open(in("never"), O_RDONLY), b, 9) == -1 && (errno == ECONNABORTED || errno == ENOTCONN) ? 0 : 1);
+        }
+        for (int i = 0; i < 200 && counts(3) < 1; i++) usleep(10000);
+        CHECK((!umount2(at, 1 /* MNT_FORCE */) || errno == EBUSY) && waitpid(w, &st, 0) == w && !st);
+        umount(at);
+        CHECK(waitpid(q, &st, 0) == q && !st && !rmdir(at));
     }
     if (!failed) printf("served: ok\n");
     return failed != 0;

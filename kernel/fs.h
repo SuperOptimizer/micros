@@ -198,7 +198,7 @@ long fuse_fill(Node *n, File *f);
 bool fuse_type(const char *type);
 Node *fuse_mount(const char *type, const char *opts, const char **called, char **said, long *err);
 void *fuse_of(const Node *root);
-void fuse_leave(void *conn) /* (tree) */, fuse_unmount(void *conn);
+void fuse_cut(void *conn), fuse_leave(void *conn) /* (tree) */, fuse_unmount(void *conn);
 long fs_may_remove(Node *dir, Node *n); /* (tree) fs.c: that name, from there */
 void tree_clear(Node *dir); /* (tree) mount.c */
 

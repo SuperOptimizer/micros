@@ -862,6 +862,7 @@ long fuse_flush(File *f) /* one of its numbers is closed */
     Conn *c = f->node->fuse->c;
     if (!o || o->dir || cannot(c, FLUSH)) return 0;
     const struct { uint64_t fh, pad, owner; } in = {o->fh, 0, whose()};
+    if (atomic_load(&this_thread()->attention) & ATT_KILL) return say_only(c, FLUSH, f->node->fuse->id, &in, sizeof in), 0; /* who is killed does not wait, but the server is told */
     const long r = ask1(c, FLUSH, f->node->fuse->id, &in, sizeof in, nullptr, 0, 0);
     changed(f->node);
     return r == -ENOSYS || r == -ERESTART ? 0 : MIN(r, 0);
@@ -1142,6 +1143,7 @@ Node *fuse_mount(const char *type, const char *opts, const char **called, char *
     return *called = c->type, *said = t, *err = 0, n; /* (our reference to it is the mount's: fuse_unmount) */
 }
 void *fuse_of(const Node *root) { return root->fuse->c; }
+void fuse_cut(void *conn) { end(conn); } /* umount -f: whoever waits for the server waits no longer */
 void fuse_leave(void *conn) { ((Conn *)conn)->root = nullptr; } /* (tree) what is in it goes */
 void fuse_unmount(void *conn) /* what was in it has gone */
 {
