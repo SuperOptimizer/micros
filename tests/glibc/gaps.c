@@ -129,6 +129,38 @@ static void holes(const char *where) /* FALLOC_FL_PUNCH_HOLE, MADV_REMOVE, FIEMA
     CHECK(!ftruncate(f, 5) && pwrite(f, "short", 5, 0) == 5 && !syscall(285, (long)f, 3L, 2L, 9000L) && pread(f, c, 99, 0) == 5 && !memcmp(c, "sh\0\0", 5));
     CHECK(!close(f) && !unlink(name));
 }
+static void marked(const char *where) /* chattr: +i, +a */
+{
+    char name[300], other[310];
+    struct { unsigned flags, unit, count, project, more, zero[2]; } x;
+    int f, v = 0, none;
+    snprintf(name, sizeof name, "%s/gaps%d-marked", where, me), snprintf(other, sizeof other, "%s2", name);
+    CHECK((f = open(name, O_RDWR | O_CREAT | O_TRUNC, 0600)) >= 0 && write(f, "first", 5) == 5);
+    if (ioctl(f, 0x80086601, &v)) return CHECK(errno == ENOTTY || errno == EOPNOTSUPP), close(f), (void)unlink(name);
+    none = v & ~0xf0, v = none | 0x20;
+    if (ioctl(f, 0x40086602, &v)) return CHECK(errno == EPERM || errno == EOPNOTSUPP), close(f), (void)unlink(name); /* (not every file system has it) */
+    FAILS(open(name, O_WRONLY), EPERM);
+    FAILS(open(name, O_WRONLY | O_APPEND | O_TRUNC), EPERM);
+    FAILS(ftruncate(f, 0), EPERM);
+    FAILS(unlink(name), EPERM);
+    FAILS(rename(name, other), EPERM);
+    FAILS(link(name, other), EPERM);
+    FAILS(chmod(name, 0644), EPERM);
+    int a = open(name, O_WRONLY | O_APPEND);
+    CHECK(a >= 0 && write(a, " more", 5) == 5 && lseek(a, 0, SEEK_END) == 10);
+    FAILS(fcntl(a, F_SETFL, 0), EPERM);
+    v = none | 0x10;
+    CHECK(!close(a) && !ioctl(f, 0x40086602, &v) && (v = 0, !ioctl(f, 0x80086601, &v)) && v == (none | 0x10) && !ioctl(f, 0x801c581f, &x) && x.flags & 8);
+    FAILS(open(name, O_WRONLY | O_APPEND), EPERM);
+    FAILS(unlink(name), EPERM);
+    FAILS(utimensat(AT_FDCWD, name, NULL, 0), EPERM);
+    CHECK((a = open(name, O_RDONLY)) >= 0 && !close(a));
+    CHECK(!ioctl(f, 0x40086602, &none) && !close(f) && !unlink(name));
+    CHECK(!mkdir(name, 0700) && (f = open(name, O_RDONLY)) >= 0 && !ioctl(f, 0x80086601, &none) && (none &= ~0xf0, v = none | 0x10, !ioctl(f, 0x40086602, &v)));
+    FAILS(openat(f, "in", O_WRONLY | O_CREAT, 0600), EPERM);
+    FAILS(rmdir(name), EPERM);
+    CHECK(!ioctl(f, 0x40086602, &none) && !close(f) && !rmdir(name));
+}
 static void unnamed(void) /* a file without a name, on a file system of its own, gets one */
 {
     char name[300], to[600];
@@ -322,8 +354,8 @@ int main(int argc, char **argv)
     if (f) (void)!fgets(line, sizeof line, f), fclose(f);
     me = (int)getpid(), alarm(60), signal(SIGPIPE, SIG_IGN);
     cores(strstr(line, "micros") != NULL), leases(), told(), aio(), socks(), busy(), grows(), peak(), holes(dir), little();
-    if (!access("/test", W_OK) && getpid() != 1) holes("/test"); /* a volume, where there is one */
-    if (!getuid()) rights(), ring(), unnamed();
+    if (!access("/test", W_OK) && getpid() != 1) holes("/test"), marked("/test"); /* a volume, where there is one */
+    if (!getuid()) rights(), ring(), unnamed(), marked(dir);
     if (!failed) printf("gaps: ok\n");
     return failed != 0;
 }

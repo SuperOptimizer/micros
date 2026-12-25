@@ -535,7 +535,7 @@ bool proc_info(int pid, int tid, const PidNs *ns, ProcInfo *i)
     bool ok = p;
     if (p) {
         const int l = called(p, ns) ? ns->level : 0, *nr = p->nr;
-        *i = (ProcInfo){.pid = pid, .tid = tid ? tid : p->nr[l], .num = p->nr[l], .ppid = p->parent ? called(p->parent, ns) : 0, .pgid = p->gr[l], .sid = p->se[l], .adj = p->adj, .loginuid = p->loginuid, .umask = p->umask, .state = 'Z', .born = p->born,
+        *i = (ProcInfo){.pid = pid, .tid = tid ? tid : p->nr[l], .num = p->nr[l], .ppid = p->parent ? called(p->parent, ns) : 0, .pgid = p->gr[l], .sid = p->se[l], .adj = p->adj, .loginuid = p->loginuid, .corebits = p->corebits, .umask = p->umask, .state = 'Z', .born = p->born,
                         .kids = {p->kids[0], p->kids[1]}, };
         spin_acquire(&p->sig);
         tty_info(p, &i->tty, &i->fg);
@@ -1375,7 +1375,7 @@ Proc *proc_spawn(const char *path, const char *const argv[], int cpu)
         return nullptr;
     }
     t->tid = p->pid, t->slack = t->slack0 = 50000, memcpy(t->nr, p->nr, sizeof t->nr), p->threads = t, p->nthreads = 1;
-    cgroup_join(p, nullptr), cgroup_tasks(p->cg, 1, true), p->loginuid = ~0u;
+    cgroup_join(p, nullptr), cgroup_tasks(p->cg, 1, true), p->loginuid = ~0u, p->corebits = 0x33;
     tty_console(p); /* what the kernel starts has the console */
     uint64_t f = spin_lock(&procs);
     list(p);
@@ -1435,7 +1435,7 @@ long proc_clone(Frame *f, const Clone *a)
         numbered(n->nr, p->pids);
     } else {
         if (!(c = kzalloc(sizeof *c))) return -ENOMEM;
-        c->born = now_ns(), c->adj = p->adj, c->loginuid = p->loginuid, memcpy(c->lim, p->lim, sizeof c->lim);
+        c->born = now_ns(), c->adj = p->adj, c->loginuid = p->loginuid, c->corebits = p->corebits, memcpy(c->lim, p->lim, sizeof c->lim);
         c->pgid = p->pgid, c->sid = p->sid, c->umask = p->umask, c->persona = p->persona;
         for (int i = 0; i <= p->pids->level; i++) c->gr[i] = p->gr[i], c->se[i] = p->se[i];
         memcpy(c->name, p->name, sizeof c->name), c->cred = cred_of(p);

@@ -1031,6 +1031,7 @@ static bool apply(Ext4 *x, const MfsRec *r)
         return take(x, r->u.map.disk, r->u.map.count, true) &&
                (piece(n, (Piece4){r->u.map.at, r->u.map.disk, r->u.map.count, false}, piece_after(n, r->u.map.at)) || fail(x, "no memory"));
     case MFS_CUT: return n->is == ABSENT || (pieces(x, n) && cut(x, n, r->u.cut.at, ~0ull, false, false));
+    case MFS_MARKS: return n->raw->flags = (n->raw->flags & ~(uint32_t)MARKS) | r->arg, true;
     case MFS_PUNCH: return n->is == ABSENT || (pieces(x, n) && cut(x, n, r->u.punch.at, r->u.punch.at + r->u.punch.count, false, false));
     case MFS_TARGET: return n->is == ABSENT || put_link(x, n, r->u.target.s, r->arg);
     case MFS_ATTR: return n->is == ABSENT || put_attr(x, n, r->u.attr.s, r->arg, (const uint8_t *)r->u.attr.s + r->arg, r->u.attr.size, true);
@@ -1567,10 +1568,11 @@ static bool see_file(Load *l, Ext4 *x, uint64_t ino, Inode *i)
     }
     uint32_t t = i->mode & S_IFMT;
     if (!kinds[t >> 12]) return fail(x, "a file of a kind not known");
-    if (i->flags & (0x800 | 0x20 | 0x100000 | 0x10000000 | 0x200000)) return fail(x, "a file that is stored in a way not known here"); /* encrypted, verity, data in the inode, attributes in a file */
+    if (i->flags & (0x800 | 0x100000 | 0x10000000 | 0x200000)) return fail(x, "a file that is stored in a way not known here"); /* encrypted, verity, data in the inode, attributes in a file */
     Node *n = ino_new(l, ino, i->mode);
     if (!n) return fail(x, "no memory");
     n->uid = i->uid_lo | (uint32_t)i->uid_hi << 16, n->gid = i->gid_lo | (uint32_t)i->gid_hi << 16;
+    n->marks = i->flags & MARKS;
     n->mtime = time_of(i->mtime, x->isize > 128 && i->extra >= 12 ? i->mtime_extra : 0);
     n->atime = time_of(i->atime, x->isize > 128 && i->extra >= 16 ? i->atime_extra : 0), n->ctime = time_of(i->ctime, x->isize > 128 && i->extra >= 8 ? i->ctime_extra : 0);
     Area a;

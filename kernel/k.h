@@ -1195,6 +1195,7 @@ struct Proc {
     char *exe; /* (sig) the path of its program (/proc/self/exe), or null */
     struct Undone *undo; /* (ipc.c) */
     uint64_t born; /* when it was made (now_ns) */
+    uint32_t corebits; /* (coredump_filter) what goes into a core file */
     uint32_t loginuid; /* only kept, as */
     int adj;       /* oom_score_adj: only kept */
     int pdeath;    /* the signal it wants when its parent ends (prctl) */
@@ -1277,7 +1278,7 @@ long proc_affinity(int tid, bool set, uint64_t mask[MAX_CPUS / 64]);
 int proc_ppid(Proc *p);
 /* cred.c */
 #define ALL_CAPS ((1ul << 41) - 1)
-enum { CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CAP_KILL, CAP_SETGID, CAP_SETUID, CAP_SETPCAP, CAP_NET_BIND_SERVICE = 10, CAP_IPC_LOCK = 14, CAP_NET_ADMIN = 12, CAP_NET_RAW, CAP_SYS_CHROOT = 18, CAP_SYS_PTRACE,
+enum { CAP_LINUX_IMMUTABLE = 9, CAP_CHOWN = 0, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CAP_KILL, CAP_SETGID, CAP_SETUID, CAP_SETPCAP, CAP_NET_BIND_SERVICE = 10, CAP_IPC_LOCK = 14, CAP_NET_ADMIN = 12, CAP_NET_RAW, CAP_SYS_CHROOT = 18, CAP_SYS_PTRACE,
        CAP_SYS_ADMIN = 21, CAP_SYS_BOOT, CAP_SYS_NICE = 23, CAP_SYS_RESOURCE, CAP_SYS_TIME, CAP_MKNOD = 27, CAP_SETFCAP = 31, CAP_SYSLOG = 34 };
 bool can(int cap); /* the running thread, whatever it is that this is done to; the kernel may everything */
 bool can_in(const UserNs *u, int cap); /* to what is u's */
@@ -1305,7 +1306,7 @@ typedef struct { /* what /proc tells of one, or of its thread `tid` */
     int tracer;
     uint32_t umask, cpu;
     uint64_t born, spent[2], kids[2], blocked, mine, pending, ignored, caught; /* signals; mine: sent to the thread */
-    uint32_t loginuid;
+    uint32_t loginuid, corebits;
     uint64_t may[MAX_CPUS / 64]; /* the processors it may run on */
 } ProcInfo;
 bool proc_info(int pid, int tid /* 0: the process */, const PidNs *ns, ProcInfo *i); /* false: it is no more */

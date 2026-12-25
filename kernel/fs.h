@@ -9,6 +9,7 @@ enum { S_IFMT = 0170000, S_IFIFO = 0010000, S_IFCHR = 0020000, S_IFDIR = 0040000
 #define DEV(major, minor) ((uint64_t)(major) << 8 | ((minor) & 0xff) | ((uint64_t)(minor) & ~0xffull) << 12) /* as stat(2) has it */
 
 typedef struct Vol Vol;
+enum { MARK_FIXED = 0x10 /* nothing of it may change */, MARK_LONGER = 0x20 /* it may only get longer; a directory: no name goes */, MARK_NODUMP = 0x40, MARK_NOATIME = 0x80, MARKS = 0xf0 };
 typedef struct Ent {
     struct Ent *next, *prev, *hnext;
     Node *node;
@@ -55,6 +56,7 @@ struct Node {
     struct Heard *heard;     /* inotify.c: who wants to hear of it */
     struct Mq *mq;           /* ipc.c: a queue of messages, or null */
     bool memfd;              /* made by memfd_create: only such a one can be sealed, */
+    uint32_t marks;          /* MARK_*: chattr's */
     uint8_t seals;           /* against (F_SEAL_) more seals 1, getting shorter 2, longer 4, being written to 8, or from now on 16 (lock) */
     bool overheard;          /* ... or may of the directory that it is in */
     bool unnamed;            /* a pipe or a memory file that never had a name; what that file was to be called is in `link` */
@@ -427,7 +429,7 @@ void disk_stir(bool now); /* there is something to write: in a few seconds, or n
 /* procfs.c */
 enum { /* Node.made */
     PROC_CPUINFO = 1, PROC_MEMINFO, PROC_PNP, PROC_PARTITIONS, PROC_STAT, PROC_VMSTAT, PROC_UPTIME, PROC_LOADAVG, PROC_BOOT_ID, PROC_UUID, PROC_HOSTNAME, PROC_DOMAINNAME, PROC_SWAPS, PROC_KNOB, PROC_KMSG, PID_FDINFO /* of file `rdev` */, /* text about the machine */
-    PID_STAT, PID_STATM, PID_STATUS, PID_COMM, PID_CMDLINE, PID_ENVIRON, PID_MAPS, PID_LIMITS, PID_CGROUP, PID_MOUNTS, PID_MOUNTINFO, PID_OOM, PID_LOGINUID, PID_UIDS, PID_GIDS, PID_SETGROUPS, /* and about process `pid`, or its thread `rdev` */
+    PID_STAT, PID_STATM, PID_STATUS, PID_COMM, PID_CMDLINE, PID_ENVIRON, PID_MAPS, PID_LIMITS, PID_CGROUP, PID_MOUNTS, PID_MOUNTINFO, PID_OOM, PID_LOGINUID, PID_COREBITS, PID_UIDS, PID_GIDS, PID_SETGROUPS, /* and about process `pid`, or its thread `rdev` */
     PID_PAGEMAP, PID_MEM, PID_AUXV, PID_SMAPS, IPC_SHM, IPC_SEM, IPC_MSG, SYS_BAR /* a device's memory: vfio.c */, NS_FILE,
     PROC_SELF, PROC_THREAD_SELF, PID_EXE, PID_CWD, PID_ROOT, PID_FD /* number `rdev` */, /* links */
     PID_NS, PID_NSS,
@@ -498,6 +500,7 @@ bool map_put(Node *n, uint64_t at, uint64_t disk, uint64_t count); /* lock held,
 void map_cut(Node *n, uint64_t at);
 bool map_punch(Node *n, uint64_t at, uint64_t end); /* false: no memory, and only some of it is gone */
 void log_inode(Node *n);
+void log_marks(Node *n);
 void log_target(Node *n);
 void log_attr(Node *n, const char *name, size_t len, const void *v, size_t size); /* (lock) size ~0: it is gone */
 bool vol_attr_fits(const Node *n, const char *name, const void *v, size_t size); /* there is room for it, beside its others but for one of that name */

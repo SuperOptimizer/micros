@@ -19,7 +19,7 @@ import zlib
 
 BLOCK = 4096
 MAGIC, CHUNK_MAGIC, MORE, CHUNK_BLOCKS = 0x316C6F7673666D, 0x474F4C4D, 1, 256
-INODE, MAP, CUT, TARGET, NAME, UNNAME, ATTR, UNATTR, PUNCH = range(1, 10)
+INODE, MAP, CUT, TARGET, NAME, UNNAME, ATTR, UNATTR, PUNCH, MARKS = range(1, 11)
 SUPER, CHUNK, HEAD = struct.Struct("<QIIQQQQQ16s32s"), struct.Struct("<QQQIIIIQQQ"), struct.Struct("<HHIQ")
 
 
@@ -32,7 +32,7 @@ class File:
         self.ino, self.mode, self.size, self.mtime = ino, mode, size, mtime
         self.ext, self.target, self.names, self.nlink = [], None, {}, 0  # ext: (at, disk, count), by at
         self.uid = self.gid = self.rdev = 0
-        self.attrs = {}
+        self.attrs, self.marks = {}, 0
 
     def isdir(self):
         return stat.S_ISDIR(self.mode)
@@ -185,6 +185,9 @@ class Volume:
                     raise Bad("a short record")
                 if f is not None:
                     f.attrs[d[8 : 8 + arg]] = d[8 + arg : 8 + arg + n]
+            elif kind == MARKS:
+                if f is not None:
+                    f.marks = arg
             elif kind == UNATTR:
                 if f is not None:
                     f.attrs.pop(d[:arg], None)

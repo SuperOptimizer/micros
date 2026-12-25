@@ -332,6 +332,7 @@ void log_inode(Node *n)
     if (r) r->u.inode.size = TYPE(n) == S_IFREG ? n->dsize : TYPE(n) == S_IFCHR || TYPE(n) == S_IFBLK ? n->rdev : 0, r->u.inode.mtime = n->mtime;
     if (r && (n->uid || n->gid)) r->u.inode.uid = n->uid, r->u.inode.gid = n->gid;
 }
+void log_marks(Node *n) { record_of(n, MFS_MARKS, n->marks, n->ino, sizeof(MfsRec) - sizeof((MfsRec){}.u)); }
 static void log_map(Node *n, const Ext *e)
 {
     MfsRec *r = record_of(n, MFS_MAP, 0, n->ino, offsetof(MfsRec, u) + sizeof r->u.map);
@@ -369,6 +370,7 @@ static void log_all(Node *n)
 {
     log_inode(n);
     if (n->link) log_target(n);
+    if (n->marks) log_marks(n);
     log_attrs(n);
     for (uint32_t i = 0; i < n->next; i++) log_map(n, &n->ext[i]);
 }
@@ -689,6 +691,9 @@ static const char *apply(Load *l, const uint8_t *p, size_t len) /* null, or what
         case MFS_CUT:
             if (room < sizeof r->u.cut) return "a short record";
             if (n) map_cut(n, r->u.cut.at);
+            break;
+        case MFS_MARKS:
+            if (n) n->marks = r->arg & MARKS;
             break;
         case MFS_PUNCH:
             if (room < sizeof r->u.punch || r->u.punch.count > ~0ull - r->u.punch.at) return "a short record";

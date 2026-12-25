@@ -57,6 +57,7 @@ enum {
     MFS_ATTR,      /* an attribute with a name (setxattr), new or in place of what it was: the name, then its value */
     MFS_UNATTR,    /* and one that is gone */
     MFS_PUNCH,     /* `count` blocks from block `at` of the file on are gone, wherever they were: it has a hole there */
+    MFS_MARKS,     /* arg: what chattr has marked it with, as Linux has the bits; before any such record none */
 };
 typedef struct {
     uint16_t type, size;

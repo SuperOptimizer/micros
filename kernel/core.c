@@ -135,7 +135,7 @@ static void notes(Buf *b, Proc *p, const Regs *s, int sig, const int32_t *info, 
         note(b, "LINUX", 0x202, t->fp, xsave_size);
     }
 }
-static size_t segments(const Space *s, const AreaSeen *a, size_t na, Seg *v)
+static size_t segments(const Space *s, const AreaSeen *a, size_t na, uint32_t bits /* coredump_filter: 1 memory of its own, 2 shared, 4 and 8 files' likewise, 16 their heads */, Seg *v)
 {
     const uint64_t root = s->root;
     const Vma *not = s->undumped;
@@ -153,9 +153,10 @@ static size_t segments(const Space *s, const AreaSeen *a, size_t na, Seg *v)
                 continue;
             }
             uint32_t magic = 0;
-            const bool there = file && (!(r.flags & PTE_NX) || end - va > 4 * MiB); /* the rest may have been written to before it was protected, as the linker does */
+            const bool common = in && a[k].shared, left = !(bits & (file ? common ? 8 : 4 : common ? 2 : 1));
+            const bool there = file && left && (!(r.flags & PTE_NX) || end - va > 4 * MiB); /* the rest may have been written to before it was protected, as the linker does */
             if (file) uvm_read(root, va, &magic, 4);
-            v[n++] = (Seg){va, end, 4 | (r.flags & PTE_W ? 2 : 0) | (r.flags & PTE_NX ? 0 : 1), !there ? end - va : magic == 0x464c457f ? PAGE : 0, 0}; /* what is to be found in the file itself is left out, but for the head that says which it was */
+            v[n++] = (Seg){va, end, 4 | (r.flags & PTE_W ? 2 : 0) | (r.flags & PTE_NX ? 0 : 1), !there ? !file && left ? 0 : end - va : magic == 0x464c457f && bits & 16 ? PAGE : 0, 0}; /* what is to be found in the file itself is left out, but for the head that says which it was */
             va = end;
         }
     }
@@ -245,7 +246,7 @@ bool core_dump(long nr, int sig, const SigInfo *how) /* the running process is a
     sig_info_out(info, sig, how);
     if (path && v && page && !core_file(p, path, &at)) {
         const uint64_t root = p->space->root;
-        ns = segments(p->space, a, na, v);
+        ns = segments(p->space, a, na, p->corebits, v);
         notes(&b, p, d.list, sig, info, a, na);
         const uint64_t heads = 64 + 56 * (ns + 1), body = UP(heads + b.n, PAGE);
         uint64_t end = body;

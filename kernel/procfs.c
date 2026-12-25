@@ -401,6 +401,7 @@ char *proc_text(const Node *n, const PidNs *ns, size_t *len) /* the caller's to 
     case PID_MOUNTINFO: mounts(&x, i.pid, true); break;
     case PID_OOM: say(&x, "%d\n", i.adj); break;
     case PID_LOGINUID: say(&x, "%u", i.loginuid); break;
+    case PID_COREBITS: say(&x, "%08x\n", i.corebits); break;
     case PID_UIDS: case PID_GIDS: case PID_SETGROUPS: {
         Ns *u = proc_ns(n->pid, 0, NS_USER);
         if (u && n->made == PID_SETGROUPS) say(&x, "%s\n", ((UserNs *)u)->no_groups ? "deny" : "allow");
@@ -444,6 +445,17 @@ long proc_write(const Node *n, const char *t, uint64_t opened) /* what may be to
         UserNs *u = (UserNs *)proc_ns(n->pid, 0, NS_USER);
         long r = !u ? -ESRCH : n->made == PID_SETGROUPS ? user_groups(u, t, opened) : user_map(u, n->made == PID_GIDS, t, opened);
         return ns_put((Ns *)u), r;
+    }
+    if (n->made == PID_COREBITS) { /* in any base, as a C program would have it */
+        const uint32_t base = *t != '0' ? 10 : (t[1] | 32) == 'x' ? 16 : 8;
+        uint32_t v = 0;
+        if (*t < '0' || *t > '9') return -EINVAL;
+        for (t += base == 16 ? 2 : 0;; t++) {
+            const uint32_t d = *t >= '0' && *t <= '9' ? (uint32_t)(*t - '0') : (*t | 32) >= 'a' && (*t | 32) <= 'f' ? (uint32_t)(*t | 32) - 'a' + 10 : 99;
+            if (d >= base) break;
+            v = v * base + d;
+        }
+        return n->pid != this_thread()->proc->pid ? -EPERM : (this_thread()->proc->corebits = v & 0x1ff, 0);
     }
     if (n->made == PID_LOGINUID) { /* who it was that logged in: only kept */
         uint64_t id = 0;
@@ -508,7 +520,7 @@ static void of_process(Node *dir, int pid, int tid) /* a process's directory, or
     } files[] = {{"stat", S_IFREG | 0444, PID_STAT, 1}, {"statm", S_IFREG | 0444, PID_STATM, 1}, {"status", S_IFREG | 0444, PID_STATUS, 1}, {"comm", S_IFREG | 0644, PID_COMM, 1},
                  {"cmdline", S_IFREG | 0444, PID_CMDLINE, 1}, {"environ", S_IFREG | 0400, PID_ENVIRON, 1}, {"maps", S_IFREG | 0444, PID_MAPS, 1}, {"smaps", S_IFREG | 0444, PID_SMAPS, 1}, {"limits", S_IFREG | 0444, PID_LIMITS, 1},
                  {"cgroup", S_IFREG | 0444, PID_CGROUP, 1}, {"mounts", S_IFREG | 0444, PID_MOUNTS, 1}, {"mountinfo", S_IFREG | 0444, PID_MOUNTINFO, 1}, {"oom_score_adj", S_IFREG | 0644, PID_OOM, 1},
-                 {"loginuid", S_IFREG | 0644, PID_LOGINUID, 1}, {"uid_map", S_IFREG | 0644, PID_UIDS, 1}, {"gid_map", S_IFREG | 0644, PID_GIDS, 1}, {"setgroups", S_IFREG | 0644, PID_SETGROUPS, 1}, {"pagemap", S_IFREG | 0400, PID_PAGEMAP, 0}, {"mem", S_IFREG | 0600, PID_MEM, 1}, {"auxv", S_IFREG | 0400, PID_AUXV, 1}, {"exe", S_IFLNK | 0777, PID_EXE, 1}, {"cwd", S_IFLNK | 0777, PID_CWD, 1},
+                 {"loginuid", S_IFREG | 0644, PID_LOGINUID, 1}, {"coredump_filter", S_IFREG | 0644, PID_COREBITS, 0}, {"uid_map", S_IFREG | 0644, PID_UIDS, 1}, {"gid_map", S_IFREG | 0644, PID_GIDS, 1}, {"setgroups", S_IFREG | 0644, PID_SETGROUPS, 1}, {"pagemap", S_IFREG | 0400, PID_PAGEMAP, 0}, {"mem", S_IFREG | 0600, PID_MEM, 1}, {"auxv", S_IFREG | 0400, PID_AUXV, 1}, {"exe", S_IFLNK | 0777, PID_EXE, 1}, {"cwd", S_IFLNK | 0777, PID_CWD, 1},
                  {"root", S_IFLNK | 0777, PID_ROOT, 1}, {"fd", S_IFDIR | 0500, PID_FDS, 1}, {"fdinfo", S_IFDIR | 0555, PID_FDINFOS, 1}, {"ns", S_IFDIR | 0511, PID_NSS, 1}, {"task", S_IFDIR | 0555, PID_TASKS, 0}};
     if (dir->ents || !dir->nlink) return; /* (somebody is in it still, and it has gone) */
     for (unsigned i = 0; i < countof(files); i++)
