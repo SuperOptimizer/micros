@@ -16,6 +16,7 @@ static void write_out(const void *p, uint64_t n)
     for (uint64_t x = DOWN((uint64_t)p, line); x < (uint64_t)p + n; x += line) __asm__ volatile("dc civac, %0" : : "r"(x) : "memory");
     __asm__ volatile("dsb sy");
 }
+void gpu_out(const void *p, uint64_t n) { write_out(p, n); }
 static uint64_t blank(unsigned order)
 {
     const uint64_t pa = page_alloc_for(order, false);

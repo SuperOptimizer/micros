@@ -1,7 +1,7 @@
 /* What is Unisoc's in a T820 (UMS9620) and its power chip (UMP9620), as the Anbernic RG Cube has it: the light behind the screen, the buttons, and the
    watchdog, which its boot loader starts and which has to hear from us. Where things are, the device tree says (boot.c). What the registers are and in what
    order they want to be written is known from Linux's drivers (pwm-sprd, gpio-sprd, gpio-pmic-eic-sprd, spi-sprd-adi, and the watchdog's of the Cube's port).
-   Nothing here touches voltages, the charger or fuses. */
+   Nothing here touches voltages, the charger or fuses; the GPU's rail is another file's (unisoc_gpu.c). */
 #include "../fs.h"
 
 static volatile uint32_t *gates, *pwm, *pins, *adi;
@@ -10,7 +10,7 @@ static volatile uint32_t *gates, *pwm, *pins, *adi;
 
 static Spin bus;
 enum { READ = 0x28 / 4, GOT, QUEUE, CHIP = 0x20000 / 4 };
-static int chip_read(uint32_t reg) /* -1: no answer */
+int chip_read(uint32_t reg) /* -1: no answer */
 {
     if (!adi) return -1;
     const uint64_t f = spin_lock(&bus);
@@ -20,7 +20,7 @@ static int chip_read(uint32_t reg) /* -1: no answer */
     spin_unlock(&bus, f);
     return v >> 31 ? -1 : (int)(v & 0xffff);
 }
-static bool chip_write(uint32_t reg, uint32_t v)
+bool chip_write(uint32_t reg, uint32_t v)
 {
     if (!adi) return false;
     const uint64_t f = spin_lock(&bus);
@@ -243,4 +243,5 @@ void unisoc_start(void)
     dog_find(), battery(), gpu_look();
     if (board.dpu) screen_look();
     if (dog || board.nbuttons || percent >= 0) thread_spawn(watch, nullptr, "buttons", -1);
+    gpu_try();
 }

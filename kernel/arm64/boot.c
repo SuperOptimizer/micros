@@ -148,6 +148,11 @@ static void unisoc(void) /* for unisoc.c */
     if ((n = fdt_find("sprd,mali-natt", -1)) >= 0) {
         fdt_reg(fdt_handle(fdt_u32(n, "gpu_top_state", 0)), 0, &board.power, &size);
         fdt_reg(fdt_handle(fdt_u32(n, "dcdc_gpu_voltage0", 0)), 0, &board.volts, &size);
+        fdt_reg(fdt_handle(fdt_u32(n, "clk_core_gpu_eb", 0)), 0, &board.gpu_wrap, &size), fdt_reg(fdt_handle(fdt_u32(n, "sprd,gpu-dvfs-apb-syscon", 0)), 0, &board.gpu_speed, &size);
+        fdt_reg(n, 0, &board.gpu, &size);
+        uint32_t len;
+        const char *i = fdt_prop(n, "interrupts", &len);
+        if (i && len >= 12 && !fdt_be32(i)) board.gpu_irq = 32 + fdt_be32(i + 4); /* one line for all it has to say */
     }
     const int pins = fdt_find("sprd,qogirn6pro-gpio", -1), chip = fdt_find("sprd,ump96xx-eic", -1);
     if (pins >= 0) fdt_reg(pins, 0, &board.pins, &size);

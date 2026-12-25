@@ -99,6 +99,7 @@ static void test_vm(void)
 static void test_gpu(void)
 {
     CHECK(!gpu_test());
+    CHECK(!gpu_power_test());
     kprintf("test: gpu ok (its tables and objects; no GPU was asked)\n");
 }
 #endif

@@ -99,6 +99,8 @@ typedef struct {
     uint32_t dpu_was[8]; /* what the boot loader, or a kernel before us, had there */
     uint64_t gates, pwm, pins, adi; /* unisoc.c */
     uint64_t power, volts;          /* what turns the GPU on, and has the voltages for its speeds */
+    uint64_t gpu, gpu_wrap, gpu_speed; /* the GPU, and what is around it */
+    uint32_t gpu_irq;
     uint32_t chip_pins, chip_dog, chip_clock, chip_gauge; /* in the power chip */
     uint32_t battery_uah, gauge_uohm;                      /* what the battery holds when it is new, and what its current is measured across */
     int nbuttons;
@@ -114,6 +116,9 @@ extern Machine board;
 #define DPU_VA    (UART_VA + 0x10000)
 #define RAMLOG_VA (UART_VA + 0x20000)
 void unisoc_init(void), unisoc_start(void); /* the second as a thread */
+int chip_read(uint32_t reg);                     /* the power chip; -1: no answer */
+bool chip_write(uint32_t reg, uint32_t v);
+void gpu_try(void);                              /* gpu.c */
 uint64_t unisoc_date(void);                      /* seconds since 1970, or 0 */
 void unisoc_off(void), unisoc_restart(void);     /* they return if they cannot */
 void gic_route(uint32_t intid, int vec, uint32_t cpu, bool edge); /* that interrupt comes as vec */

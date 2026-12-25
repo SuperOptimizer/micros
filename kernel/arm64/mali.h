@@ -33,4 +33,8 @@ long bo_close(GpuFile *g, uint32_t handle);
 Bo *bo_get(GpuFile *g, uint32_t handle, uint64_t *va); /* with a reference, or null */
 void bo_put(Bo *b);
 long bo_grow(GpuFile *g, uint64_t va); /* the GPU has found nothing there: 0, now there is; or it is an error */
+void gpu_out(const void *p, uint64_t n); /* out of the processors' caches */
 int gpu_test(void); /* how much of that is wrong */
+bool gpu_power_on(void); /* unisoc_gpu.c; false: it is off */
+void gpu_power_off(void);
+int gpu_power_test(void);
