@@ -188,6 +188,8 @@ def compare(v, before, after, s):  # None, or what is wrong
         now, old, new = tree.get(k), flat[0].get(k), flat[1].get(k)
         if now == old == new:
             continue
+        if old is None and new is None and s and k[0] == "x" and any(n in s.split() and flat[0].get(n) == now for n in ("%s%d" % (c, 10000 + int(k[1:])) for c in "fb")):
+            continue  # (a FAT: what it had for a long name went, and the short one, in the next sector, not yet: vfat.py calls f10014 x14 as well)
         if old == new and not (k == "tmp" and s and s.startswith("replace")):
             return "%s is not as finished steps left it: %s, not %s" % (k, *("absent" if x is None else "%d bytes" % len(x) for x in (now, old)))
         if not s or not excused(s, k, now, old, new):

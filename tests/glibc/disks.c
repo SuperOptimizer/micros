@@ -187,6 +187,31 @@ static void pieces(const char *one, const char *two)
     CHECK(!dm(DM_LOAD, me, 0) && !dm(DM_SUSPEND, me, 2) && (q.flags & 2) && !dm(DM_SUSPEND, me, 0) && !(q.flags & 2));
     CHECK(size_of(fd) == 22528 * 512 && pread(fd, b, MB, 0) == MB && !memcmp(b, is, MB));
     FAILS(pread(fd, b, 4096, 2 * MB), EIO);
+    /* Enciphered: what IEEE 1619 has as its vectors 1 and 10, and there and back again. */
+    static const unsigned char one128[32] = {0x91, 0x7c, 0xf6, 0x9e, 0xbd, 0x68, 0xb2, 0xec, 0x9b, 0x9f, 0xe9, 0xa3, 0xea, 0xdd, 0xa6, 0x92, 0xcd, 0x43, 0xd2, 0xf5, 0x95, 0x98, 0xed, 0x85, 0x8c, 0x02, 0xc2, 0x65, 0x2f, 0xbf, 0x92, 0x2e};
+    static const unsigned char ten256[32] = {0x1c, 0x3b, 0x3a, 0x10, 0x2f, 0x77, 0x03, 0x86, 0xe4, 0x83, 0x6c, 0x99, 0xe3, 0x70, 0xcf, 0x9b, 0xea, 0x00, 0x80, 0x3f, 0x5e, 0x48, 0x23, 0x57, 0xa4, 0xae, 0x12, 0xd4, 0x14, 0xa3, 0xe6, 0x3b};
+#define ZERO16 "00000000000000000000000000000000"
+    sprintf(how, "aes-xts-plain64 " ZERO16 ZERO16 " 0 %u:%u 0", DEVNO(0)), row(0, 0, 2048, "crypt", how);
+    if (dm(DM_LOAD, me, 0)) CHECK(errno == ENOENT); /* (a processor or a kernel without it) */
+    else {
+        CHECK(!dm(DM_SUSPEND, me, 0) && size_of(fd) == MB && pwrite(fd, memset(b, 0, 512), 512, 0) == 512 && !fsync(fd));
+        CHECK(pread(d[0], b, 512, 0) == 512 && !memcmp(b, one128, 32));
+        sprintf(how, "aes-xts-plain64 2718281828459045235360287471352662497757247093699959574966967627"
+                "3141592653589793238462643383279502884197169399375105820974944592 255 %u:%u 8 1 allow_discards", DEVNO(0)), row(0, 0, 4096, "crypt", how);
+        CHECK(!dm(DM_LOAD, me, 0) && !dm(DM_SUSPEND, me, 0));
+        for (int k = 0; k < 512; k++) b[k] = (unsigned char)k;
+        CHECK(pwrite(fd, b, 512, 0) == 512 && !fsync(fd) && pread(d[0], b, 512, 4096) == 512 && !memcmp(b, ten256, 32));
+        CHECK(!dm(DM_TABLE, me, 0x10) && !strcmp(q.data + sizeof(struct spec), how));
+        CHECK(pread(fd, is, 2 * MB, 0) == 2 * MB), rubs(fd, is, 2 * MB, 400);
+        CHECK(pread(fd, b, 2 * MB, 0) == 2 * MB && !memcmp(b, is, 2 * MB) && !fsync(fd));
+        CHECK(pread(d[0], b, 2 * MB, 4096) == 2 * MB);
+        for (int k = 0, same = 0; k < 2 * MB; k += 16) same += !memcmp(b + k, is + k, 16), bad += same > 1;
+        CHECK(!bad); /* (and nothing of that is to be seen there) */
+        sprintf(how, "aes-xts-plain64 " ZERO16 ZERO16 " 0 %u:%u 0 2 sector_size:4096 iv_large_sectors", DEVNO(1)), row(0, 0, 4096, "crypt", how);
+        CHECK(!dm(DM_LOAD, me, 0) && !dm(DM_SUSPEND, me, 0) && pwrite(fd, memset(is, 0, 4096), 4096, 0) == 4096 && pread(d[1], b, 32, 0) == 32 && !memcmp(b, one128, 32));
+        CHECK(pread(fd, is, 2 * MB, 0) == 2 * MB), rubs(fd, is, 2 * MB, 200);
+        row(0, 0, 2048, "crypt", "aes-xts-plain64 0011 0 7:0 0"), FAILS(dm(DM_LOAD, me, 0), EINVAL);
+    }
     row(0, 0, 2048, "linear", "7:200 0"), CHECK(dm(DM_LOAD, me, 0) == -1);
     sprintf(how, "%u:%u %d", DEVNO(1), SIZE / 512 - 8), row(0, 0, 2048, "linear", how), CHECK(dm(DM_LOAD, me, 0) == -1);
     row(0, 0, 2048, "of-no-kind", ""), FAILS(dm(DM_LOAD, me, 0), EINVAL);

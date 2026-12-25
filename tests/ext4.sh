@@ -14,6 +14,7 @@ one() { # NAME [mke2fs's OPTIONS]...
     e2fsck -p "$d/ext4.img" > "$d/fsck" 2>&1 && e2fsck -fn "$d/ext4.img" >> "$d/fsck" 2>&1 || { cat "$d/fsck"; echo "FAIL: $name: e2fsck ($d/ext4.img)"; return 1; }
     python3 "$tools/../tests/ext4attrs.py" look "$d/ext4.img" || { echo "FAIL: $name: attributes ($d/ext4.img)"; return 1; }
     for f in "$tools"/../kernel/*; do
+        [ -f "$f" ] || continue
         debugfs -R "dump /$(basename "$f") $d/out/f" "$d/ext4.img" > /dev/null 2>&1
         cmp "$f" "$d/out/f" || { echo "FAIL: $name: $f is another there ($d/ext4.img)"; return 1; }
         rm -f "$d/out/f"
@@ -29,5 +30,6 @@ for p in $pids; do wait "$p" || r=1; done
 pids=
 one before -O '^metadata_csum,^64bit' & pids="$pids $!"
 one small -O 'meta_bg,^resize_inode' -N 8000 -I 128 & pids="$pids $!"
+one fewer -g 32168 & pids="$pids $!" # (as mke2fs has it for some sizes: a group is less than its bits are for)
 for p in $pids; do wait "$p" || r=1; done
 exit $r

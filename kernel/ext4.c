@@ -15,7 +15,7 @@
    what came later. */
 #include "vol.h"
 
-#define BPB   (GROUP) /* blocks in a group */
+#define BPB   (GROUP) /* what a block has bits for; and so many blocks are in a group, but for some small volumes, where it is less (Ext4.bpg) */
 #define TREE_MOST 340u /* entries in a block of an extent tree */
 enum { ROOT_INO = 2, JOURNAL_INO = 8, FAST_LINK = 60, JMAGIC = 0xc03b3998, KEEP_BLOCKS = 8192 /* of these tables, once they are on the disk */ };
 enum { C_ORPHANS = 0x1000 };
@@ -122,7 +122,7 @@ typedef struct In { /* a file that something happens to in this commit */
 } In;
 struct Ext4 {
     Vol *v;
-    uint32_t ngroups, ipg, isize, dsize, per; /* per: descriptors in a block */
+    uint32_t ngroups, bpg, ipg, isize, dsize, per; /* per: descriptors in a block */
     uint64_t nblocks;
     bool csum, gcsum, open; /* open: the disk says that its journal is to be looked at */
     uint32_t seed;
@@ -231,7 +231,7 @@ static uint64_t desc_block(Ext4 *x, uint64_t i) /* the i-th of the group descrip
     const Super4 *s = (const Super4 *)(x->super + 1024);
     if (!(s->incompat & I_META_BG) || i < s->first_meta_bg) return 1 + i;
     uint64_t g = i * x->per;
-    return g * BPB + has_super(s, g);
+    return g * x->bpg + has_super(s, g);
 }
 static Desc *desc(Ext4 *x, uint64_t g, bool write)
 {
@@ -267,11 +267,11 @@ static uint16_t desc_sum(Ext4 *x, uint64_t g, const Desc *d)
     c = crc16(c, b, offsetof(Desc, crc));
     return x->dsize > 32 ? crc16(c, b + 32, x->dsize - 32) : c;
 }
-static uint32_t group_blocks(Ext4 *x, uint64_t g) { return (uint32_t)MIN(x->nblocks - g * BPB, BPB); }
+static uint32_t group_blocks(Ext4 *x, uint64_t g) { return (uint32_t)MIN(x->nblocks - g * x->bpg, x->bpg); }
 static void set_in(Ext4 *x, uint64_t *bits, uint64_t g, uint64_t at, uint64_t n) /* as far as they are in group g */
 {
-    uint64_t a = MAX(at, g * BPB), e = MIN(at + n, MIN((g + 1) * BPB, x->nblocks));
-    if (a < e) put_bits(bits, (uint32_t)(a - g * BPB), (uint32_t)(e - a), true);
+    uint64_t a = MAX(at, g * x->bpg), e = MIN(at + n, MIN((g + 1) * x->bpg, x->nblocks));
+    if (a < e) put_bits(bits, (uint32_t)(a - g * x->bpg), (uint32_t)(e - a), true);
 }
 static bool blocks_new(Ext4 *x, uint64_t g, uint64_t *bits) /* the bits of a group that nothing has been written in: what the file system itself has there */
 {
@@ -279,7 +279,7 @@ static bool blocks_new(Ext4 *x, uint64_t g, uint64_t *bits) /* the bits of a gro
     Desc *d = desc(x, g, false);
     if (!d) return false;
     memset(bits, 0, PAGE);
-    uint64_t base = g * BPB, ndesc = (x->ngroups + x->per - 1) / x->per, meta = g / x->per;
+    uint64_t base = g * x->bpg, ndesc = (x->ngroups + x->per - 1) / x->per, meta = g / x->per;
     if (!(s->incompat & I_META_BG) || meta < s->first_meta_bg) {
         if (has_super(s, g)) set_in(x, bits, g, base, 1 + (s->incompat & I_META_BG ? s->first_meta_bg : ndesc) + s->reserved_gdt);
     } else {
@@ -310,8 +310,8 @@ static bool take(Ext4 *x, uint64_t at, uint64_t count, bool on)
 {
     if (!count || at >= x->nblocks || count > x->nblocks - at) return fail(x, "blocks past the end");
     while (count) {
-        uint64_t g = at / BPB;
-        uint32_t o = at % BPB, n = (uint32_t)MIN(count, BPB - o);
+        uint64_t g = at / x->bpg;
+        uint32_t o = at % x->bpg, n = (uint32_t)MIN(count, x->bpg - o);
         uint64_t *b = block_bits(x, g);
         Desc *d = b ? desc(x, g, true) : nullptr;
         if (!d) return false;
@@ -1095,7 +1095,7 @@ static bool settle(Ext4 *x) /* all that has been done to files is in the tables 
         if (x->csum) {
             const uint8_t *b = block(x, GET(x, d, blocks), false, false), *i = b ? block(x, GET(x, d, inodes), false, false) : nullptr;
             if (!i) return false;
-            if (x->dirty[g] & 1) PUT16(x, d, blocks_crc, crc32c(x->seed, b, BPB / 8));
+            if (x->dirty[g] & 1) PUT16(x, d, blocks_crc, crc32c(x->seed, b, x->bpg / 8));
             if (x->dirty[g] & 2) PUT16(x, d, inodes_crc, crc32c(x->seed, i, x->ipg / 8));
         }
         if (x->gcsum) d->crc = desc_sum(x, g, d);
@@ -1363,6 +1363,177 @@ long ext4_commit(Vol *v, const uint8_t *recs, size_t n, Runs *frees)
     if (!ok) kprintf("%s: %s\n", v->name, x->bad);
     return ok ? 0 : -EIO;
 }
+/* ---- it gets larger, while it is in use ----
+
+   Its disk has (part.c). New groups of blocks follow the old ones, each with its own tables in itself; where they are is said in blocks after the first that were kept free for that
+   when it was made (file 7 has them, and their copies). A step at a time, so that the journal has room for it; after each the file system is whole. */
+
+static uint32_t copies(const Super4 *s, uint64_t g) /* groups before g, but for the first, that have copies of the first block */
+{
+    uint32_t n = 0;
+    for (uint64_t k = 1; k < g; k++) n += has_super(s, k);
+    return n;
+}
+static void set_wide(uint32_t *lo, uint32_t *hi, bool both, uint64_t v)
+{
+    *lo = (uint32_t)v;
+    if (both) *hi = (uint32_t)(v >> 32);
+}
+static bool room_for(Ext4 *x, uint64_t ng) /* what is known here of each group */
+{
+    VolPrivate *p = x->v->p;
+    Group *g = kzalloc(ng * sizeof *g), *g0 = p->g;
+    uint64_t **in = kzalloc(ng * sizeof *in), **in0 = x->inodes;
+    uint32_t *left = kzalloc(ng * sizeof *left), *left0 = x->ileft;
+    uint8_t *dirty = kzalloc(ng), *dirty0 = x->dirty;
+    bool ok = g && in && left && dirty;
+    for (uint64_t k = x->ngroups; ok && k < ng; k++) {
+        const uint64_t pa = page_alloc(0);
+        if (!(ok = pa)) break;
+        memset(P2V(pa), 0xff, PAGE), g[k].bits = P2V(pa), left[k] = x->ipg; /* (nobody gets anything there yet) */
+    }
+    if (!ok) {
+        for (uint64_t k = x->ngroups; g && k < ng; k++)
+            if (g[k].bits) page_free(V2P(g[k].bits), 0);
+        return kfree(g), kfree(in), kfree(left), kfree(dirty), false;
+    }
+    mutex_lock(&x->v->lock);
+    memcpy(g, g0, x->ngroups * sizeof *g), memcpy(in, in0, x->ngroups * sizeof *in), memcpy(left, left0, x->ngroups * sizeof *left), memcpy(dirty, dirty0, x->ngroups);
+    p->g = g, x->inodes = in, x->ileft = left, x->dirty = dirty;
+    mutex_unlock(&x->v->lock);
+    return kfree(g0), kfree(in0), kfree(left0), kfree(dirty0), true;
+}
+static bool zeroes(Ext4 *x, uint64_t at, uint64_t n) /* straight to the disk: nobody has these yet */
+{
+    memset(x->v->p->io, 0, MFS_CHUNK_BLOCKS * PAGE);
+    for (uint32_t k; n; at += k, n -= k) {
+        k = (uint32_t)MIN(n, MFS_CHUNK_BLOCKS);
+        if (blocks_rw(x->v, at, k, x->v->p->io, true)) return fail(x, "writing failed");
+    }
+    return true;
+}
+static bool grow(Ext4 *x, uint64_t to) /* one step */
+{
+    Vol *v = x->v;
+    const uint64_t was = x->nblocks, og = x->ngroups, ng = (to + BPB - 1) / BPB, tn = (x->ipg * (uint64_t)x->isize + PAGE - 1) / PAGE;
+    const uint32_t od = (uint32_t)((og + x->per - 1) / x->per), nd = (uint32_t)((ng + x->per - 1) / x->per);
+    const bool wide = x->dsize >= 64;
+    if ((was % BPB && !block_bits(x, og - 1)) /* (it is written out while its end is where it was) */ || !room_for(x, ng)) return fail(x, "no memory");
+    Super4 *s = super4(x, true);
+    if (!s) return false;
+    const uint32_t res = s->reserved_gdt - (nd - od);
+    x->nblocks = to, x->ngroups = (uint32_t)ng;
+    if (s->compat & 0x10) { /* file 7: its blocks that are descriptions now are its no more, and it has the copies' in the new groups */
+        uint32_t off;
+        const uint64_t at = inode_at(x, 7, &off, false);
+        uint8_t *t = at ? block(x, at, true, false) : nullptr;
+        Inode *i = (Inode *)(t + off);
+        uint32_t *of = t ? (uint32_t *)block(x, i->block[13], true, false) : nullptr;
+        if (!of) return false;
+        const uint32_t had = copies(s, og);
+        for (uint32_t k = od; k < nd; k++) {
+            if (of[k % 1024] != 1 + k) return fail(x, "what it kept to get larger is not as it should be");
+            of[k % 1024] = 0, i->sectors_lo -= (had + 1) * 8;
+            if (!block(x, 1 + k, true, true)) return false;
+        }
+        for (uint64_t g = og; g < ng; g++) {
+            if (!has_super(s, g)) continue;
+            const uint32_t n = copies(s, g);
+            for (uint32_t k = 0; k < res; k++) {
+                if (of[(nd + k) % 1024] != 1 + nd + k) return fail(x, "what it kept to get larger is not as it should be");
+                uint32_t *b = (uint32_t *)block(x, 1 + nd + k, true, false);
+                if (!b) return false;
+                b[n] = (uint32_t)(g * BPB + 1 + nd + k);
+            }
+            i->sectors_lo += res * 8;
+        }
+        if (x->csum) {
+            const uint32_t c = inode_sum(x, 7, i);
+            i->crc_lo = (uint16_t)c;
+            if (x->isize > 128 && i->extra >= 4) i->crc_hi = (uint16_t)(c >> 16);
+        }
+    }
+    if (was % BPB && !take(x, was, MIN(to, og * BPB) - was, false)) return false;
+    for (uint64_t g = og; g < ng; g++) {
+        const uint64_t base = g * BPB, bb = base + (has_super(s, g) ? 1 + nd + res : 0);
+        const uint32_t n = group_blocks(x, g), used = (uint32_t)(bb + 2 + tn - base);
+        Desc *d = desc(x, g, true);
+        uint64_t *b = (uint64_t *)block(x, bb, true, true), *i = (uint64_t *)block(x, bb + 1, true, true);
+        if (!d || !b || !i) return false;
+        if ((has_super(s, g) && !zeroes(x, base, bb - base)) || (!x->gcsum && !zeroes(x, bb + 2, tn))) return false;
+        memset(d, 0, x->dsize);
+        set_wide(&d->blocks_lo, &d->blocks_hi, wide, bb), set_wide(&d->inodes_lo, &d->inodes_hi, wide, bb + 1), set_wide(&d->table_lo, &d->table_hi, wide, bb + 2);
+        PUT16(x, d, free_blocks, n - used);
+        PUT16(x, d, free_inodes, x->ipg);
+        if (x->gcsum) { /* (nothing is in that table, and nobody has cleared it) */
+            d->flags = G_INODES_NEW;
+            PUT16(x, d, unused, x->ipg);
+        }
+        put_bits(b, 0, used, true);
+        if (n < BPB) put_bits(b, n, BPB - n, true);
+        if (x->ipg < BPB) put_bits(i, x->ipg, BPB - x->ipg, true);
+        x->dirty[g] = 3, x->dfree += n - used, x->difree += x->ipg;
+    }
+    if (!(s = super4(x, true))) return false;
+    s->blocks_lo = (uint32_t)to, s->blocks_hi = (uint32_t)(to >> 32), s->inodes += x->ipg * (uint32_t)(ng - og), s->reserved_gdt = (uint16_t)res;
+    memset((uint8_t *)s + 0x248, 0, 4); /* how much its tables take: whoever wants to know may count */
+    if (!settle(x) || !journal(x) || !(s = super4(x, false))) return false;
+    memcpy(x->super, (uint8_t *)s - 1024, PAGE);
+    mutex_lock(&v->lock);
+    v->nblocks = to;
+    if (was % BPB) vol_unalloc(v, was, MIN(to, og * BPB) - was);
+    for (uint64_t g = og; g < ng; g++) {
+        const uint32_t used = (has_super(s, g) ? 1 + nd + res : 0) + 2 + (uint32_t)tn;
+        vol_unalloc(v, g * BPB + used, group_blocks(x, g) - used);
+    }
+    mutex_unlock(&v->lock);
+    return true;
+}
+static bool copies_write(Ext4 *x) /* the first block and the descriptions, for who has to mend it one day. They are nobody's else, and no change depends on them */
+{
+    const Super4 *s = super4(x, false);
+    uint8_t *one = kzalloc(PAGE);
+    bool ok = s && one;
+    for (uint64_t g = 1; ok && g < x->ngroups; g++) {
+        if (!has_super(s, g)) continue;
+        Super4 *c = (Super4 *)one;
+        *c = *s, c->group = (uint16_t)g, c->incompat &= ~(uint32_t)I_RECOVER, super_sum(x, c);
+        ok = !blocks_rw(x->v, g * BPB, 1, one, true);
+        for (uint32_t k = 0; ok && !(s->incompat & I_META_BG) && k < (x->ngroups + x->per - 1) / x->per; k++) {
+            const uint8_t *d = block(x, 1 + k, false, false);
+            ok = d && !blocks_rw(x->v, g * BPB + 1 + k, 1, (void *)(uintptr_t)d, true);
+        }
+    }
+    kfree(one);
+    return ok || fail(x, "writing failed");
+}
+long ext4_grow(Vol *v, uint64_t to) /* (commit, and nothing waits to be written) */
+{
+    Ext4 *x = v->p->x;
+    Runs none = {0};
+    if (x->bad) return -EIO;
+    const Super4 *s = (const Super4 *)(x->super + 1024);
+    const uint64_t tn = (x->ipg * (uint64_t)x->isize + PAGE - 1) / PAGE;
+    const uint32_t room = x->jlen - x->jfirst, all = s->reserved_gdt + (x->ngroups + x->per - 1) / x->per;
+    if (x->bpg != BPB) return to == x->nblocks ? 0 : (kprintf("%s: it can only be made larger while it is not mounted, for how it was made\n", v->name), -EOPNOTSUPP);
+    if (to > v->b->nblocks / (PAGE / v->b->block_size)) return -EINVAL;
+    if (to % BPB && to % BPB < 1 + all + 2 + tn + 50 && to / BPB >= x->ngroups) to -= to % BPB; /* a last group that would have room for little but its tables */
+    if (to <= x->nblocks) return to == x->nblocks || (to / BPB * BPB <= x->nblocks && x->nblocks % BPB == 0) ? 0 : -EINVAL;
+    const uint64_t ng = (to + BPB - 1) / BPB;
+    const uint32_t nd = (uint32_t)((ng + x->per - 1) / x->per);
+    if (to >> 32 || ng * x->ipg >> 32 || s->incompat & I_META_BG) return -EOPNOTSUPP;
+    if (nd > all || (nd > (x->ngroups + x->per - 1) / x->per && !(s->compat & 0x10))) return kprintf("%s: it was not made to get that large\n", v->name), -EPERM;
+    if (room < all + 300u) return -EOPNOTSUPP;
+    const uint64_t most = MIN((room - all - 200u) / 4, 1024u); /* groups at a time */
+    x->frees = &none;
+    bool ok = x->cleaned || (orphans(x) && settle(x) && journal(x));
+    while (ok && x->nblocks < to) ok = grow(x, MIN(to, (x->nblocks / BPB + most) * BPB));
+    ok = ok && copies_write(x) && all_there(x);
+    ins_drop(x);
+    if (!ok) return kprintf("%s: %s\n", v->name, x->bad), -EIO;
+    kprintf("%s: it has %lu MiB now\n", v->name, x->nblocks * PAGE / MiB);
+    return 0;
+}
 long ext4_rest(Vol *v)
 {
     Ext4 *x = v->p->x;
@@ -1522,14 +1693,36 @@ static bool all_of(Load *l, Ext4 *x, Want *w, uint64_t n, bool (*f)(Load *l, Ext
     }
     return true;
 }
+static void merge(Ext4 *x, uint64_t g, const uint64_t *bits) /* what is taken in a group, into what the volumes' common part has of all blocks */
+{
+    Group *to = x->v->p->g;
+    if (x->bpg == GROUP) memcpy(to[g].bits, bits, PAGE);
+    else
+        for (uint32_t i = 0, end; (i = next_bit(bits, i, true)) < group_blocks(x, g); i = end) {
+            end = MIN(next_bit(bits, i, false), group_blocks(x, g));
+            for (uint64_t at = g * x->bpg + i, left = end - i, k; left; at += k, left -= k) k = MIN(left, GROUP - at % GROUP), put_bits(to[at / GROUP].bits, at % GROUP, (uint32_t)k, true);
+        }
+}
+static uint32_t free_in(Ext4 *x, uint64_t at, uint64_t n) /* so many of those are nobody's */
+{
+    uint32_t sum = 0;
+    for (uint64_t k; n; at += k, n -= k) {
+        const uint64_t *b = x->v->p->g[at / GROUP].bits;
+        const uint32_t o = at % GROUP;
+        k = MIN(n, GROUP - o);
+        if (o % 64 || k % 64) k = MIN(k, 64 - o % 64), sum += (uint32_t)k - (uint32_t)__builtin_popcountll(b[o / 64] >> o % 64 & (k == 64 ? ~0ull : (1ull << k) - 1));
+        else
+            for (uint32_t i = o / 64; i < (o + k) / 64; i++) sum += 64 - (uint32_t)__builtin_popcountll(b[i]);
+    }
+    return sum;
+}
 static bool see_blocks(Load *, Ext4 *x, uint64_t g, const uint8_t *d)
 {
     Desc *e = desc(x, g, false);
     if (!e) return false;
-    uint32_t crc = x->csum ? crc32c(x->seed, d, BPB / 8) : 0;
+    uint32_t crc = x->csum ? crc32c(x->seed, d, x->bpg / 8) : 0;
     if (x->csum && (x->dsize >= 64 ? crc != wide16(x, e->blocks_crc_lo, e->blocks_crc_hi) : (crc & 0xffff) != e->blocks_crc_lo)) return fail(x, "a table of blocks is damaged");
-    memcpy(x->v->p->g[g].bits, d, PAGE);
-    return true;
+    return merge(x, g, (const uint64_t *)d), true;
 }
 static bool inodes_new(Ext4 *x, uint64_t g)
 {
@@ -1661,26 +1854,29 @@ static bool load(Load *l, Ext4 *x)
     const Super4 *s = (const Super4 *)(x->super + 1024);
     uint64_t tn = (x->ipg * (uint64_t)x->isize + PAGE - 1) / PAGE, n = 0, nfree = 0;
     Want *w = kmalloc(x->ngroups * sizeof *w);
-    bool ok = w || fail(x, "no memory");
+    uint64_t *new = kmalloc(PAGE);
+    const uint64_t all = (x->nblocks + GROUP - 1) / GROUP;
+    bool ok = (w && new) || fail(x, "no memory");
+    for (uint64_t g = 0, pa; ok && g < all; g++) (pa = page_zalloc(0)) ? (void)(p->g[g].bits = P2V(pa)) : (void)(ok = fail(x, "no memory"));
     for (uint64_t g = 0; ok && g < x->ngroups; g++) { /* what is taken */
         Desc *d = desc(x, g, false);
-        uint64_t pa = d ? page_alloc(0) : 0;
-        if (!pa) ok = fail(x, "no memory");
-        else if (p->g[g].bits = P2V(pa), x->gcsum && d->crc != desc_sum(x, g, d)) ok = fail(x, "the description of a group is damaged");
-        else if (x->gcsum && (d->flags & G_BLOCKS_NEW)) ok = blocks_new(x, g, p->g[g].bits);
+        if (!d) ok = false;
+        else if (x->gcsum && d->crc != desc_sum(x, g, d)) ok = fail(x, "the description of a group is damaged");
+        else if (x->gcsum && (d->flags & G_BLOCKS_NEW)) (ok = blocks_new(x, g, new)) ? merge(x, g, new) : (void)0;
         else w[n++] = (Want){GET(x, d, blocks), g};
     }
     ok = ok && all_of(l, x, w, n, see_blocks);
+    kfree(new);
+    for (uint64_t g = 0; ok && g < all; g++) {
+        const uint32_t in = (uint32_t)MIN(x->nblocks - g * GROUP, GROUP), left = free_in(x, g * GROUP, in);
+        if (in < GROUP) put_bits(p->g[g].bits, in, GROUP - in, true);
+        p->g[g].nfree = left, nfree += left, p->g[g].most = left ? GROUP : 0;
+    }
     n = 0;
     uint64_t tables = 0;
     for (uint64_t g = 0; ok && g < x->ngroups; g++) {
         Desc *d = desc(x, g, false);
-        uint32_t left = group_blocks(x, g);
-        for (uint32_t i = 0; i < GROUP / 64; i++) left -= (uint32_t)__builtin_popcountll(p->g[g].bits[i]);
-        left += BPB - group_blocks(x, g); /* (those past the end are not free) */
-        if (left != GET16(x, d, free_blocks)) ok = fail(x, "a group's free blocks are not as many as it says");
-        p->g[g].nfree = p->g[g].most = left, nfree += left;
-        if (left) p->g[g].most = GROUP;
+        if (free_in(x, g * x->bpg, group_blocks(x, g)) != GET16(x, d, free_blocks)) ok = fail(x, "a group's free blocks are not as many as it says");
         x->ileft[g] = x->ipg;
         if (x->gcsum && (d->flags & G_INODES_NEW)) continue;
         if (!inodes_new(x, g)) ok = fail(x, "no memory");
@@ -1747,7 +1943,7 @@ static const char *known(const Super4 *s, const Blk *b)
     if (!(s->compat & 4) || !s->journal_ino || s->journal_dev) return "it has no journal of its own";
     if (!(s->incompat & I_EXTENTS)) return "it is older than ext4";
     if ((s->incompat & ~incompat) || (s->ro_compat & ~ro) || (s->compat & 0x400 /* fast commits */)) return "it has features that are not known here";
-    if (s->blocks_per_group != BPB || !s->inodes_per_group || s->inodes_per_group > BPB || s->inodes_per_group % 8 || s->first || s->inode_size < 128 || s->inode_size > 1024 || (s->inode_size & (s->inode_size - 1)) ||
+    if (s->blocks_per_group > BPB || s->blocks_per_group < 256 || s->blocks_per_group % 8 || (s->incompat & I_META_BG && s->blocks_per_group != BPB) || !s->inodes_per_group || s->inodes_per_group > BPB || s->inodes_per_group % 8 || s->first || s->inode_size < 128 || s->inode_size > 1024 || (s->inode_size & (s->inode_size - 1)) ||
         ((s->incompat & I_64BIT) && s->desc_size != 64) || n < 64 || n > b->nblocks / (PAGE / b->block_size) || s->revision < 1)
         return "its numbers make no sense";
     if ((s->ro_compat & R_CSUM) && s->checksum != crc32c(~0u, s, offsetof(Super4, checksum))) return "its first block is damaged";
@@ -1759,7 +1955,7 @@ static void setup(Ext4 *x) /* from the first block, as it is now */
     x->csum = s->ro_compat & R_CSUM, x->gcsum = s->ro_compat & (R_CSUM | R_GDT_CSUM);
     x->seed = s->incompat & I_CSUM_SEED ? s->checksum_seed : crc32c(~0u, s->uuid, 16);
     x->nblocks = lohi(s->blocks_lo, s->incompat & I_64BIT ? s->blocks_hi : 0);
-    x->ngroups = (uint32_t)((x->nblocks + BPB - 1) / BPB), x->ipg = s->inodes_per_group, x->isize = s->inode_size;
+    x->bpg = s->blocks_per_group, x->ngroups = (uint32_t)((x->nblocks + x->bpg - 1) / x->bpg), x->ipg = s->inodes_per_group, x->isize = s->inode_size;
     x->dsize = s->incompat & I_64BIT ? 64 : 32, x->per = PAGE / x->dsize;
 }
 static void forget_all(Ext4 *x)

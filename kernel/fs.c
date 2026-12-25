@@ -1940,6 +1940,11 @@ static long node_ioctl(File *f, uint32_t what, uint64_t arg) /* of any file or d
     if (!disk || f->ops == &path_ops) return what == 0x40049409 && n && f->ops == &reg_ops ? -EOPNOTSUPP : -ENOTTY;
     switch (what) {
     case 0xc0185879: return fitrim(n->vol, arg);
+    case 0x40086610: { /* EXT4_IOC_RESIZE_FS: resize2fs, of what is mounted */
+        uint64_t to;
+        if (!n->vol->p) return -ENOTTY;
+        return !can(CAP_SYS_RESOURCE) ? -EPERM : mount_ro(f->mount) ? -EROFS : copy_in(&to, arg, 8) ? -EFAULT : vol_grow(n->vol, to);
+    }
     case 0xc020660b: return TYPE(n) == S_IFREG ? fiemap(n, arg) : -EOPNOTSUPP;
     case 0x40049409: case 0x4020940d: return -EOPNOTSUPP; /* FICLONE, FICLONERANGE: no two files share blocks here */
     }
@@ -2150,7 +2155,7 @@ static long sys_statfs(Place at /* n: null, or the references are taken */, uint
     if (v) {
         long free = atomic_load(&v->nfree) - atomic_load(&v->promised), files = free - (long)v->margin;
         uint64_t f = (uint64_t)MAX(free, 0), av = (uint64_t)MAX(files, 0);
-        return copy_out(ubuf, (uint64_t[15]){v->fat ? 0x4d44 : strcmp(v->type, "ext4") ? 0x316c6f76 : 0xef53, PAGE, v->nblocks, f, av, 1 << 30, 1 << 30, v->dev, v->fat ? 6 * NAME_MAX : NAME_MAX /* as Linux says there */, PAGE, how}, 120);
+        return copy_out(ubuf, (uint64_t[15]){v->still ? 0x73717368 : v->fat ? 0x4d44 : strcmp(v->type, "ext4") ? 0x316c6f76 : 0xef53, PAGE, v->nblocks, f, av, 1 << 30, 1 << 30, v->dev, v->fat ? 6 * NAME_MAX : NAME_MAX /* as Linux says there */, PAGE, how}, 120);
     }
     if (magic != 0x01021994) return copy_out(ubuf, (uint64_t[15]){magic, PAGE, [8] = NAME_MAX, PAGE, how}, 120);
     size = size ? size / PAGE : pmm_total_bytes() / PAGE;
@@ -2337,7 +2342,7 @@ static long mount_disk(const char *source, uint64_t usource, Place to, const cha
     place_put(from);
     return err;
 }
-bool mount_volume(const char *type) { return !strcmp(type, "mfs") || !strcmp(type, "ext4") || !strcmp(type, "vfat"); }
+bool mount_volume(const char *type) { return !strcmp(type, "mfs") || !strcmp(type, "ext4") || !strcmp(type, "vfat") || !strcmp(type, "squashfs"); }
 long fs_mount_at(Proc *p, const char *source, Place from, Place to, const char *type, uint32_t flags, const char *opts)
 {
     if (mount_volume(type) && !(flags & 32)) return mount_disk(source, 0, to, type, flags, opts);

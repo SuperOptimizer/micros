@@ -1,14 +1,15 @@
 /* Disks that are made of pieces of others, by a table: Linux's "device mapper", as far as LVM needs it for volumes that are simply somewhere ("linear") or
    spread over several disks ("striped"). Programs make them through /dev/mapper/control. Not here: what copies or changes the data on the way (mirrors,
-   snapshots, thin volumes, encryption).
+   snapshots, thin volumes). What is enciphered ("crypt") crypt.c sees to.
 
    Ubuntu's installer puts "/" on such a volume, and there is no program yet to find it when "/" is wanted. So the kernel reads LVM's description itself when it
    starts (`lvm_look`), and makes what vgchange would make, under the same names, so that it finds them made. It writes nothing of that description. */
 #include "fs.h"
+#include "dm.h"
 
 enum { SECTOR = 512, MAJOR = 253, STRIPES = 64, NAME = 128, UUID = 129 };
-enum { LINEAR, STRIPED, NOTHING /* zeroes */, BROKEN };
-static const char *const kinds[] = {"linear", "striped", "zero", "error"};
+enum { LINEAR, STRIPED, CRYPT, NOTHING /* zeroes */, BROKEN };
+static const char *const kinds[] = {"linear", "striped", "crypt", "zero", "error"};
 static bool within(const char *s, char c, size_t n)
 {
     while (n && *s != c) s++, n--;
@@ -22,6 +23,7 @@ typedef struct {
     uint64_t start, len;
     uint32_t kind, n, chunk;
     Leg *leg;
+    Crypt *crypt;
 } Run;
 typedef struct {
     uint32_t n, bs;
@@ -50,7 +52,7 @@ static void table_free(Table *t)
     for (uint32_t i = 0; t && i < t->n; i++) {
         for (uint32_t k = 0; t->r[i].leg && k < t->r[i].n; k++)
             if (t->r[i].leg[k].b) part_leave(t->r[i].leg[k].b, TAKE_UNDER), part_put(t->r[i].leg[k].b);
-        kfree(t->r[i].leg);
+        kfree(t->r[i].leg), crypt_free(t->r[i].crypt);
     }
     kfree(t);
 }
@@ -64,10 +66,10 @@ static const Run *run_at(const Table *t, uint64_t s)
     }
     return t && lo < t->n ? &t->r[lo] : nullptr;
 }
-static Blk *place(const Table *t, uint64_t s, uint64_t *n, uint64_t *at, uint32_t *kind) /* where sector s is, and how many of *n follow it there. null: nowhere (*kind) */
+static Blk *place(const Table *t, uint64_t s, uint64_t *n, uint64_t *at, const Run **run) /* where sector s is, and how many of *n follow it there; by which row (or null). null: nowhere */
 {
     const Run *r = run_at(t, s);
-    *kind = r ? r->kind : BROKEN;
+    *run = r;
     if (!r) return nullptr;
     uint64_t in = s - r->start, left = r->len - in;
     const Leg *l = r->leg;
@@ -76,7 +78,7 @@ static Blk *place(const Table *t, uint64_t s, uint64_t *n, uint64_t *at, uint32_
         l = &r->leg[chunk % r->n], in = chunk / r->n * r->chunk + o, left = r->chunk - o;
     }
     *n = MIN(*n, left);
-    if (r->kind > STRIPED) return nullptr;
+    if (r->kind > CRYPT) return nullptr;
     return *at = l->off + in, l->b;
 }
 static bool depends(const Blk *b, const Dm *on, int deep);
@@ -128,7 +130,8 @@ static long run_set(Run *r, const char *kind, const char *s) /* its start and le
     uint64_t n = 1, chunk = r->len;
     r->kind = 0;
     while (r->kind < countof(kinds) && strcmp(kinds[r->kind], kind)) r->kind++;
-    if (r->kind > STRIPED) return r->kind < countof(kinds) ? 0 : err;
+    if (r->kind > CRYPT) return r->kind < countof(kinds) ? 0 : err;
+    if (r->kind == CRYPT && !(r->crypt = crypt_new(&s, &err))) return err;
     if (r->kind == STRIPED && (!(s = number(s, &n)) || !(s = number(s, &chunk)))) return err;
     if (!n || n > STRIPES || !chunk || chunk > 1u << 30 || (r->kind == STRIPED && (chunk % (PAGE / SECTOR) || r->len % n || r->len / n % chunk))) {
         if (r->kind == STRIPED) return err;
@@ -140,6 +143,11 @@ static long run_set(Run *r, const char *kind, const char *s) /* its start and le
         if (!(s = leg_of(s, l, &err))) return err;
         const uint64_t per = l->b->block_size / SECTOR, has = l->b->nblocks * per;
         if (l->off % per || r->len % per || r->start % per || r->len / n > has || l->off > has - r->len / n) return -EINVAL;
+    }
+    if (r->kind == CRYPT) {
+        if ((err = crypt_more(r->crypt, s))) return err;
+        const uint32_t each = crypt_sector(r->crypt) / SECTOR;
+        if (r->leg->off % each || r->len % each || r->start % each) return -EINVAL;
     }
     return 0;
 }
@@ -157,16 +165,52 @@ static const Table *hold(Dm *d) /* the table, which stays until rw_unlock */
         spin_unlock(&d->wait_lock, f);
     }
 }
+static bool ciphered(const Run *r, Blk *b, uint64_t s /* in the row */, uint64_t at, uint64_t n, char *buf, bool write) /* (in, what is written: a piece at a time, in memory of our own) */
+{
+    enum { MOST = 64 * KiB / SECTOR };
+    const uint32_t per = b->block_size / SECTOR;
+    if (!write) return !b->rw(b, at / per, (uint32_t)(n / per), buf, false) && (crypt_run(r->crypt, s, (uint8_t *)buf, (uint8_t *)buf, n * SECTOR, false), true);
+    unsigned order = 4;
+    uint64_t pa;
+    while (!(pa = page_alloc(order)))
+        if (!order--) return false;
+    bool ok = true;
+    for (uint64_t k; n && ok; s += k, at += k, n -= k, buf += k * SECTOR) {
+        k = MIN(n, (PAGE << order) / SECTOR);
+        crypt_run(r->crypt, s, (uint8_t *)buf, P2V(pa), k * SECTOR, true);
+        ok = !b->rw(b, at / per, (uint32_t)(k / per), P2V(pa), true);
+    }
+    return page_free(pa, order), ok;
+}
+static bool ciphered_pages(const Run *r, Blk *b, uint64_t s, uint64_t at, const uint64_t *pa, uint32_t n, bool write)
+{
+    const uint32_t per = b->block_size / SECTOR;
+    if (!write) {
+        if (b->pages(b, at / per, pa, n, false)) return false;
+        for (uint32_t i = 0; i < n; i++) crypt_run(r->crypt, s + i * (PAGE / SECTOR), P2V(pa[i]), P2V(pa[i]), PAGE, false);
+        return true;
+    }
+    const uint64_t lpa = page_alloc(0);
+    uint64_t *list = lpa ? P2V(lpa) : nullptr;
+    bool ok = list;
+    for (uint32_t done = 0, k; ok && done < n; done += k) {
+        for (k = 0; k < 32 && done + k < n && (list[k] = page_alloc(0)); k++) crypt_run(r->crypt, s + (done + k) * (PAGE / SECTOR), P2V(pa[done + k]), P2V(list[k]), PAGE, true);
+        ok = k && !b->pages(b, (at + done * (PAGE / SECTOR)) / per, list, k, true);
+        for (uint32_t i = 0; i < k; i++) page_free(list[i], 0);
+    }
+    if (lpa) page_free(lpa, 0);
+    return ok;
+}
 static bool move(const Table *t, uint64_t s, uint64_t n, char *buf, bool write)
 {
     for (uint64_t k, at; n; s += k, n -= k, buf += k * SECTOR) {
-        uint32_t kind;
+        const Run *run;
         k = n;
-        Blk *b = place(t, s, &k, &at, &kind);
+        Blk *b = place(t, s, &k, &at, &run);
         if (b) {
             const uint32_t per = b->block_size / SECTOR;
-            if (at % per || k % per || b->rw(b, at / per, (uint32_t)(k / per), buf, write)) return false;
-        } else if (kind == BROKEN) return false;
+            if (at % per || k % per || (run->crypt ? !ciphered(run, b, s - run->start, at, k, buf, write) : b->rw(b, at / per, (uint32_t)(k / per), buf, write))) return false;
+        } else if (!run || run->kind == BROKEN) return false;
         else if (!write) memset(buf, 0, k * SECTOR);
     }
     return true;
@@ -189,10 +233,10 @@ static int dm_pages(Blk *b, uint64_t lba, const uint64_t *pa, uint32_t n, bool w
     bool ok = !(write && b->ro);
     for (uint32_t k; n && ok; s += (uint64_t)k * PER, pa += k, n -= k) {
         uint64_t some = (uint64_t)n * PER;
-        uint32_t kind;
-        Blk *on = place(t, s, &some, &at, &kind);
+        const Run *run;
+        Blk *on = place(t, s, &some, &at, &run);
         k = (uint32_t)(some / PER);
-        if (on && k) ok = !(at % (on->block_size / SECTOR)) && !on->pages(on, at / (on->block_size / SECTOR), pa, k, write);
+        if (on && k) ok = !(at % (on->block_size / SECTOR)) && (run->crypt ? ciphered_pages(run, on, s - run->start, at, pa, k, write) : !on->pages(on, at / (on->block_size / SECTOR), pa, k, write));
         else k = 1, ok = move(t, s, PER, P2V(*pa), write); /* (a page that is in two places, or none at all) */
     }
     rw_unlock(&d->lock);
@@ -203,9 +247,9 @@ static bool dm_begin(Blk *b, uint64_t lba, const uint64_t *pa, uint32_t n, bool 
     Dm *d = b->dev;
     if ((write && b->ro) || !rw_try(&d->lock, false)) return false;
     uint64_t want = (uint64_t)n * (PAGE / SECTOR), some = want, at;
-    uint32_t kind;
-    Blk *on = d->suspended ? nullptr : place(d->live, lba * (b->block_size / SECTOR), &some, &at, &kind);
-    const bool ok = on && some == want && !(at % (on->block_size / SECTOR)) && on->begin(on, at / (on->block_size / SECTOR), pa, n, write, io);
+    const Run *run;
+    Blk *on = d->suspended ? nullptr : place(d->live, lba * (b->block_size / SECTOR), &some, &at, &run);
+    const bool ok = on && !run->crypt && some == want && !(at % (on->block_size / SECTOR)) && on->begin(on, at / (on->block_size / SECTOR), pa, n, write, io);
     rw_unlock(&d->lock);
     return ok;
 }
@@ -232,9 +276,9 @@ static int dm_trim(Blk *b, const BlkRun *r, uint32_t n)
     const Table *t = hold(d);
     for (uint32_t i = 0; i < n && !e; i++)
         for (uint64_t s = r[i].start * per, left = r[i].count * per, k, at; left && !e; s += k, left -= k) {
-            uint32_t kind;
+            const Run *run;
             k = left;
-            Blk *on = place(t, s, &k, &at, &kind);
+            Blk *on = place(t, s, &k, &at, &run);
             const uint32_t p = on ? on->block_size / SECTOR : 1;
             if (on && on->trim && at % p + k % p == 0) e = on->trim(on, &(BlkRun){at / p, k / p}, 1);
         }
@@ -300,7 +344,7 @@ static void go(Dm *d) /* (dms) with the new table, if there is one */
         for (uint32_t i = 0; i < t->n; i++)
             for (uint32_t k = 0; k < t->r[i].n; k++) {
                 const Blk *b = t->r[i].leg[k].b;
-                trims &= !!b->trim, unit = MAX(unit, b->trim_unit * (b->block_size / SECTOR));
+                trims &= !!b->trim && (!t->r[i].crypt || crypt_discards(t->r[i].crypt)), unit = MAX(unit, b->trim_unit * (b->block_size / SECTOR));
             }
         d->blk.block_size = t->bs, d->blk.nblocks = (last->start + last->len) / (t->bs / SECTOR), d->blk.ro = t->ro;
         d->blk.trim = trims ? dm_trim : nullptr, d->blk.trim_unit = MAX(unit / (t->bs / SECTOR), 1);
@@ -328,6 +372,7 @@ static long table_done(Table *t) /* does it hang together? */
         at += t->r[i].len;
         for (uint32_t k = 0; k < t->r[i].n; k++) {
             t->bs = MAX(t->bs, t->r[i].leg[k].b->block_size);
+            if (t->r[i].crypt) t->bs = MAX(t->bs, crypt_sector(t->r[i].crypt));
             if (t->r[i].leg[k].b->ro && !t->ro) return -EACCES;
         }
     }
@@ -404,10 +449,12 @@ static void table_text(const Table *t, bool table, Out *o)
         char x[STRIPES * 32 + 64] = "";
         size_t n = 0;
         if (r->kind == STRIPED) n = (size_t)(table ? ksnprintf(x, sizeof x, "%u %u ", r->n, r->chunk) : ksnprintf(x, sizeof x, "%u ", r->n));
+        if (r->crypt && table) n = crypt_text(r->crypt, x, sizeof x, false);
         for (uint32_t k = 0; k < r->n && (table || r->kind == STRIPED); k++) {
             const uint64_t dev = part_rdev(r->leg[k].b);
             n += (size_t)ksnprintf(x + n, sizeof x - n, table ? "%u:%u %lu " : "%u:%u ", (unsigned)(dev >> 8 & 0xfff), (unsigned)((dev & 0xff) | (dev >> 12 & 0xfff00)), r->leg[k].off);
         }
+        if (r->crypt && table) n += crypt_text(r->crypt, x + n, sizeof x - n, true);
         if (r->kind == STRIPED && !table) {
             n += (size_t)ksnprintf(x + n, sizeof x - n, "1 ");
             for (uint32_t k = 0; k < r->n; k++) x[n++] = 'A';
@@ -472,10 +519,11 @@ static long command(uint32_t nr, Head *h, const char *in, size_t n, Out *o) /* (
     case VERSIONS: {
         uint32_t *last = nullptr;
         for (unsigned i = 0; i < countof(kinds); i++) {
+            if (i == CRYPT && !crypt_can()) continue;
             uint32_t *e = room(o, 16 + strlen(kinds[i]) + 1);
             if (!e) return 0;
             if (last) *last = (uint32_t)((char *)e - (char *)last);
-            last = e, e[1] = 1, e[2] = 6, memcpy(e + 4, kinds[i], strlen(kinds[i]));
+            last = e, e[1] = 1, e[2] = i == CRYPT ? 17 : 6 /* since when they can do what they can */, memcpy(e + 4, kinds[i], strlen(kinds[i]));
         }
         return 0;
     }
@@ -575,6 +623,12 @@ static long dm_ioctl(File *, uint64_t what, uint64_t arg)
     return r;
 }
 const FileOps dm_ops = {.name = "device-mapper", .ioctl = dm_ioctl};
+const char *dm_name(const Blk *b, char *to, size_t cap) /* what it is called in /dev: "mapper/NAME", or of another disk what that is called */
+{
+    for (const Dm *d = all; d; d = d->next)
+        if (d->top == b) return ksnprintf(to, cap, "mapper/%s", d->name), to;
+    return b->name;
+}
 bool dm_called(const Blk *b, const char *name) /* "mapper/NAME" or "VG/LV" */
 {
     for (const Dm *d = all; d; d = d->next) {

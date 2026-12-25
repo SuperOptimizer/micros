@@ -368,6 +368,7 @@ void sys_disk_event(const Blk *b, const char *more /* lines */); /* it is not wh
 extern const FileOps dm_ops;
 void dm_start(void), dm_told(void);
 bool dm_called(const Blk *b, const char *name);
+const char *dm_name(const Blk *b, char *to, size_t cap);
 /* loop.c */
 extern const FileOps loop_ops, tun_ops; /* and tun.c */
 void loop_start(void);
@@ -478,10 +479,11 @@ struct Vol {
     Blk *b;
     char name[48], label[NAME_MAX + 1]; /* its disk's; and its own, or what the directory is called that it was found a place at */
     Super *sb;
-    const char *type; /* "mfs", "ext4" or "vfat" */
-    uint64_t dev, nblocks;
+    const char *type; /* "mfs", "ext4", "vfat" or "squashfs" */
+    uint64_t dev /* its disk's number */, nblocks;
     uint64_t lba0; /* where block 0 is, in the disk's blocks (or would be: it may be before the beginning) */
     uint32_t clu;  /* so many blocks belong together, from a multiple of that on, and to one file: 1, but on a FAT */
+    bool still;    /* squash.c: nobody can change anything on it */
     bool fat;      /* fat.c: no holes, no owners, and "a" is "A" */
     FatOptions says;
     Node *root;
@@ -503,12 +505,14 @@ long vol_mount(Blk *b, Place over, const char *type, const FatOptions *o);
 static inline uint64_t vol_lba(const Vol *v, uint64_t block) { return v->lba0 + block * (PAGE / v->b->block_size); }
 #define FAT_ODD (1ull << 40) /* a block with a number from there on is in pieces: fat.c */
 bool fat_odd_read(Vol *v, uint64_t disk, uint64_t pa);
+bool squash_read(Vol *v, uint64_t page, uint64_t pa); /* or, of a volume that is packed, all of them: squash.c. Their numbers, less FAT_ODD */
 uint32_t fat_hash(const char *s, size_t len), fat_slots(const char *s, size_t len);
 bool fat_same(const char *a, size_t la, const char *b, size_t lb);
 long fat_name_ok(const Node *dir, const char *s, size_t len);
 long vol_unmount(Vol *v, Mount *m); /* m: the only mount of it, with the caller's reference */
 void vol_close(Vol *v);             /* the last mount of it has gone already */
 long vol_commit(Vol *v); /* all that was logged is on the disk when it returns, with the data it speaks of */
+long vol_grow(Vol *v, uint64_t nblocks);
 bool vol_check(Vol *v);  /* everything written; does what is free add up to all that is nobody's? */
 void vols_trim(void);     /* the disks are told now of what has become free */
 long vol_trim(Vol *v, uint64_t start, uint64_t *len, uint64_t least); /* and of all that is free in *len bytes from start on, in runs of `least` or more: how many */

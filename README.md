@@ -126,6 +126,7 @@ real machine" is how to try, and what it will and will not do to the machine.
   64 bit, `flex_bg`, `meta_bg`, `orphan_file`; files with the old indirect blocks. A disk with something else (`bigalloc`, `inline_data`, encryption, quotas, `casefold`,
   fast commits), and one without extents (ext2, ext3), is left alone, and the kernel says why. An indexed directory loses its index when it changes (`e2fsck -D` makes
   one); attributes of files with names are kept, but not shown.
+  It gets larger while it is mounted (`resize2fs`, `lvextend -r`), as far as `mkfs.ext4` left room for: a thousand times what it was, as a rule.
 - **FAT** (`kernel/fat.c`), 12, 16 and 32, with long names: `mount -t vfat`, as for `/boot/efi`, which Ubuntu mounts at every start, and for USB sticks; never without being asked. `uid=`, `gid=`, `umask=`, `fmask=`,
   `dmask=` and `quiet` are as on Linux, names are UTF-8, and "a" is "A". `fsync` and `sync` can be relied on, and after a power cut the most that is left wrong is clusters that are nobody's, or a file that was being renamed with
   both its names. Not here: exFAT, and names of more than 255 bytes.
@@ -159,9 +160,10 @@ real machine" is how to try, and what it will and will not do to the machine.
   and close-on-exec; pipes, with `splice`, `tee` and `vmsplice` (`kernel/pipe.c`; what goes through them is copied); files without a name until they get one (`O_TMPFILE`), holes and where they are (`fallocate`, `SEEK_HOLE`), leases (`kernel/lease.c`), files by handle on volumes; `/dev/null`, `zero`, `random`, `tty`; poll, select and epoll (level, edge, one-shot, one inside another), eventfd. Mapping a file gives a private copy
   of it, or with `MAP_SHARED` its own pages, to write to as well; `memfd_create` makes a file without a name, which can be sealed. A file on a volume that is mapped shared (`kernel/share.c`) is the disk cache's own
   pages: whoever reads, writes or maps it sees the same at once, and what is written through a mapping goes to the disk like everything else, after some seconds or at `msync` or `fsync`.
-- **Disks made of other disks, or of files.** LVM's volumes (`kernel/dm.c`: Linux's "device mapper", of which there are `linear`, `striped`, `zero` and `error`): Ubuntu's `lvm2` makes, resizes, renames and removes them. Those that are
+- **squashfs** (`kernel/squash.c`), as snaps and live systems are packed: zlib, xz, LZO, LZ4 and Zstandard (`kernel/unpack.c`), attributes too. `microbuild test :squashtest` has Linux pack a tree in each way, and mounts it, and 200 damaged ones.
+- **Disks made of other disks, or of files.** LVM's volumes (`kernel/dm.c`: Linux's "device mapper", of which there are `linear`, `striped`, `crypt`, `zero` and `error`): Ubuntu's `lvm2` makes, resizes, renames and removes them. Those that are
   there when the machine starts the kernel finds by itself, so that `/` may be on one, as Ubuntu Server's installer has it: `root=/dev/mapper/ubuntu--vg-ubuntu--lv`, or by its label. Not: mirrors, snapshots, thin
-  volumes, encryption (LUKS). And files as disks (`/dev/loop*`, `kernel/loop.c`), for `losetup` and `mount -o loop`, with their partitions; what goes there does not go through the cache twice.
+  volumes. Enciphered disks (LUKS 1 and 2, `kernel/crypt.c`) as `cryptsetup` makes them unless told otherwise, AES in XTS mode, by the processor's own instructions; not on AArch64 yet, nor for `/`, as nobody asks for the pass phrase at the start. And files as disks (`/dev/loop*`, `kernel/loop.c`), for `losetup` and `mount -o loop`, with their partitions; what goes there does not go through the cache twice.
 - **Cards whose other end is a program** (`/dev/net/tun`, `kernel/tun.c`), as programs for private networks have them: `tun` and `tap`, `ip tuntap`. Whole packets with their checksums only: nothing is left to the other end to cut up.
 - **Swap** (`kernel/swap.c`): `swapon` and `swapoff`, on a partition or a file on a volume, with priorities. When memory gets short, what a process has for itself and has not used for a while goes there; not what it shares, nor
   what is in `tmpfs`. `madvise(MADV_PAGEOUT)` sends it at once. When there is no more of either, the process that has most ends, as `oom_score_adj` has it, and the kernel's log says so.
@@ -282,7 +284,7 @@ do. The code is about a third larger than clang's; how fast it is has not been m
 though firmware wants one of those: the loader is linked like any other program, and its first bytes are the headers, by hand (`boot/head.S`).
 
 Not there yet: changing the partitions of a disk that has a volume mounted; ext4 with blocks of less than 4 KiB (which `mkfs.ext4` makes on a volume of less than 512 MiB, unless told `-b 4096`);
-`SCHED_DEADLINE`; Landlock; FUSE; squashfs (so no snaps). What is not under a volume's name is gone at reboot.
+`SCHED_DEADLINE`; Landlock; FUSE. What is not under a volume's name is gone at reboot.
 
 ## On a real machine
     microbuild :usb                                         # build/micros.img, 64 MiB
@@ -448,7 +450,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/fs.c          the file tree, descriptors and the file system calls; pipe.c: pipes; initrd.c: the archive it starts as;
                          mount.c: what is mounted where, and for whom; inotify.c: who hears of what happens to files; kmsg.c: what the kernel has said
     kernel/cgroup.c      control groups; tests/glibc/service.c: these, as a service manager uses them; mounts.c: mounts
-    kernel/mfs.c         volumes: the log, free blocks, mounting; ext4.c: Linux's, by the same means; fat.c: FAT; vol.h: what the two share; cache.c: files' contents on them; share.c: these, mapped by programs; swap.c: swap; part.c: disks and partitions, also as files in /dev; dm.c, loop.c: disks made of others, and of files
+    kernel/mfs.c         volumes: the log, free blocks, mounting; ext4.c: Linux's, by the same means; fat.c: FAT; vol.h: what the two share; cache.c: files' contents on them; share.c: these, mapped by programs; swap.c: swap; squash.c, unpack.c: squashfs; part.c: disks and partitions, also as files in /dev; dm.c, crypt.c, loop.c: disks made of others, enciphered, and of files
     user/gpu.c           which GPU is there; include/vfio.h: how a program opens a device; tests/glibc/vfio.c, tests/vfio.sh: devices to try that on
     user/vol.c           volumes from within, for people; tests/glibc/mount.c: what they are put through
     kernel/locks.c       locks on files

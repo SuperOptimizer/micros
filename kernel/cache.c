@@ -203,7 +203,7 @@ static long fill(Node *n, uint64_t at, uint64_t want, bool mark)
         for (uint32_t i = 0; i < k; i++) memset(P2V(list[i]), 0, PAGE);
     else if (disk >= FAT_ODD) {
         for (uint32_t i = 0; i < k && !r; i++)
-            if (!fat_odd_read(n->vol, disk + i, list[i])) r = -EIO;
+            if (!(n->vol->still ? squash_read(n->vol, disk + i - FAT_ODD, list[i]) : fat_odd_read(n->vol, disk + i, list[i]))) r = -EIO;
     } else if (n->vol->b->pages(n->vol->b, vol_lba(n->vol, disk), list, k, false))
         r = -EIO;
     came(n, at, ids, list, k, !r);

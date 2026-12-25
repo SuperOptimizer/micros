@@ -4,7 +4,7 @@
    They are files in /dev, for programs that make volumes and tables. Such a file is the disk itself: a write is with the drive when it returns, and
    there to stay after fsync or when the file is closed. A little of what has been read is kept (`kept`), for programs that read it
    by the word, until somebody writes to the disk. Nobody writes to a disk, or a part of one, that a
-   volume is mounted from, and what somebody has open to write is not mounted. When a program has changed a disk's table it says so (BLKRRPART), and
+   volume is mounted from, and what somebody has open for himself (O_EXCL) is not mounted. When a program has changed a disk's table it says so (BLKRRPART), and
    the disk has other partitions from then on; not while anybody has one of the old ones. */
 #include "fs.h"
 
@@ -256,7 +256,7 @@ bool part_take(Blk *b, int how)
     for (Blk *o = drives; o; o = o->next) {
         const Part *q = o->dev;
         if (q->of != p->of || q->start >= p->start + b->nblocks || p->start >= q->start + o->nblocks) continue;
-        if (q->mounted || (how != TAKE_WRITE && (q->claims || (how != TAKE_UNDER && q->unders)))) free = false;
+        if (how != TAKE_WRITE && (q->mounted || q->claims || (how != TAKE_UNDER && q->unders))) free = false;
     }
     if (free) *(how == TAKE_WRITE ? &p->writers : how == TAKE_CLAIM ? &p->claims : how == TAKE_UNDER ? &p->unders : &p->mounted) += 1;
     if (free && (how == TAKE_MOUNT || how == TAKE_UNDER)) atomic_fetch_add(&p->of->nmounted, 1); /* (what is written to it that way does not count its writes) */
@@ -325,12 +325,26 @@ static long read_kept(Blk *b, uint64_t buf, uint64_t n, uint64_t off)
     mutex_unlock(&kept.lock);
     return r;
 }
+static bool in_use(Blk *b) /* a volume is mounted from there: nobody writes to it but that */
+{
+    const Part *p = b->dev;
+    if (!atomic_load(&p->of->nmounted)) return false;
+    bool r = false;
+    mutex_lock(&taking);
+    for (Blk *o = drives; o && !r; o = o->next) {
+        const Part *q = o->dev;
+        r = q->of == p->of && q->mounted && q->start < p->start + b->nblocks && p->start < q->start + o->nblocks;
+    }
+    mutex_unlock(&taking);
+    return r;
+}
 static long blk_rw(File *f, uint64_t buf, uint64_t n, uint64_t off, bool write)
 {
     enum { ORDER = 6 }; /* so much at a time */
     Blk *b = f->priv;
     uint64_t bs = b->block_size, done = 0, pa;
     if (write && b->ro) return -EPERM;
+    if (write && in_use(b) && (mounts_reap(), in_use(b))) return -EBUSY;
     if (off >= size_of(b)) return write && n ? -ENOSPC : 0;
     n = MIN(n, size_of(b) - off);
     if (!write && !(f->flags & 0x4000 /* O_DIRECT */)) {
@@ -397,6 +411,7 @@ static long blk_ioctl(File *f, uint64_t what, uint64_t arg)
         if (!(f->flags & 3)) return -EBADF;
         if (copy_in(a, arg, sizeof a)) return -EFAULT;
         if (b->ro) return -EPERM;
+        if (in_use(b)) return -EBUSY;
         if (a[0] % b->block_size || a[1] % b->block_size || !a[1] || a[0] + a[1] < a[0] || a[0] + a[1] > size_of(b)) return -EINVAL;
         if ((uint32_t)what == 0x127f) return zeroes(b, a[0] / b->block_size, a[1] / b->block_size);
         return (uint32_t)what == 0x1277 && b->trim ? b->trim(b, &(BlkRun){a[0] / b->block_size, a[1] / b->block_size}, 1) ? -EIO : 0 : -EOPNOTSUPP;
@@ -420,11 +435,8 @@ long blk_open(File *f, bool only /* O_EXCL */)
     Blk *b = part_get(f->node->rdev);
     if (!b) return -ENXIO;
     const bool writes = f->flags & 3;
-    if (writes && !part_take(b, TAKE_WRITE)) {
-        mounts_reap(); /* (a volume that the last one to have it has just let go of) */
-        if (!part_take(b, TAKE_WRITE)) return part_put(b), -EBUSY;
-    }
-    if (only && !part_take(b, TAKE_CLAIM)) {
+    if (writes) part_take(b, TAKE_WRITE);
+    if (only && (mounts_reap() /* (a volume that the last one to have it has just let go of) */, !part_take(b, TAKE_CLAIM))) {
         if (writes) part_leave(b, TAKE_WRITE);
         return part_put(b), -EBUSY;
     }

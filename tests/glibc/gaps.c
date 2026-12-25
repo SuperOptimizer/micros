@@ -18,10 +18,12 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static int failed;
-#define CHECK(x) ((x) ? (void)0 : (void)(printf("gaps: FAILED %s (line %d, errno %d)\n", #x, __LINE__, errno), failed++))
+static volatile int line; /* the last check that began */
+#define CHECK(x) ((line = __LINE__, (x)) ? (void)0 : (void)(printf("gaps: FAILED %s (line %d, errno %d)\n", #x, __LINE__, errno), failed++))
 #define FAILS(x, e) CHECK((errno = 0, (x) == -1 && errno == (e)))
 static const char *dir = "/tmp";
 static char at[256];
@@ -214,6 +216,29 @@ static void aio(void)
     FAILS(syscall(207, ctx), EINVAL);
     CHECK(!close(f) && !unlink(in("aio")));
 }
+/* What a stream's pieces put together, by MSG_MORE or TCP_CORK, do: nothing comes before the last of them, and then all at once. After a fifth of a
+   second they go anyway, so a try that took about that long says nothing, on a machine with much else to do. */
+static int together(int t, int x, int cork)
+{
+    for (int tries = 0; tries < 50; tries++) {
+        char b[64] = "";
+        int on = 1, off = 0;
+        struct timespec from, to;
+        clock_gettime(CLOCK_MONOTONIC, &from);
+        if (cork && setsockopt(t, 6, 3, &on, 4)) return 0;
+        if (send(t, "one ", 4, cork ? 0 : 0x8000) != 4 || (cork && send(t, "piece", 5, 0) != 5)) return 0;
+        usleep(20000);
+        const long early = recv(x, b, 64, MSG_DONTWAIT);
+        if (cork ? setsockopt(t, 6, 3, &off, 4) != 0 : send(t, "piece", 5, 0) != 5) return 0;
+        clock_gettime(CLOCK_MONOTONIC, &to);
+        long all = early > 0 ? early : 0, pieces = 0;
+        for (long n; all < 9; all += n, pieces++)
+            if ((n = recv(x, b + all, 64 - (size_t)all, 0)) <= 0) return 0;
+        if (all != 9 || memcmp(b, "one piece", 9)) return 0;
+        if ((to.tv_sec - from.tv_sec) * 1000 + (to.tv_nsec - from.tv_nsec) / 1000000 < 150) return early < 0 && pieces == 1;
+    }
+    return 1;
+}
 static void socks(void)
 {
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr = {htonl(0x7f000001)}}, none = {.sin_family = AF_UNSPEC};
@@ -241,8 +266,7 @@ static void socks(void)
     }
     t = socket(AF_INET, SOCK_STREAM, 0), one = 1; /* a stream's pieces put together: MSG_MORE, TCP_CORK */
     CHECK(!connect(t, (struct sockaddr *)&a, sizeof a) && (x = accept(ls, NULL, NULL)) >= 0);
-    CHECK(send(t, "one ", 4, 0x8000) == 4 && (usleep(20000), recv(x, b, 64, MSG_DONTWAIT)) < 0 && send(t, "piece", 5, 0) == 5 && recv(x, b, 64, 0) == 9 && !memcmp(b, "one piece", 9));
-    CHECK(!setsockopt(t, 6, 3, &one, 4) && write(t, "a", 1) == 1 && write(t, "b", 1) == 1 && (usleep(20000), recv(x, b, 64, MSG_DONTWAIT)) < 0 && (one = 0, !setsockopt(t, 6, 3, &one, 4)) && recv(x, b, 64, 0) == 2);
+    CHECK(together(t, x, 0) && together(t, x, 1));
     CHECK(send(t, "late", 4, 0x8000) == 4 && recv(x, b, 64, 0) == 4); /* but not for ever */
     int many[200], n = 0; /* that nobody has accepted yet */
     CHECK(!listen(ls, 200));
@@ -407,6 +431,11 @@ static void swaps(const char *where)
     dir = was;
 }
 
+static void stuck(int sig)
+{
+    (void)sig;
+    printf("gaps: STUCK since the check at line %d\n", line), fflush(stdout), _exit(3);
+}
 int main(int argc, char **argv)
 {
     char line[128] = "";
@@ -415,7 +444,7 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "bars")) return bars();
     if (argc > 1 && argv[1][0] == '/') dir = argv[1];
     if (f) (void)!fgets(line, sizeof line, f), fclose(f);
-    me = (int)getpid(), alarm(60), signal(SIGPIPE, SIG_IGN);
+    me = (int)getpid(), signal(SIGALRM, stuck), alarm(60), signal(SIGPIPE, SIG_IGN);
     cores(strstr(line, "micros") != NULL), leases(), told(), aio(), socks(), busy(), grows(), peak(), holes(dir), little();
     if (!access("/test", W_OK) && getpid() != 1) holes("/test"), marked("/test"), swaps("/test"); /* a volume, where there is one */
     if (!getuid()) rights(), ring(), unnamed(), marked(dir), swaps(dir);
