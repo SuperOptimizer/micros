@@ -57,11 +57,11 @@ left. Without an I/O MMU in use the DPU wants a buffer in one piece, so those fo
 | Step | Where it can be tried |
 |---|---|
 | Tables, address spaces, objects (mali.c) | here, done: `test: gpu ok` |
-| `/dev/dri/renderD128`: objects, mmap, sync objects, PRIME | QEMU |
+| `/dev/dri/renderD128`: objects, mmap, sync objects, PRIME (render.c) | QEMU, done, with `gpu=dry`: `render: ok` (tests/glibc/render.c) |
 | Mesa's libraries load, software renderer | QEMU |
 | Power, clocks, product number, reset, cores, address space, the first job (gpu.c) | the Cube, done: `gpu=try` |
 | Faults, memory that comes when it is asked for, jobs that never end, a reset, off and on again | the Cube, done: `gpu=try` |
-| SUBMIT and WAIT_BO | the Cube |
+| SUBMIT and WAIT_BO, of a program | the Cube, done, with `gpu=on`: `render: ok` |
 | Mesa draws into memory, compared with the software renderer | the Cube |
 | `card0`; something moves on the screen | the Cube |
 | Speeds; off when there is nothing to do | the Cube. Up to 384 MHz the first voltage does; above, the owner's word again |

@@ -119,14 +119,15 @@ long file_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64_t fla
     Space *s = p->space;
     DevMap *dm = nullptr;
     uint64_t pa = 0;
+    long piece = 0;
     bool shares = false;
     len = UP(len, PAGE);
     if (file) {
         if ((file->flags & 3) == 1) return file_put(file), -EACCES; /* what is not to be read */
         if (file->ops->map) {
-            long e = (flags & 3) != SHARED || (prot & 4) || !(prot & 3) ? -EINVAL : file->ops->map(file, off, len, prot & 2, &pa);
-            if (!e && !(dm = kmalloc(sizeof *dm))) e = -ENOMEM;
-            if (e) return file_put(file), e;
+            piece = (flags & 3) != SHARED || (prot & 4) || !(prot & 3) ? -EINVAL : file->ops->map(file, off, len, prot & 2, &pa);
+            if (piece >= 0 && !(dm = kmalloc(sizeof *dm))) piece = -ENOMEM;
+            if (piece < 0) return file_put(file), piece;
         } else if ((flags & SHARED) && (prot & 2) && (file->flags & 3) != 2) {
             file_put(file);
             return -EACCES;
@@ -163,7 +164,12 @@ long file_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64_t fla
     if (!r && !vma_add(&s->vmas, addr, addr + len)) r = -ENOMEM;
     if (!r && dm) {
         *dm = (DevMap){addr, addr + len, file, s->devs}, s->devs = dm, file = nullptr;
-        if (uvm_device(s->root, addr, pa, len, prot_flags(prot) | (dm->f->ops->combine ? PTE_WC : PTE_UC))) give_back(s, addr, len), forget(s, addr, addr + len), r = -ENOMEM;
+        const FileOps *ops = dm->f->ops;
+        for (uint64_t done = 0; done < len && !r; done += piece ? (uint64_t)piece : len) {
+            if (done) piece = ops->map(dm->f, off + done, len - done, prot & 2, &pa);
+            if (piece < 0 || uvm_device(s->root, addr + done, pa, piece ? (uint64_t)piece : len - done, prot_flags(prot) | (ops->combine ? PTE_WC : PTE_UC))) r = -ENOMEM;
+        }
+        if (r) give_back(s, addr, len), forget(s, addr, addr + len);
     } else
         kfree(dm);
     bool look = shares && (file->flags & 3) != 2;
@@ -209,6 +215,11 @@ static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64
         File *ring = kind & 1 && !off ? packet_ring(f, UP(len, PAGE)) : nullptr;
         file_put(f);
         if (!(f = ring)) return -EINVAL;
+    }
+    if (f && render_is(f)) {
+        File *object = render_memory(f, &off);
+        file_put(f);
+        if (!(f = object)) return -EINVAL;
     }
     if (f && uring_is(f)) {
         File *ring = kind & 1 ? uring_memory(f, &off, len) : nullptr;

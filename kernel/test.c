@@ -427,6 +427,7 @@ static void test_user(void)
         CHECK(run("limits", "all") == 0); /* control groups with bounds */
         CHECK(run("ipc", "all") == 0);   /* what is shared by a number */
         CHECK(run("nets", "all") == 0);  /* networks of one's own */
+        if (render_there()) CHECK(run("render", "all") == 0); /* a GPU, or something that says it is one */
         CHECK(run("tunnel", "all") == 0); /* a card whose other end is a program */
         thread_sleep(50000000);          /* the kernel buries the last orphan */
         nprocs += 20 + (int)countof(faults) + N;

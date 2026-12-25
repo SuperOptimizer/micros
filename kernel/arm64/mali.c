@@ -1,5 +1,5 @@
 /* The memory of a Mali GPU whose jobs are started by registers (the T820's G57). Here is what can be had without the GPU (gpu.c has it at work): address spaces, and
-   the objects that programs make in them, which are to be offered as Linux's panfrost_drm.h has it, for Mesa. What an entry looks like is known from Linux
+   the objects that programs make in them, which render.c offers as Linux's panfrost_drm.h has it, for Mesa. What an entry looks like is known from Linux
    (io-pgtable-arm.c, the Mali format).
 
    The GPU is not told what is in the processors' caches (the device tree says so: system-coherency 31), so a table is written out to memory after every
@@ -7,7 +7,6 @@
 #include "../fs.h"
 #include "mali.h"
 
-#define BO_BIG 1ull
 enum : uint64_t { BLOCK = 1, TABLE = 3, CACHED = 1 << 2 /* the second kind in MEMATTR */, READS = 1 << 6, WRITES = 1 << 7, OUTER = 2 << 8, NO_RUN = 3ull << 53, WHERE = 0x000000fffffff000ull };
 
 static void write_out(const void *p, uint64_t n)
@@ -146,7 +145,7 @@ static bool show(GpuFile *g, const Hold *h, uint64_t first, uint64_t n)
 }
 void bo_put(Bo *b)
 {
-    if (b && atomic_fetch_sub(&b->refs, 1) == 1) memory_free(b, 0, b->size / PAGE), kfree(b);
+    if (b && atomic_fetch_sub(&b->refs, 1) == 1) memory_free(b, 0, b->size / PAGE), set_put(b->busy), kfree(b);
 }
 /* A place for so much. What is run stays within 16 MiB, as jumps do not leave them: a power of two that is no larger, at a multiple of itself. */
 static bool place(GpuFile *g, Hold *h)
@@ -165,7 +164,7 @@ static bool place(GpuFile *g, Hold *h)
     h->va = at, h->next = *p, *p = h;
     return true;
 }
-static Hold *held(GpuFile *g, uint32_t handle)
+static Hold *held(GpuFile *g, uint32_t handle) /* (not 0) */
 {
     for (Hold *h = g->holds; h; h = h->next)
         if (h->handle == handle) return h;
@@ -179,6 +178,31 @@ static void drop(GpuFile *g, Hold *h) /* (locked) */
     gpu_unmap(g->root, h->va, h->bo->size), gpu_forget(g->root, false);
     bo_put(h->bo), kfree(h);
 }
+static long hold_new(GpuFile *g, Bo *b /* the reference is taken */, uint32_t *handle, uint64_t *va) /* (locked) */
+{
+    Hold *h = kzalloc(sizeof *h);
+    if (!h) return bo_put(b), -ENOMEM;
+    h->bo = b, h->refs = 1;
+    if (!place(g, h)) return bo_put(b), kfree(h), -ENOSPC;
+    if (!(b->flags & BO_HEAP) && !show(g, h, 0, b->size / PAGE)) return drop(g, h), -ENOMEM;
+    do g->numbers++;
+    while (!g->numbers || held(g, g->numbers));
+    *handle = h->handle = g->numbers, *va = h->va;
+    return 0;
+}
+static void let(GpuFile *g, Hold *h) /* (locked) */
+{
+    if (!--h->refs) drop(g, h);
+}
+Hold *hold_get(GpuFile *g, uint32_t handle)
+{
+    mutex_lock(&g->lock);
+    Hold *h = handle ? held(g, handle) : nullptr;
+    if (h) h->refs++;
+    mutex_unlock(&g->lock);
+    return h;
+}
+void hold_put(GpuFile *g, Hold *h) { mutex_lock(&g->lock), let(g, h), mutex_unlock(&g->lock); }
 long bo_create(GpuFile *g, uint64_t size, uint32_t flags, uint32_t *handle, uint64_t *va)
 {
     if (!size || size > GPU_HIGH || (flags & ~(BO_NOEXEC | BO_HEAP)) || (flags & (BO_NOEXEC | BO_HEAP)) == BO_HEAP) return -EINVAL;
@@ -186,19 +210,22 @@ long bo_create(GpuFile *g, uint64_t size, uint32_t flags, uint32_t *handle, uint
     if (size > GPU_HIGH - GPU_LOW || (!(flags & BO_NOEXEC) && size > 16 * MiB)) return -EINVAL;
     const uint64_t n = size / PAGE;
     Bo *b = kzalloc(sizeof *b + n * sizeof *b->pages);
-    Hold *h = kzalloc(sizeof *h);
     if (b) b->refs = 1, b->flags = flags, b->size = size;
-    if (!b || !h || (!(flags & BO_HEAP) && !memory_get(b, 0, n))) return kfree(b), kfree(h), -ENOMEM;
-    h->bo = b;
+    if (!b || (!(flags & BO_HEAP) && !memory_get(b, 0, n))) return kfree(b), -ENOMEM;
     mutex_lock(&g->lock);
-    long r = place(g, h) ? 0 : -ENOSPC;
-    if (r) bo_put(b), kfree(h);
-    else if (!(flags & BO_HEAP) && !show(g, h, 0, n)) drop(g, h), r = -ENOMEM;
-    if (!r) {
-        do g->last++;
-        while (!g->last || held(g, g->last));
-        *handle = h->handle = g->last, *va = h->va;
-    }
+    const long r = hold_new(g, b, handle, va);
+    mutex_unlock(&g->lock);
+    return r;
+}
+long bo_open(GpuFile *g, Bo *b, uint32_t *handle)
+{
+    uint64_t va;
+    long r = 0;
+    mutex_lock(&g->lock);
+    Hold *h = g->holds;
+    while (h && (h->bo != b || !h->handle)) h = h->next;
+    if (h) *handle = h->handle;
+    else atomic_fetch_add(&b->refs, 1), r = hold_new(g, b, handle, &va);
     mutex_unlock(&g->lock);
     return r;
 }
@@ -206,7 +233,7 @@ long bo_close(GpuFile *g, uint32_t handle)
 {
     mutex_lock(&g->lock);
     Hold *h = handle ? held(g, handle) : nullptr;
-    if (h) drop(g, h);
+    if (h) h->handle = 0, let(g, h);
     mutex_unlock(&g->lock);
     return h ? 0 : -EINVAL;
 }
@@ -239,12 +266,33 @@ GpuFile *gpu_file_new(void)
 {
     GpuFile *g = kzalloc(sizeof *g);
     if (g && !(g->root = gpu_space_new())) kfree(g), g = nullptr;
+    if (g) g->refs = 1;
     return g;
 }
-void gpu_file_free(GpuFile *g) /* (nobody uses it, the GPU neither) */
+void gpu_file_close(GpuFile *g)
 {
-    while (g->holds) drop(g, g->holds);
-    gpu_forget(g->root, true), gpu_space_free(g->root), kfree(g);
+    mutex_lock(&g->lock);
+    for (Hold *h = g->holds, *next; h; h = next)
+        if (next = h->next, h->handle) h->handle = 0, let(g, h);
+    mutex_unlock(&g->lock);
+    gpu_file_put(g);
+}
+void gpu_file_put(GpuFile *g)
+{
+    if (atomic_fetch_sub(&g->refs, 1) != 1) return;
+    const bool uses = g->uses;
+    set_put(g->last[0]), set_put(g->last[1]);
+    gpu_forget(g->root, true), gpu_space_free(g->root), kfree(g); /* (its objects are gone: each was held by the program or by a job) */
+    if (uses) gpu_unuse();
+}
+bool gpu_poke(GpuFile *g, uint64_t va, uint32_t v)
+{
+    uint32_t may = 0;
+    mutex_lock(&g->lock);
+    const uint64_t pa = va % 4 ? 0 : gpu_walk(g->root, va, &may);
+    if (pa && may & GPU_WRITE) write_out(P2V(pa), 4), *(volatile uint32_t *)P2V(pa) = v, write_out(P2V(pa), 4); /* (the first: what else is in that line may be newer in memory) */
+    mutex_unlock(&g->lock);
+    return pa && may & GPU_WRITE;
 }
 
 /* ---- and whether that is so ---- */
@@ -304,7 +352,14 @@ int gpu_test(void)
         IS(bo_create(g, 0, 0, &x, &at) == -EINVAL && bo_create(g, PAGE, BO_HEAP, &x, &at) == -EINVAL && bo_create(g, PAGE, 4, &x, &at) == -EINVAL);
         IS(bo_create(g, 17 * MiB, 0, &x, &at) == -EINVAL && bo_create(g, ~0ull, BO_NOEXEC, &x, &at) == -EINVAL && !bo_get(g, 0, nullptr) && !bo_get(g, 99999, nullptr));
         Bo *kept = bo_get(g, h[1], nullptr);
-        gpu_file_free(g);
+        GpuFile *other = gpu_file_new();
+        IS(!bo_open(other, kept, &x) && !bo_open(other, kept, &h[0]) && x == h[0] && atomic_load(&kept->refs) == 3);
+        Hold *job = hold_get(other, x);
+        IS(job && !bo_close(other, x) && !hold_get(other, x) && gpu_walk(other->root, job->va, nullptr) == (kept->pages[0] & ~BO_BIG)); /* it is there as long as a job needs it */
+        IS(!bo_open(other, kept, &h[0]) && h[0] != x);
+        IS(gpu_poke(other, job->va + 8, 77) && ((uint32_t *)P2V(kept->pages[0] & ~BO_BIG))[2] == 77 && !gpu_poke(other, 0, 1));
+        hold_put(other, job), gpu_file_close(other);
+        gpu_file_close(g);
         IS(kept && atomic_load(&kept->refs) == 1);
         bo_put(kept);
     }

@@ -991,8 +991,9 @@ typedef struct {
     long (*read)(File *f, uint64_t buf, uint64_t n, uint64_t off); /* buf: the calling process's memory */
     long (*write)(File *f, uint64_t buf, uint64_t n, uint64_t off);
     long (*ioctl)(File *f, uint64_t cmd, uint64_t arg);
-    long (*map)(File *f, uint64_t off, uint64_t len, bool write, uint64_t *pa); /* a device's: where its memory is, for mmap to map as it is; or an error */
+    long (*map)(File *f, uint64_t off, uint64_t len, bool write, uint64_t *pa); /* a device's: where its memory is, for mmap to map as it is, or an error; more than 0: only so much of it is in one piece, and it is asked for the rest */
     bool combine; /* that is mapped so that writes go there a line at a time */
+    uint64_t (*size)(const File *f); /* where its end is, if it is not in the tree */
     uint32_t (*poll)(File *f, uint32_t stamp[2]); /* what it is ready for now, poll(2)'s bits; none: always for reading and writing. The stamp,
                                for epoll, is another whenever there has been, since the last, [0] more to read, [1] no room to write */
     const char *name; /* what /proc calls one that is not in the tree */
@@ -1215,6 +1216,13 @@ long mem_advise(Space *s, uint64_t addr, uint64_t len, uint64_t how); /* madvise
 int sock_error(File *f); /* what a connection ended with, once */
 typedef struct Uring Uring;
 bool uring_is(const File *f);
+#ifdef __aarch64__
+bool render_is(const File *f); /* arm64/render.c: a GPU for programs */
+File *render_memory(File *f, uint64_t *off); /* what is mapped there of it, and where in that; or null */
+#else
+static inline bool render_is(const File *) { return false; }
+static inline File *render_memory(File *, uint64_t *) { return nullptr; }
+#endif
 File *uring_memory(File *f, uint64_t *off, uint64_t len);
 long uring_files(Uring *r, uint64_t ufds, uint32_t at, uint32_t n);
 long uring_syscall(Proc *p, uint64_t nr, const uint64_t a[6]);

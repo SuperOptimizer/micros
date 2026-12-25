@@ -344,7 +344,7 @@ void gpu_try(void)
         if (ok) words = P2V(b->pages[0]), ok = round_of(g, va, heap + 5 * MiB + 64);
         if (!heat("after it")) ok = false;
         bo_put(b);
-        if (g) gpu_file_free(g);
+        if (g) gpu_file_close(g);
         gpu_unuse();
     }
     kprintf("gpu: %s\n", ok ? "it works" : "it does NOT work yet");

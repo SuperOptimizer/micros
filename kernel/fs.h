@@ -374,6 +374,16 @@ extern const FileOps loop_ops, tun_ops; /* and tun.c */
 void loop_start(void);
 enum { DM_RDEV = DEV(10, 236), LOOP_RDEV = DEV(10, 237), TUN_RDEV = DEV(10, 200) };
 
+/* arm64/render.c: a GPU for programs */
+enum { RENDER_RDEV = DEV(226, 128) };
+#ifdef __aarch64__
+extern const FileOps render_ops;
+bool render_there(void);
+long render_open(File *f);
+#else
+static inline bool render_there(void) { return false; }
+#endif
+
 /* part.c: a disk or a partition as a file */
 extern const FileOps blk_ops;
 uint64_t blk_size(const File *f);

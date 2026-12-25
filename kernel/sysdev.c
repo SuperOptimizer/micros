@@ -104,11 +104,12 @@ static const char *last(const char *path) /* its last name */
 /* ---- a device ---- */
 
 static void number(char *to, size_t cap, uint64_t rdev) { ksnprintf(to, cap, "%u:%u", (unsigned)(rdev >> 8 & 0xfff), (unsigned)((rdev & 0xff) | (rdev >> 12 & 0xfff00))); }
+static bool a_bus(const char *sub) { return !strcmp(sub, "pci") || !strcmp(sub, "platform"); } /* not a class */
 static void links(const Dev *d, bool gone) /* the ways to it from elsewhere */
 {
     char n[24], in[64];
     const char *name = last(d->path);
-    bool bus = !strcmp(d->sub, "pci");
+    bool bus = a_bus(d->sub);
     ksnprintf(in, sizeof in, bus ? "/bus/%s/devices" : "/class/%s", d->sub);
     gone ? drop(walk(in, false), name) : link(in, name, d->path);
     if (d->blk && gone) drop(walk("/block", false), name);
@@ -129,7 +130,7 @@ static void links(const Dev *d, bool gone) /* the ways to it from elsewhere */
     d->rdev = rdev, d->blk = blk, d->id = ++id;
     size_t at = 0;
     if (rdev) {
-        at = (size_t)ksnprintf(d->env, sizeof d->env, "MAJOR=%u\nMINOR=%u\nDEVNAME=%s\n", (unsigned)(rdev >> 8 & 0xfff), (unsigned)((rdev & 0xff) | (rdev >> 12 & 0xfff00)), last(path));
+        at = (size_t)ksnprintf(d->env, sizeof d->env, "MAJOR=%u\nMINOR=%u\nDEVNAME=%s%s\n", (unsigned)(rdev >> 8 & 0xfff), (unsigned)((rdev & 0xff) | (rdev >> 12 & 0xfff00)), rdev == RENDER_RDEV ? "dri/" : "", last(path));
         number(n, sizeof n, rdev), textf(dir, "dev", "%s\n", n);
     }
     va_list ap;
@@ -138,7 +139,7 @@ static void links(const Dev *d, bool gone) /* the ways to it from elsewhere */
     va_end(ap);
     if ((u = put(dir, "uevent", S_IFREG | 0644))) u->made = SYS_UEVENT, u->rdev = (uint64_t)d->id, u->size = PAGE;
     if (*sub) {
-        ksnprintf(up, sizeof up, strcmp(sub, "pci") ? "/class/%s" : "/bus/%s", sub);
+        ksnprintf(up, sizeof up, a_bus(sub) ? "/bus/%s" : "/class/%s", sub);
         walk(up, true), link(path, "subsystem", up), links(d, false);
     }
     /* What it is a part of: the next directory up that is a device itself. */
@@ -146,7 +147,7 @@ static void links(const Dev *d, bool gone) /* the ways to it from elsewhere */
     for (char *s; (s = (char *)last(up)) > up + 1;) {
         s[-1] = 0;
         if (has(walk(up, false), "uevent")) {
-            if (*sub && strcmp(sub, "pci") && !blk) link(path, "device", up);
+            if (*sub && !a_bus(sub) && !blk) link(path, "device", up);
             else if (blk && !has(walk(up, false), "queue")) link(path, "device", up); /* (not from a partition to its disk) */
             break;
         }
@@ -562,6 +563,11 @@ static void sys_small(const char *name, uint64_t rdev)
 {
     char path[WHERE];
     unsigned major = (unsigned)(rdev >> 8);
+    if (rdev == RENDER_RDEV) { /* libdrm looks for it by these names */
+        device("/devices/platform/gpu", "platform", 0, false, "DRIVER=panfrost\nOF_NAME=gpu\nOF_FULLNAME=/gpu\nOF_COMPATIBLE_0=arm,mali-valhall-jm\nOF_COMPATIBLE_N=1\nMODALIAS=of:NgpuT(null)Carm,mali-valhall-jm\n");
+        device("/devices/platform/gpu/drm/renderD128", "drm", rdev, false, "DEVTYPE=drm_minor\nDEVMODE=0666\n");
+        return;
+    }
     const char *sub = major == 1 ? "mem" : major == 4 || major == 5 ? "tty" : "misc";
     ksnprintf(path, sizeof path, major == 4 && rdev >= TTYS0 ? "/devices/platform/serial8250/%s/%s" : "/devices/virtual/%s/%s", sub, name);
     Node *d = device(path, sub, rdev, false, "%s", major == 1 && strcmp(name, "kmsg") ? "DEVMODE=0666\n" : !strcmp(name, "tty") || !strcmp(name, "ptmx") ? "DEVMODE=0666\n" : "");

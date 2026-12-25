@@ -802,7 +802,11 @@ static const struct {
     uint16_t rdev; /* major << 8 | minor, Linux's numbers */
     const FileOps *ops;
 } devs[] = {{"null", 0x103, &null_ops},     {"zero", 0x105, &zero_ops}, {"full", 0x107, &full_ops}, {"random", 0x108, &random_ops}, {"urandom", 0x109, &random_ops}, {"kmsg", 0x10b, &kmsg_ops},
-            {"tty", 0x500, &tty_ops},       {"console", 0x501, &tty_ops}, {"ptmx", 0x502, &ptm_ops}, {"ttyS0", TTYS0, &tty_ops},  {"vfio/vfio", VFIO_RDEV, &vfio_ops}, {"mapper/control", DM_RDEV, &dm_ops}, {"loop-control", LOOP_RDEV, &loop_ops}, {"net/tun", TUN_RDEV, &tun_ops}};
+            {"tty", 0x500, &tty_ops},       {"console", 0x501, &tty_ops}, {"ptmx", 0x502, &ptm_ops}, {"ttyS0", TTYS0, &tty_ops},  {"vfio/vfio", VFIO_RDEV, &vfio_ops}, {"mapper/control", DM_RDEV, &dm_ops}, {"loop-control", LOOP_RDEV, &loop_ops}, {"net/tun", TUN_RDEV, &tun_ops},
+#ifdef __aarch64__
+            {"dri/renderD128", RENDER_RDEV, &render_ops},
+#endif
+};
 
 /* mmap with MAP_SHARED: the file's own pages at va, where there is nothing yet, all of them from now on; there is nothing behind its
    end. Only a file in memory has such pages. What fails leaves some, for the caller to take away. */
@@ -1078,6 +1082,9 @@ static long open_place(Proc *p, Place at /* the references are taken */, uint64_
     if (ops == &kmsg_ops || ops == &kmsg_text_ops) kmsg_open();
     if (ops == &tty_ops || ops == &ptm_ops) r = tty_open(f);
     if (ops == &vfio_ops || ops == &vfio_group_ops || ops == &vfio_bar_ops) r = vfio_open(f);
+#ifdef __aarch64__
+    if (ops == &render_ops) r = render_open(f);
+#endif
     if (!r && ops != &path_ops) inotify_did(n, IN_OPEN);
     if (r || (r = fd_put(p->files, f, 0, -1, flags & O_CLOEXEC)) < 0) file_put(f);
     return r;
@@ -1446,7 +1453,7 @@ static long sys_lseek(Proc *p, uint64_t fd, uint64_t off, uint64_t whence)
             mutex_unlock(&f->lock), file_put(f);
             return r;
         }
-        uint64_t base = whence == 0 ? 0 : whence == 1 ? f->off : whence == 2 ? f->ops == &blk_ops ? blk_size(f) : f->node->size : ~0ull;
+        uint64_t base = whence == 0 ? 0 : whence == 1 ? f->off : whence == 2 ? f->ops == &blk_ops ? blk_size(f) : f->ops->size ? f->ops->size(f) : f->node ? f->node->size : ~0ull : ~0ull;
         if (base == ~0ull || (int64_t)(base + off) < 0)
             r = -EINVAL;
         else
@@ -2719,10 +2726,12 @@ Node *proc_make(void)
     t->proc = p;
     return n;
 }
+static bool apart(uint64_t rdev) { return rdev == VFIO_RDEV || rdev == DM_RDEV || rdev == TUN_RDEV || rdev == RENDER_RDEV || (rdev == TTYS0 && !uart_present()); } /* it is made by itself, or not there */
 static void dev_each(void (*f)(const char *name, uint64_t rdev))
 {
     for (unsigned i = 0; i < countof(devs); i++)
-        if (devs[i].rdev != VFIO_RDEV && devs[i].rdev != DM_RDEV && devs[i].rdev != TUN_RDEV && (devs[i].rdev != TTYS0 || uart_present())) f(devs[i].name, devs[i].rdev);
+        if (!apart(devs[i].rdev)) f(devs[i].name, devs[i].rdev);
+    if (render_there()) f("dri/renderD128", RENDER_RDEV);
     char name[8];
     for (int i = 0; fbcon_rows() && i <= TTYS; i++) ksnprintf(name, sizeof name, "tty%d", i), f(name, 0x400 | (uint64_t)i);
 }
@@ -2769,8 +2778,9 @@ void fs_init(void)
     super_only("nsfs", 0555);
     cgroup_init();
     for (unsigned i = 0; i < countof(devs); i++)
-        if (devs[i].rdev != VFIO_RDEV && devs[i].rdev != DM_RDEV && devs[i].rdev != TUN_RDEV && (devs[i].rdev != TTYS0 || uart_present())) make(dev, devs[i].name, S_IFCHR | (devs[i].ops == &kmsg_ops ? 0644 : devs[i].ops == &loop_ops ? 0660 : 0666))->rdev = devs[i].rdev;
+        if (!apart(devs[i].rdev)) make(dev, devs[i].name, S_IFCHR | (devs[i].ops == &kmsg_ops ? 0644 : devs[i].ops == &loop_ops ? 0660 : 0666))->rdev = devs[i].rdev;
     make(make(dev, "mapper", S_IFDIR | 0755), "control", S_IFCHR | 0600)->rdev = DM_RDEV, make(make(dev, "net", S_IFDIR | 0755), "tun", S_IFCHR | 0666)->rdev = TUN_RDEV;
+    if (render_there()) make(make(dev, "dri", S_IFDIR | 0755), "renderD128", S_IFCHR | 0666)->rdev = RENDER_RDEV;
     dev_each(screen_node);
     if (blks) parts_find();
     parts_each(disk_node, nullptr);
