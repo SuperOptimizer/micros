@@ -30,6 +30,9 @@ static const Put table[] = {
     {POWER, false, 0x2c4, 1 << 25, 0}, {POWER, false, 0x2c4, 1 << 25, 1 << 25}, {POWER, true, 0xb98, 1 << 2, 1 << 2}, {POWER, true, 0xb98, 1 << 2, 0},
     /* its clocks: on, off */
     {GATES, true, 0, 1 << 11, 1 << 11}, {GATES, true, 0, 1 << 11, 0}, {WRAP, false, 0, 1 << 2, 1 << 2}, {WRAP, false, 0, 1 << 2, 0},
+    /* its speed: number 3, 384 MHz, is to have the first voltage, 0.65 V (it has the second to begin with; Linux and the maker's driver both change that);
+       changes are agreed with who sets the voltage; number 3, the most that the first voltage does for */
+    {SPEED, false, 0x160, 0x3c0, 0}, {SPEED, false, 0x9ac, 3, 1}, {SPEED, false, 0x794, 7, 3},
 };
 static int64_t get(uint8_t place, uint32_t reg)
 {
@@ -88,7 +91,13 @@ void gpu_power_off(void)
     if (!quiet || !good) kprintf("gpu: power is off%s\n", good ? "" : ", or not all of it");
     quiet = good && done == ALL_OF_IT, done = NOTHING;
 }
-static bool steps(void)
+static bool speed(uint32_t most) /* as it is, that is a number whose entry says the first voltage, 0.65 V: which clock, and from bit 6 which voltage */
+{
+    const int64_t n = get(SPEED, 0x794) & 7, means = get(SPEED, 0x154 + 4 * (uint32_t)n);
+    if (!quiet || n > most || means != n) kprintf("gpu: speed %lx, its clock and voltage %lx\n", n, means);
+    return n <= most && means == n && volts();
+}
+static bool steps(bool fast)
 {
     /* The voltages first, then the hardware goes by them: the other way round, as Linux has it, what the boot loader left there (0.55 V) would be asked for in between. */
     if (!volts() || !put(VOLTS, 0x4ec, 0x1ff, 0xd0) || !put(VOLTS, 0x4ec, 0x1ff << 16, 0xe0 << 16) || !put(VOLTS, 0x4f0, 0x1ff, 0xf0) || !put(VOLTS, 0x4f0, 0x1ff << 16, 0x100 << 16)) return false;
@@ -117,18 +126,21 @@ static bool steps(void)
     done = ALL_OF_IT;
     if (!put(WRAP, 0, 1 << 2, 1 << 2)) return false;
     udelay(400);
-    /* Its speed stays what it is when the power comes, which is only looked at: number 1, 76.8 MHz, on this chip (0 would be 26 MHz). What a number means is in its entry:
-       which clock, and from bit 6 which voltage; that has to be the first, 0.65 V, which Linux has for up to 384 MHz. */
-    const int64_t speed = get(SPEED, 0x794) & 7, means = get(SPEED, 0x154 + 4 * (uint32_t)speed);
-    if (!quiet || speed > 1 || means != speed) kprintf("gpu: speed %lx, its clock and voltage %lx\n", speed, means);
-    return speed <= 1 && means == speed && volts();
+    /* When the power comes it is number 1, 76.8 MHz, on the Cube. If more is wanted, 3: its entry is as it should be before it is used. */
+    if (!speed(3)) return false;
+    if (!fast) return true;
+    if (!put(SPEED, 0x160, 0x3c0, 0)) return false;
+    if (get(SPEED, 0x154 + 4 * 3) != 3) return kprintf("gpu: speed 3 is not what we know: %lx\n", get(SPEED, 0x154 + 4 * 3)), false;
+    if (!put(SPEED, 0x9ac, 3, 1) || !put(SPEED, 0x794, 7, 3)) return false;
+    udelay(200);
+    return speed(3) && (get(SPEED, 0x794) & 7) == 3;
 }
-bool gpu_power_on(void)
+bool gpu_power_on(bool fast)
 {
     const uint64_t where[PLACES] = {0, board.power, board.volts, board.gates, board.gpu_wrap, board.gpu_speed};
     for (int i = 1; i < PLACES; i++)
         if (!where[i] || (!at[i] && !(at[i] = vm_map_mmio(where[i], 0x3000, PTE_UC)))) return false;
-    if (steps()) return true;
+    if (steps(fast)) return true;
     kprintf("gpu: that was not right: %s\n", done ? "off again" : "it stays off");
     return gpu_power_off(), false;
 }
@@ -147,6 +159,7 @@ int gpu_power_test(void) /* without touching anything: what is not in the table 
     bool t;
     int wrong = 0;
     for (uint32_t v = 0; v < 0x200; v++) wrong += in_table(VOLTS, 0x4ec, 0x1ff, v, &t) != (v == 0xd0), wrong += in_table(VOLTS, 0x4f0, 0x1ff << 16, v << 16, &t) != (v == 0x100);
+    for (uint32_t v = 0; v < 8; v++) wrong += (in_table(SPEED, 0x794, 7, v, &t) != (v == 3)) + (in_table(SPEED, 0x160, 0x3c0, v << 6, &t) != !v);
     wrong += in_table(CHIP, 0x2054, 0x1ff, 0xd0, &t) + in_table(CHIP, 0x201c, 1 << 4, 0, &t) + in_table(CHIP, 0x201c, 0xffff, 0, &t) + in_table(POWER, 0x201c, 1 << 3, 1 << 3, &t);
     wrong += put(VOLTS, 0x4ec, 0x1ff, 0xd1) + put(CHIP, 0x201c, 1 << 5, 1 << 5) + put(POWER, 0x201c, 1 << 3, 1 << 3);
     return wrong;

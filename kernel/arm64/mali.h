@@ -57,7 +57,7 @@ int gpu_run(GpuFile *g, uint64_t at, int part /* 0: pixels, 1: all else */, bool
 void gpu_forget(uint64_t root, bool all); /* its tables have changed, or are to go */
 
 /* unisoc_gpu.c */
-bool gpu_power_on(void); /* false: it is off */
+bool gpu_power_on(bool fast /* 384 MHz, not what it comes up with */); /* false: it is off */
 void gpu_power_off(void);
 int gpu_power_test(void);
 #define GPU_NO_HEAT (-1000000)

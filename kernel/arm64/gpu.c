@@ -8,7 +8,7 @@
 
 static volatile uint32_t *regs;
 #define R(at) regs[(at) / 4]
-enum { ID = 0, INT_RAW = 0x20, INT_CLEAR = 0x24, INT_MASK = 0x28, INT_STAT = 0x2c, COMMAND = 0x30, FLUSH_ID = 0x38, FAULT = 0x3c };
+enum { ID = 0, INT_RAW = 0x20, INT_CLEAR = 0x24, INT_MASK = 0x28, INT_STAT = 0x2c, COMMAND = 0x30, FLUSH_ID = 0x38, FAULT = 0x3c, CYCLES = 0x90 };
 enum { RESET_DONE = 1 << 8, SHADERS = 0x100, TILERS = 0x110, L2S = 0x120, READY = 0x40 /* from what there is */, ON = 0x80, OFF = 0xc0, MOVING = 0x100 };
 enum { RESET = 1, RESET_HARD, COUNT = 5, COUNT_NOT }; /* commands */
 enum { SHADER_CONFIG = 0xf04, JOBS_CONFIG = 0xf00 };
@@ -143,6 +143,7 @@ static bool bring_up(void) /* from whatever it was in */
 }
 static Mutex powers;
 static int users, vec = -1;
+static bool slow; /* the speed it comes up with will do */
 static void ask(void) /* what it is, by the numbers of panfrost_drm.h */
 {
     static const uint16_t at[GPU_FACTS] = {[2] = 0x100, 0x110, 0x120, 0xe00, 0x18, 0x1c, 4, 8, 0xc, 0x10, 0x14, 0xac, 0xa0, 0xa4, 0xa8, 0x300, 0xb0, 0xb4, 0xb8, 0xbc, [39] = 0x310, 0x4c};
@@ -166,7 +167,7 @@ bool gpu_use(void) /* false: there is none, or it does not work */
 {
     static bool said;
     mutex_lock(&powers);
-    bool ok = users || (board.gpu && board.gpu_irq && gpu_power_on());
+    bool ok = users || (board.gpu && board.gpu_irq && gpu_power_on(!slow));
     if (ok && !users) {
         if (!regs) regs = vm_map_mmio(board.gpu, 0x4000, PTE_UC);
         ok = regs;
@@ -272,6 +273,18 @@ static bool heat(const char *when)
     else kprintf("gpu: %s: about %d.%d degrees\n", when, t / 1000, t / 100 % 10);
     return t == GPU_NO_HEAT || t < 50000; /* (well below what would be too warm, as the sensor can be off by some degrees) */
 }
+static uint64_t khz(void) /* what its clock really is, by its own count of it */
+{
+    R(COMMAND) = COUNT;
+    udelay(100);
+    const uint32_t from = R(CYCLES);
+    const uint64_t start = now_ns();
+    udelay(5000);
+    const uint32_t n = R(CYCLES) - from;
+    const uint64_t took = now_ns() - start;
+    R(COMMAND) = COUNT_NOT;
+    return n * 1000000ull / took;
+}
 enum { TO = 512, FAR = 1024 }; /* in the page: what is written to; another job */
 static uint32_t *words;
 static void job_at(uint32_t at, uint64_t to, uint32_t value, uint64_t next)
@@ -331,17 +344,19 @@ void gpu_try(void)
     const char *s = cmdline_get("gpu");
     if (!s || strcmp(s, "try")) return;
     bool ok = heat("before");
-    for (int i = 0; i < 3 && ok; i++) {
+    for (int i = 0; i < 4 && ok; i++) {
         const uint64_t start = now_ns();
+        slow = !i;
         if (!(ok = gpu_use())) break;
-        kprintf("gpu: on, round %d, in %lu us\n", i + 1, (now_ns() - start) / 1000);
+        const uint64_t took = now_ns() - start, clock = khz();
+        kprintf("gpu: on, round %d, in %lu us; its clock is %lu.%lu MHz\n", i + 1, took / 1000, clock / 1000, clock / 100 % 10);
         GpuFile *g = gpu_file_new();
         uint32_t handle, big;
         uint64_t va, heap;
-        Bo *b = g && !bo_create(g, 2 * PAGE, BO_NOEXEC, &handle, &va) && !bo_create(g, 64 * MiB, BO_NOEXEC | BO_HEAP, &big, &heap) ? bo_get(g, handle, nullptr) : nullptr;
-        ok = b && b->pages[1] == b->pages[0] + PAGE; /* (that is luck, but there is nobody else yet) */
+        Bo *b = g && !bo_create(g, 2 * MiB, BO_NOEXEC, &handle, &va) && !bo_create(g, 64 * MiB, BO_NOEXEC | BO_HEAP, &big, &heap) ? bo_get(g, handle, nullptr) : nullptr;
+        ok = b && b->pages[0] & BO_BIG; /* in one piece */
         if (!ok) kprintf("gpu: no memory for that\n");
-        if (ok) words = P2V(b->pages[0]), ok = round_of(g, va, heap + 5 * MiB + 64);
+        if (ok) words = P2V(b->pages[0] & ~BO_BIG), ok = round_of(g, va, heap + 5 * MiB + 64);
         if (!heat("after it")) ok = false;
         bo_put(b);
         if (g) gpu_file_close(g);

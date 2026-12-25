@@ -21,7 +21,7 @@ A register of a block without power or clock does not answer, and the processor 
 3. The GPU's PLL is let go (0x64910000 + 0xa20), then "force shutdown" of its domain (+ 0x2c4, bit 25), then its reset; its clocks; a gate in 0x23000000.
 4. The domain says that it is up: 0x64910000 + 0x500, bits 16 to 20 are 0. Only from then on may 0x23140000 be touched.
 5. The speed: an index in 0x23014000 + 0x794, into 26, 76.8, 153.6, 384, 512, 680 and 850 MHz. What each means is in + 0x154 and on: the clock, and from bit 6 which of the four voltages.
-   When the power comes the Cube has 1, at the first voltage. We leave it there.
+   When the power comes the Cube has 1, at the first voltage. We go to 3 (+ 0x9ac bit 0 first, as Linux does), the most that this voltage does for.
 
 **1 and 2 are about voltages**: the owner of the Cube has agreed to the rail and to these four numbers, and the code refuses all others.
 
