@@ -105,6 +105,14 @@ typedef struct {
     uint32_t gpu_heat_sensor, gpu_heat_gate;
     uint32_t chip_pins, chip_dog, chip_clock, chip_gauge; /* in the power chip */
     uint32_t battery_uah, gauge_uohm;                      /* what the battery holds when it is new, and what its current is measured across */
+    struct {
+        uint64_t spi, spi_gates, spi_clock, i2c, i2c_gates, i2c_clock; /* the clock: the register that says from where */
+        uint8_t stick_power, stick_reset, stick_wake, stick_more[3], touch_reset, touch_irq; /* pins; the three are said to be about power too */
+        uint8_t touch_at;
+        uint16_t wide, high;
+        char stick_supply[12], touch_supply[12];
+    } pads; /* the sticks and the touch screen: unisoc_pads.c */
+    uint64_t usb[12]; /* the controller, then what is around it: unisoc_usb.c */
     int nbuttons;
     Button button[32];
     uint32_t ramlog_size;
@@ -120,6 +128,16 @@ extern Machine board;
 void unisoc_init(void), unisoc_start(void); /* the second as a thread */
 int chip_read(uint32_t reg);                     /* the power chip; -1: no answer */
 bool chip_write(uint32_t reg, uint32_t v);
+typedef struct {
+    char name[9];
+    uint16_t off, volts; /* registers */
+    uint8_t bit;
+    uint16_t mv;
+} Feed; /* a supply */
+const Feed *feed_known(const char *name, int volts);
+bool feed_on(const char *whose, const char *name);
+void feed_off(const char *name);
+int feed_test(void);
 void gpu_try(void);                              /* gpu.c */
 uint64_t unisoc_date(void);                      /* seconds since 1970, or 0 */
 void unisoc_off(void), unisoc_restart(void);     /* they return if they cannot */

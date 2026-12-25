@@ -132,6 +132,58 @@ static void look(void)
         if (is && reg && !strcmp(is, "cpu") && acpi_ncpu < MAX_CPUS) acpi_apic_ids[acpi_ncpu++] = fdt_be32(reg + len - 4) & 0xffffff;
     }
 }
+static bool pin_of(int node, const char *name, uint8_t *pin) /* the processor's, not the power chip's */
+{
+    uint32_t len;
+    const char *p = fdt_prop(node, name, &len);
+    if (!p || len < 12 || fdt_handle(fdt_be32(p)) != fdt_find("sprd,qogirn6pro-gpio", -1) || fdt_be32(p + 4) > 255) return false;
+    return *pin = (uint8_t)fdt_be32(p + 4), true;
+}
+static bool wired(int bus, uint32_t gate, uint32_t clock, uint64_t *gates, uint64_t *from) /* its clocks have the numbers that unisoc_pads.c knows the bits of */
+{
+    uint64_t size;
+    uint32_t len;
+    const char *p = fdt_prop(bus, "clocks", &len);
+    return p && len >= 16 && fdt_be32(p + 4) == gate && fdt_be32(p + 12) == clock && fdt_reg(fdt_handle(fdt_u32(fdt_handle(fdt_be32(p)), "sprd,syscon", 0)), 0, gates, &size) && fdt_reg(fdt_handle(fdt_be32(p + 8)), 0, from, &size);
+}
+static int bus_of(const char *kind, int device)
+{
+    for (int n = -1; device >= 0 && (n = fdt_find(kind, n)) >= 0;)
+        for (int c = -1; (c = fdt_child(n, c)) >= 0;)
+            if (c == device) return n;
+    return -1;
+}
+static void pads(void)
+{
+    typeof(board.pads) *p = &board.pads;
+    uint64_t size, at;
+    int n = fdt_find("sprd,spi-mcu-joy", -1), bus = bus_of("sprd,ums9620-spi", n);
+    const int more = fdt_find("singleadc-joypad", -1);
+    const char *s;
+    if (bus >= 0 && wired(bus, 3, 44, &p->spi_gates, &p->spi_clock) && pin_of(n, "mcu-pwr-gpios", &p->stick_power) && pin_of(n, "reset-gpios", &p->stick_reset) && pin_of(n, "wakeup-gpios", &p->stick_wake) && fdt_reg(bus, 0, &at, &size)) {
+        if ((s = fdt_prop(fdt_handle(fdt_u32(n, "sim-vdd-supply", 0)), "regulator-name", nullptr))) strlcpy(p->stick_supply, s, sizeof p->stick_supply);
+        pin_of(more, "adc-power-ctl1", &p->stick_more[0]), pin_of(more, "adc-power-ctl3", &p->stick_more[1]), pin_of(more, "amux-en-gpios", &p->stick_more[2]);
+        p->spi = at, p->spi_clock += 0x2bc;
+    }
+    n = fdt_find("goodix,gt9xx", -1), bus = bus_of("sprd,qogirn6pro-i2c", n);
+    if (bus >= 0 && wired(bus, 12, 10, &p->i2c_gates, &p->i2c_clock) && pin_of(n, "reset-gpios", &p->touch_reset) && pin_of(n, "irq-gpios", &p->touch_irq) && fdt_reg(bus, 0, &at, &size)) {
+        if ((s = fdt_prop(fdt_handle(fdt_u32(n, "vdd-supply", 0)), "regulator-name", nullptr))) strlcpy(p->touch_supply, s, sizeof p->touch_supply);
+        p->touch_at = (uint8_t)fdt_u32(n, "reg", 0x14), p->wide = (uint16_t)fdt_u32(n, "touchscreen-size-x", 0), p->high = (uint16_t)fdt_u32(n, "touchscreen-size-y", 0);
+        p->i2c = at, p->i2c_clock += 0xa0;
+    }
+}
+static void usb(void)
+{
+    uint64_t size;
+    const int core = fdt_find("sprd,qogirn6pro-dwc3", -1), phy = fdt_find("sprd,qogirn6pro-ssphy", -1), sleep = fdt_find("sprd,qogirn6pro-ipa-sys-power-domain", -1), clocks = fdt_find("sprd,ums9620-ipa-clk", -1);
+    if (core < 0 || phy < 0 || sleep < 0 || clocks < 0) return;
+    const struct {
+        int node;
+        const char *by;
+    } of[] = {{core, nullptr}, {phy, "sprd,syscon-aon-apb"}, {sleep, "ipa-sys-state"}, {phy, "sprd,syscon-ana-g0l"}, {phy, "sprd,syscon-ipa-apb"}, {phy, "sprd,syscon-ipa-dispc1-glb-apb"},
+              {phy, "sprd,syscon-ipa-usb31-dp"}, {phy, "sprd,syscon-ipa-usb31-dptx"}, {sleep, "sprd,syscon-anlg-phy"}, {phy, nullptr}, {clocks, nullptr}};
+    for (unsigned i = 0; i < countof(of); i++) fdt_reg(of[i].by ? fdt_handle(fdt_u32(of[i].node, of[i].by, 0)) : of[i].node, 0, &board.usb[i], &size);
+}
 static void unisoc(void) /* for unisoc.c */
 {
     uint64_t size;
@@ -175,6 +227,7 @@ static void unisoc(void) /* for unisoc.c */
             strlcpy(b->label, strncmp(s, "GPIO ", 5) ? s : s + 5, sizeof b->label);
             b->pin = (uint8_t)fdt_be32(g + 4), b->chip = whose == chip, b->low = fdt_be32(g + 8) & 1;
         }
+    pads(), usb();
 }
 static uint64_t number(int node, const char *name)
 {

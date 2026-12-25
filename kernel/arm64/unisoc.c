@@ -1,8 +1,10 @@
 /* What is Unisoc's in a T820 (UMS9620) and its power chip (UMP9620), as the Anbernic RG Cube has it: the light behind the screen, the buttons, and the
    watchdog, which its boot loader starts and which has to hear from us. Where things are, the device tree says (boot.c). What the registers are and in what
    order they want to be written is known from Linux's drivers (pwm-sprd, gpio-sprd, gpio-pmic-eic-sprd, spi-sprd-adi, and the watchdog's of the Cube's port).
-   Nothing here touches voltages, the charger or fuses; the GPU's rail is another file's (unisoc_gpu.c). */
+   Nothing here touches voltages, the charger or fuses: three supplies can be switched on, as they are. The GPU's rail is another file's (unisoc_gpu.c). */
 #include "../fs.h"
+#include "pads.h"
+#include "dwc3.h"
 
 static volatile uint32_t *gates, *pwm, *pins, *adi;
 
@@ -29,6 +31,52 @@ bool chip_write(uint32_t reg, uint32_t v)
     if (i < 1000) adi[CHIP + reg / 4] = v;
     spin_unlock(&bus, f);
     return i < 1000;
+}
+
+/* ---- supplies of others: on, if the voltage that the chip has for it is the one we know (Linux has the same on the Cube). None is ever given a voltage ---- */
+
+static const Feed feeds[] = {{"vddusb33", 0x21e8, 0x21ec, 0, 3300}, {"vddsim0", 0x217c, 0x2180, 0, 3000}, {"vdd28", 0x201c, 0x21c8, 1, 2800}};
+static uint8_t fed; /* by us */
+const Feed *feed_known(const char *name, int volts) /* null: it is not to be switched on. (volts: what its register says; -1: nothing) */
+{
+    for (const Feed *f = feeds; f < feeds + countof(feeds); f++)
+        if (!strcmp(f->name, name)) return volts >= 0 && 1200 + 10 * (volts & 0xff) == f->mv ? f : nullptr;
+    return nullptr;
+}
+bool feed_on(const char *whose, const char *name) /* false: it is not, or not at its voltage */
+{
+    const Feed *f = feeds;
+    while (f < feeds + countof(feeds) && strcmp(f->name, name)) f++;
+    if (f == feeds + countof(feeds)) return kprintf("%s: what feeds it (%s) is not known: left alone\n", whose, name), false;
+    const int was = chip_read(f->off), volts = chip_read(f->volts), bit = 1 << f->bit, mv = 1200 + 10 * (volts & 0xff);
+    if (was < 0 || volts < 0) return kprintf("%s: the power chip does not answer\n", whose), false;
+    kprintf("%s: %s is %s (%x), at %d.%02d V\n", whose, name, was & bit ? "off" : "on", was, mv / 1000, mv / 10 % 100);
+    if (!feed_known(name, volts)) return kprintf("%s: that is not the voltage we know: left alone\n", whose), false;
+    if (!(was & bit)) return true;
+    chip_write(f->off, (uint32_t)(was & ~bit));
+    udelay(2000);
+    const int is = chip_read(f->off), now = chip_read(f->volts);
+    if (is != (was & ~bit) || now != volts) {
+        chip_write(f->off, (uint32_t)was);
+        return kprintf("%s: %s became %x, at %x: WRONG, off again\n", whose, name, is, now), false;
+    }
+    fed |= (uint8_t)(1 << (f - feeds));
+    return kprintf("%s: %s is on now (%x)\n", whose, name, is), true;
+}
+void feed_off(const char *name) /* if it was us */
+{
+    for (const Feed *f = feeds; f < feeds + countof(feeds); f++) {
+        if (strcmp(f->name, name) || !(fed >> (f - feeds) & 1)) continue;
+        const int v = chip_read(f->off);
+        if (v >= 0) chip_write(f->off, (uint32_t)v | 1u << f->bit), kprintf("%s is off again\n", name);
+        fed &= (uint8_t)~(1 << (f - feeds));
+    }
+}
+int feed_test(void) /* without touching any */
+{
+    int wrong = 0;
+    for (int v = 0; v < 0x100; v++) wrong += (feed_known("vddusb33", v) != nullptr) != (v == 0xd2), wrong += (feed_known("vddsim0", v) != nullptr) != (v == 0xb4), wrong += (feed_known("vdd28", v) != nullptr) != (v == 0xa0);
+    return wrong + (feed_known("vddgpu", 0xa0) != nullptr) + (feed_known("", 0xa0) != nullptr) + (feed_known("vdd28", -1) != nullptr);
 }
 
 /* ---- the watchdog: it goes on as it is, and is told every now and then that we do too ---- */
@@ -177,6 +225,7 @@ static void watch(void *)
     uint64_t fed = now_ns(), asked = fed;
     int said = percent;
     buttons_ready();
+    pads_start(pins); /* (now that nobody else changes the pins any more) */
     kprintf("buttons: %d\n", board.nbuttons);
     for (uint32_t round = 0;; round++) {
         const int chip = board.chip_pins ? chip_read(board.chip_pins) : -1;
@@ -243,5 +292,6 @@ void unisoc_start(void)
     dog_find(), battery(), gpu_look();
     if (board.dpu) screen_look();
     if (dog || board.nbuttons || percent >= 0) thread_spawn(watch, nullptr, "buttons", -1);
+    usb_console();
     gpu_try();
 }

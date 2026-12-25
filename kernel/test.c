@@ -96,10 +96,12 @@ static void test_vm(void)
 
 #ifdef __aarch64__
 #include "arm64/mali.h"
+#include "arm64/pads.h"
 static void test_gpu(void)
 {
     CHECK(!gpu_test());
     CHECK(!gpu_power_test());
+    CHECK(!pads_test() && !feed_test());
     kprintf("test: gpu ok (its tables and objects; no GPU was asked)\n");
 }
 #endif
