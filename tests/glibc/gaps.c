@@ -212,6 +212,13 @@ static void socks(void)
     CHECK(send(t, "one ", 4, 0x8000) == 4 && (usleep(20000), recv(x, b, 64, MSG_DONTWAIT)) < 0 && send(t, "piece", 5, 0) == 5 && recv(x, b, 64, 0) == 9 && !memcmp(b, "one piece", 9));
     CHECK(!setsockopt(t, 6, 3, &one, 4) && write(t, "a", 1) == 1 && write(t, "b", 1) == 1 && (usleep(20000), recv(x, b, 64, MSG_DONTWAIT)) < 0 && (one = 0, !setsockopt(t, 6, 3, &one, 4)) && recv(x, b, 64, 0) == 2);
     CHECK(send(t, "late", 4, 0x8000) == 4 && recv(x, b, 64, 0) == 4); /* but not for ever */
+    int many[200], n = 0; /* that nobody has accepted yet */
+    CHECK(!listen(ls, 200));
+    for (; n < 200; n++)
+        if ((many[n] = socket(AF_INET, SOCK_STREAM, 0)) < 0 || connect(many[n], (struct sockaddr *)&a, sizeof a) || write(many[n], &n, sizeof n) != sizeof n) break;
+    CHECK(n == 200);
+    for (int i = 0, k = -1; i < n; i++, close(k)) CHECK((k = accept(ls, NULL, NULL)) >= 0 && read(k, b, 4) == 4 && !memcmp(b, &i, 4));
+    while (n--) close(many[n]);
     close(s), close(c), close(ls), close(t), close(x);
 }
 static void copy(const char *from, const char *to)

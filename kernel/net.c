@@ -324,7 +324,7 @@ int net_queue(Nic *to, const Piece *p, int np)
     spin_unlock(&q->lock, fl);
     return 0;
 }
-/* One datagram: the protocol's own header (60 bytes at most), then its data in np pieces (2). To `via` if given, else to wherever the routes and ARP say.
+/* One datagram: the protocol's own header (60 bytes at most), then its data in np pieces (NET_PIECES at most). To `via` if given, else to wherever the routes and ARP say.
    TCP's checksum is done here, or by the card, which can also make several segments of one with more data than mss. 0, or -1. */
 enum { WAIT = NET_WAIT, MORE = NET_MORE };
 static size_t part_of(uint8_t *to, size_t n, const Piece *p, int np, size_t off) /* n bytes of them all from `off` on */
@@ -367,10 +367,10 @@ static int ip_out(Ip src, Ip dst, const Via *via, uint8_t proto, uint8_t ttl, co
     const size_t il = four ? 20 : 40;
     const uint8_t tos = (uint8_t)((unsigned)how / NET_TOS);
     uint8_t f[14 + 40 + 60], *ip = f + 14;
-    Piece p[3] = {{f, 14 + il + hlen}};
+    Piece p[NET_PIECES + 1] = {{f, 14 + il + hlen}};
     size_t len = 0;
     NetWay w = {.nic = via ? via->nic : nullptr, .card = via ? via->nic->index : 0};
-    if (hlen > 60 || np > 2 || is4(src) != four || (!via && !(four && NET_CARD_OF(how) && ip_wide(dst) ? net_way_by(NET_CARD_OF(how), dst, &w) : net_way(dst, &w)))) return -1;
+    if (hlen > 60 || np > NET_PIECES || is4(src) != four || (!via && !(four && NET_CARD_OF(how) && ip_wide(dst) ? net_way_by(NET_CARD_OF(how), dst, &w) : net_way(dst, &w)))) return -1;
     Nic *n = w.nic;
     bool self = !n;
     for (int i = 0; i < np; i++) p[i + 1] = data[i], len += data[i].n;

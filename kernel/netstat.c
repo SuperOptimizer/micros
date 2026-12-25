@@ -104,6 +104,21 @@ void net_text(Text *x, int what)
         say(x, "sockets: used %lu\nTCP: inuse %lu orphan %lu tw %lu alloc %lu mem 0\nUDP: inuse %lu mem 0\nUDPLITE: inuse 0\nRAW: inuse 0\nFRAG: inuse 0 memory 0\n", in + udp + n - waits, n - waits, gone, waits, n - waits, udp);
         break;
     }
+    case NET_IGMP: case NET_IGMP6: { /* the groups that each card is in */
+        int at;
+        if (what == NET_IGMP) say(x, "Idx\tDevice    : Count Querier\tGroup    Users Timer\tReporter\n");
+        for (card = 1; net_from(&card, &i); card++) {
+            int n = 0;
+            for (int k = 0; what == NET_IGMP && net_group(k, &ip, &at); k++) n += at == card && is4(ip);
+            if (what == NET_IGMP) say(x, "%d\t%-10s: %5d      V3\n", card, i.name, n);
+            for (int k = 0; net_group(k, &ip, &at); k++) {
+                if (at != card || is4(ip) != (what == NET_IGMP)) continue;
+                if (what == NET_IGMP) say(x, "\t\t\t\t%08X %5d 0:%08X\t\t%d\n", swap((uint32_t)ip), 1, 0, 0);
+                else say(x, "%-4d %-15s %s %5d %08X %d\n", card, i.name, plain(l, ip), 1, 0xc, 0);
+            }
+        }
+        break;
+    }
     case NET_ARP:
         say(x, "IP address       HW type     Flags       HW address            Mask     Device\n");
         for (int k = 0; arp_list(k, &ip, m, &card); k++) {

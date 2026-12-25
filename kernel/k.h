@@ -638,6 +638,7 @@ typedef struct {
     const void *p;
     size_t n;
 } Piece; /* of what goes out, which its driver puts together */
+enum { NET_PIECES = 5 };
 typedef struct { /* what is left to the card of a frame with TCP in it */
     uint16_t at, sum; /* the checksum of all from byte `at` on, to be put `sum` after that, where there is the sum of what it covers besides */
     uint16_t head, mss; /* mss not 0: to be cut up, into frames of so much data, each with the first `head` bytes, put right for it, before that */

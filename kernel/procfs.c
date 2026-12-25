@@ -408,7 +408,7 @@ char *proc_text(const Node *n, const PidNs *ns, size_t *len) /* the caller's to 
         ns_put(u);
         break;
     }
-    case NET_TCP: case NET_UDP: case NET_UNIX: case NET_DEV: case NET_ROUTE: case NET_ARP: case NET_SOCKSTAT: case NET_TCP6: case NET_UDP6: case NET_ADDR6: case NET_ROUTE6: net_text(&x, n->made); break;
+    case NET_TCP: case NET_UDP: case NET_UNIX: case NET_DEV: case NET_ROUTE: case NET_ARP: case NET_SOCKSTAT: case NET_TCP6: case NET_UDP6: case NET_ADDR6: case NET_ROUTE6: case NET_IGMP: case NET_IGMP6: net_text(&x, n->made); break;
     case SYS_TEXT: case SYS_UEVENT: case SYS_NET: case SYS_SEQNUM: case SYS_VT: sys_text(&x, n); break;
     default: cgroup_text(&x, n);
     }
@@ -628,7 +628,7 @@ Node *proc_files_init(Node *(*make)(Node *dir, const char *name, uint32_t mode),
     Node *ipc = make(proc, "sysvipc", S_IFDIR | 0555);
     make(ipc, "shm", S_IFREG | 0444)->made = IPC_SHM, make(ipc, "sem", S_IFREG | 0444)->made = IPC_SEM, make(ipc, "msg", S_IFREG | 0444)->made = IPC_MSG;
     make(proc, "self", S_IFLNK | 0777)->made = PROC_SELF, make(proc, "thread-self", S_IFLNK | 0777)->made = PROC_THREAD_SELF;
-    static const char *const nets[] = {"tcp", "udp", "unix", "dev", "route", "arp", "sockstat", "tcp6", "udp6", "if_inet6", "ipv6_route"};
+    static const char *const nets[] = {"tcp", "udp", "unix", "dev", "route", "arp", "sockstat", "tcp6", "udp6", "if_inet6", "ipv6_route", "igmp", "igmp6"};
     Node *net = make(proc, "net", S_IFDIR | 0555);
     make(net, "pnp", S_IFREG | 0444)->made = PROC_PNP;
     for (unsigned i = 0; i < countof(nets); i++) make(net, nets[i], S_IFREG | 0444)->made = (uint8_t)(NET_TCP + i);

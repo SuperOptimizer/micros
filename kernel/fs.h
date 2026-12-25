@@ -431,7 +431,7 @@ enum { /* Node.made */
     PID_PAGEMAP, PID_MEM, PID_AUXV, PID_SMAPS, IPC_SHM, IPC_SEM, IPC_MSG, SYS_BAR /* a device's memory: vfio.c */, NS_FILE,
     PROC_SELF, PROC_THREAD_SELF, PID_EXE, PID_CWD, PID_ROOT, PID_FD /* number `rdev` */, /* links */
     PID_NS, PID_NSS,
-    NET_TCP, NET_UDP, NET_UNIX, NET_DEV, NET_ROUTE, NET_ARP, NET_SOCKSTAT, NET_TCP6, NET_UDP6, NET_ADDR6, NET_ROUTE6, /* netstat.c */
+    NET_TCP, NET_UDP, NET_UNIX, NET_DEV, NET_ROUTE, NET_ARP, NET_SOCKSTAT, NET_TCP6, NET_UDP6, NET_ADDR6, NET_ROUTE6, NET_IGMP, NET_IGMP6, /* netstat.c */
     NET_KNOB6 /* `rdev`: the card and which */,
     SYS_TEXT /* `link` */, SYS_UEVENT, SYS_NET, SYS_SEQNUM, SYS_VT, SYS_PCI, /* sysdev.c */
     CG_DIR, CG_PROCS, CG_THREADS, CG_CONTROLLERS, CG_CONTROL, CG_STAT, CG_MAX, CG_EVENTS, CG_TYPE, CG_KNOB /* a controller's; rdev: which */, CG_KILL, /* cgroup.c */

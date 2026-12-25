@@ -31,6 +31,9 @@ enum { CLOSED, LISTEN, SYN_SENT, SYN_RCVD, ESTABLISHED, FIN_WAIT_1, FIN_WAIT_2, 
 enum { FIN = 1, SYN = 2, RST = 4, PSH = 8, ACK = 16 };
 #define BUF_ORDER 8
 #define BUF       ((uint32_t)(PAGE << BUF_ORDER))
+#define PART_ORDER 2
+#define PART      ((uint32_t)(PAGE << PART_ORDER)) /* they come and go in parts of so much, */
+#define ROOM      (BUF - PART)                     /* and so there is never more in one than this: what is behind the first byte's part is nobody's */
 #define WSCALE    5 /* our window is told in units of 32 bytes */
 #define MSS       1460
 #define LT(a, b)  ((int32_t)((a) - (b)) < 0)
@@ -72,7 +75,7 @@ struct Tcp {
                                            recover: the mode ends when this is acknowledged */
     Range sacked[RANGES], ahead[RANGES]; /* apart from each other, the latest to change first */
     int nsacked, nahead;
-    uint8_t *sbuf, *rbuf;
+    uint8_t *sbuf[BUF / PART], *rbuf[BUF / PART]; /* null: nothing is there */
     uint32_t s_head, s_len, r_head, r_len;
     uint64_t rto;
     atomic_ulong resend_at, probe_at, end_at, ack_at, held_at; /* times; 0: not set. The clock's thread looks at them without the lock */
@@ -84,7 +87,7 @@ struct Tcp {
     bool corked, more;      /* less than a segment is not to go yet: TCP_CORK, or MSG_MORE with what was written last */
     bool reading, writing;  /* a program's data is being copied */
     WaitQ rwait, wwait, cwait, turn;
-    Tcp *parent, *accept[64]; /* a listener's connections that are ready, oldest first. From here to `came` it is `door` that guards */
+    Tcp *parent, *first, *last, *after; /* a listener's connections that are ready, oldest first; `after`: the next of those. From here to `came` it is `door` that guards */
     int naccept, backlog, nchildren;
     uint32_t came, full; /* for poll's stamp: connections to accept, and how often there was no room for what was written */
     Tcp *next, **prev, *hnext; /* `table`: all there are; those with the same place in `found` */
@@ -141,28 +144,53 @@ static uint32_t range_within(const Range *r, int n, uint32_t a, uint32_t b) /* h
     return sum;
 }
 
-/* One segment out, with no connection behind it needed: what a reset is. Its data is in two pieces, which may be empty. 0, or -1. */
+/* One segment out, with no connection behind it needed: what a reset is. 0, or -1. */
 static int emit(Ip lip, Ip rip, uint16_t lport, uint16_t rport, uint32_t seq, uint32_t ack, uint8_t flags, uint32_t wnd, const uint8_t *opt,
-                size_t optlen, const Piece *data, uint32_t mss, bool more)
+                size_t optlen, const Piece *data, int np, uint32_t mss, bool more)
 {
     uint8_t h[60];
     size_t hl = 20 + optlen;
     put16(h, lport), put16(h + 2, rport), put32(h + 4, seq), put32(h + 8, ack);
     h[12] = (uint8_t)(hl / 4 << 4), h[13] = flags, put16(h + 14, MIN(wnd, 65535)), put16(h + 16, 0), put16(h + 18, 0);
     memcpy(h + 20, opt, optlen);
-    return ip_send(lip, rip, h, hl, data, data && data[0].n ? 2 : 0, mss, more);
+    return ip_send(lip, rip, h, hl, data, np, mss, more);
 }
 static uint32_t heads(Ip ip) { return is4(ip) ? 40 : 60; } /* IP's and TCP's own, before a segment's data */
 static void reset(Ip lip, Ip rip, uint16_t lport, uint16_t rport, uint32_t seq, uint32_t ack, uint8_t flags)
 {
-    emit(lip, rip, lport, rport, seq, ack, flags, 0, nullptr, 0, nullptr, MSS, false);
+    emit(lip, rip, lport, rport, seq, ack, flags, 0, nullptr, 0, nullptr, 0, MSS, false);
+}
+/* The buffers, which are rings: a place in one, how far it goes on from there in one piece, and room for n bytes from there on. */
+static uint8_t *in(uint8_t *const *b, uint32_t at) { return b[at / PART] + at % PART; }
+static uint32_t whole(uint32_t at, uint32_t n) { return MIN(n, PART - at % PART); }
+static bool have(uint8_t **b, uint32_t at, uint32_t n) /* false: there is no memory for it */
+{
+    for (uint32_t k; n; at = (at + k) % BUF, n -= k) {
+        k = whole(at, n);
+        uint64_t pa = b[at / PART] ? 0 : page_alloc(PART_ORDER);
+        if (pa) b[at / PART] = P2V(pa);
+        if (!b[at / PART]) return false;
+    }
+    return true;
+}
+static uint32_t past(uint8_t **b, uint32_t at, uint32_t n) /* the first n bytes are done with: where it begins now. Parts that it has left are given back */
+{
+    for (uint32_t k; n; n -= k) {
+        k = whole(at, n);
+        if (at % PART + k == PART) page_free(V2P(b[at / PART]), PART_ORDER), b[at / PART] = nullptr;
+        at = (at + k) % BUF;
+    }
+    return at;
 }
 /* A segment of a connection, or, with more data than one takes, several that the card makes of it: its flags, and n bytes of the send buffer from `off` past snd_una. -1: it could not go. more: others follow, and ip_push(). */
 static int segment(Tcp *c, uint32_t seq, uint8_t flags, uint32_t off, uint32_t n, bool more)
 {
     uint8_t opt[40];
     size_t ol = 0;
-    uint32_t free = c->rmost > c->r_len ? c->rmost - c->r_len : 0, at = (c->s_head + off) % BUF, n1 = MIN(n, BUF - at);
+    uint32_t free = c->rmost > c->r_len ? c->rmost - c->r_len : 0, at = (c->s_head + off) % BUF;
+    Piece data[NET_PIECES];
+    int np = 0;
+    for (uint32_t done = 0, k; done < n; done += k, at = (at + k) % BUF) k = whole(at, n - done), data[np++] = (Piece){in(c->sbuf, at), k};
     bool syn = flags & SYN;
     if (syn) { /* what we can do; in answer to a SYN, only what that one offered */
         uint32_t most = MIN(MSS, net_mtu(c->rip) - heads(c->rip));
@@ -174,8 +202,7 @@ static int segment(Tcp *c, uint32_t seq, uint8_t flags, uint32_t off, uint32_t n
         opt[0] = opt[1] = 1, opt[2] = 5, opt[3] = (uint8_t)(2 + 8 * k), ol = 4;
         for (int i = 0; i < k; i++, ol += 8) put32(opt + ol, c->ahead[i].a), put32(opt + ol + 4, c->ahead[i].b);
     }
-    if (emit(c->lip, c->rip, c->lport, c->rport, seq, c->rcv_nxt, flags, syn ? free : free >> c->rcv_ws, opt, ol,
-             (Piece[2]){{c->sbuf + at, n1}, {c->sbuf, n - n1}}, c->mss, more)) /* (a SYN's window is in bytes) */
+    if (emit(c->lip, c->rip, c->lport, c->rport, seq, c->rcv_nxt, flags, syn ? free : free >> c->rcv_ws, opt, ol, data, np, c->mss, more)) /* (a SYN's window is in bytes) */
         return -1;
     c->adv = free, c->owed = 0, unset(&c->ack_at);
     if (n) c->answers = c->asked, c->asked = false;
@@ -188,7 +215,10 @@ static void ack(Tcp *c) { segment(c, c->snd_nxt, ACK, 0, 0, false); }
 static void put(Tcp *c)
 {
     if (atomic_fetch_sub(&c->refs, 1) != 1) return;
-    page_free(V2P(c->sbuf), BUF_ORDER), page_free(V2P(c->rbuf), BUF_ORDER);
+    for (uint32_t i = 0; i < BUF / PART; i++) {
+        if (c->sbuf[i]) page_free(V2P(c->sbuf[i]), PART_ORDER);
+        if (c->rbuf[i]) page_free(V2P(c->rbuf[i]), PART_ORDER);
+    }
     if (c->keeps) net_put(c->net);
     kfree(c);
 }
@@ -334,7 +364,7 @@ static void acked(Tcp *c, uint32_t ackn) /* everything before ackn */
 {
     uint32_t n = ackn - c->snd_una, bytes = MIN(n, c->s_len);
     if (bytes && !ROOMY(c)) c->writable = true;
-    c->s_head = (c->s_head + bytes) % BUF, c->s_len -= bytes, c->snd_una = ackn;
+    c->s_head = past(c->sbuf, c->s_head, bytes), c->s_len -= bytes, c->snd_una = ackn;
     int k = 0;
     for (int i = 0; i < c->nsacked; i++)
         if (LT(ackn, c->sacked[i].b)) c->sacked[k++] = (Range){LT(c->sacked[i].a, ackn) ? ackn : c->sacked[i].a, c->sacked[i].b};
@@ -416,16 +446,11 @@ static void options(Tcp *c, const uint8_t *s, size_t hl, bool syn)
 static Tcp *alloc(void)
 {
     Tcp *c = kzalloc(sizeof *c);
-    uint64_t a = c ? page_alloc(BUF_ORDER) : 0, b = a ? page_alloc(BUF_ORDER) : 0;
-    if (!b) {
-        if (a) page_free(a, BUF_ORDER);
-        kfree(c);
-        return nullptr;
-    }
-    c->sbuf = P2V(a), c->rbuf = P2V(b), c->net = net_ref(net_now()), c->keeps = true;
+    if (!c) return nullptr;
+    c->net = net_ref(net_now()), c->keeps = true;
     atomic_store(&c->refs, 1);
     c->mss = 536, c->rcv_ws = WSCALE, c->sack = true, c->rto = 1000 * MS, c->cwnd = 10 * MSS, c->ssthresh = BUF;
-    c->smost = c->rmost = BUF, c->idle = 7200000 * MS, c->gap = 75000 * MS, c->most = 9;
+    c->smost = c->rmost = ROOM, c->idle = 7200000 * MS, c->gap = 75000 * MS, c->most = 9;
     return c;
 }
 static void heard(Tcp *c)
@@ -441,15 +466,17 @@ static void established(Tcp *c)
     c->lost = c->again = c->recover = c->snd_una, c->wnd_seq = c->rcv_nxt;
     spin_acquire(&door);
     Tcp *l = c->parent;
-    if (l) l->accept[l->naccept++] = c, l->came++, wq_wake(&l->cwait, ALL); /* a listener's: ready to be accepted */
+    if (l) *(l->naccept++ ? &l->last->after : &l->first) = c, l->last = c, l->came++, wq_wake(&l->cwait, ALL); /* a listener's: ready to be accepted */
     spin_release(&door);
     wq_wake(&c->cwait, ALL), wq_wake(&c->wwait, ALL);
 }
 
-static void store(Tcp *c, uint32_t off, const uint8_t *data, uint32_t n) /* in the receive buffer, off past what is ready there */
+static bool store(Tcp *c, uint32_t off, const uint8_t *data, uint32_t n) /* in the receive buffer, off past what is ready there. false: there is no memory, and it is as if it had not come */
 {
-    uint32_t at = (c->r_head + c->r_len + off) % BUF, n1 = MIN(n, BUF - at);
-    memcpy(c->rbuf + at, data, n1), memcpy(c->rbuf, data + n1, n - n1);
+    uint32_t at = (c->r_head + c->r_len + off) % BUF;
+    if (!have(c->rbuf, at, n)) return false;
+    for (uint32_t k; n; at = (at + k) % BUF, data += k, n -= k) k = whole(at, n), memcpy(in(c->rbuf, at), data, k);
+    return true;
 }
 static void ready(Tcp *c, uint32_t n) /* n more bytes there are ready, and what had come ahead of its turn and follows them */
 {
@@ -580,7 +607,7 @@ void tcp_in(Ip src, Ip dst, const uint8_t *s, size_t len, bool good)
     /* What is before rcv_nxt we have: it is cut off, and the other side told, as it is when it asks with nothing new
        whether we are still there. What is after it is `off` ahead of its turn. */
     bool fin = fl & FIN, bare = !n && !(fl & (SYN | FIN)), want_ack = fl & (SYN | FIN); /* (want_ack: at once) */
-    uint32_t off = 0, room = BUF - c->r_len, old = c->rcv_nxt - seq;
+    uint32_t off = 0, room = ROOM - c->r_len, old = c->rcv_nxt - seq;
     if (fl & RST) {
         if (c->state == TIME_WAIT) goto out; /* (all went well, and may still be unread: some late copy of ours found the other side gone) */
         if (seq == c->rcv_nxt) finish(c, c->state == SYN_RCVD ? ECONNREFUSED : ECONNRESET);
@@ -648,10 +675,11 @@ void tcp_in(Ip src, Ip dst, const uint8_t *s, size_t len, bool good)
         if (take < n) fin = false;
         if (off || take < n || c->nahead) want_ack = true; /* the other side is to know of every hole and of every one that is filled */
         if (n > c->seg) c->seg = MIN(n, MSS); /* (what comes may be several segments that the card, or the other side of it, made one of) */
+        if (take && !store(c, off, data, take)) take = 0, fin = false;
         if (take && !off)
-            store(c, 0, data, take), ready(c, take), c->owed += take;
+            ready(c, take), c->owed += take;
         else if (take && range_add(c->ahead, &c->nahead, seq, seq + take))
-            store(c, off, data, take), atomic_fetch_add(&n_ahead, 1);
+            atomic_fetch_add(&n_ahead, 1);
         n = take;
     } else if (n)
         fin = false;
@@ -796,10 +824,11 @@ long tcp_bind(Tcp *c, Ip ip, uint16_t port, bool early)
 }
 long tcp_listen(Tcp *c, int backlog)
 {
+    enum { MOST = 4096 }; /* (somaxconn) */
     uint64_t f = spin_lock(&c->lock);
     spin_acquire(&door), spin_acquire(&table);
     long r = (c->state != CLOSED && c->state != LISTEN) || c->rip ? -EINVAL : c->lport ? 0 : bind_locked(c, all_of(c), 0);
-    if (!r) c->state = LISTEN, c->backlog = MIN(MAX(backlog, 1), (int)countof(c->accept)), hash_in(c, c->lip, 0, 0);
+    if (!r) c->state = LISTEN, c->backlog = backlog < 0 || backlog > MOST ? MOST : MAX(backlog, 1), hash_in(c, c->lip, 0, 0);
     spin_release(&table), spin_release(&door);
     spin_unlock(&c->lock, f);
     return r;
@@ -847,8 +876,7 @@ Tcp *tcp_accept(Tcp *l, bool nonblock, long *err)
         else if (l->state != LISTEN) /* (shut down by another thread) */
             *err = -EINVAL;
     if (!*err) {
-        c = l->accept[0];
-        memmove(l->accept, l->accept + 1, (size_t)--l->naccept * sizeof l->accept[0]);
+        c = l->first, l->first = c->after, l->naccept--;
         spin_acquire(&table);
         c->parent = nullptr, l->nchildren--;
         spin_release(&table);
@@ -902,9 +930,10 @@ again:
     else if (!r && !c->r_len && c->state == CLOSED && !c->rcv_fin && !c->rip)
         r = -ENOTCONN;
     while (!r && c->r_len > skip && done < n) {
-        uint32_t take = (uint32_t)MIN(n - done, MIN(c->r_len - skip, CHUNK)), at = (c->r_head + skip) % BUF, n1 = MIN(take, BUF - at);
+        uint32_t take = (uint32_t)MIN(n - done, MIN(c->r_len - skip, CHUNK)), at = (c->r_head + skip) % BUF;
         spin_unlock(&c->lock, f);
-        bool bad = copy_out(ubuf + done, c->rbuf + at, n1) || copy_out(ubuf + done + n1, c->rbuf, take - n1);
+        bool bad = false;
+        for (uint32_t some = 0, k; some < take && !bad; some += k, at = (at + k) % BUF) k = whole(at, take - some), bad = copy_out(ubuf + done + some, in(c->rbuf, at), k);
         f = spin_lock(&c->lock);
         if (bad) {
             r = -EFAULT;
@@ -915,7 +944,7 @@ again:
             skip += take;
             continue;
         }
-        c->r_head = (at + take) % BUF, c->r_len -= take;
+        c->r_head = past(c->rbuf, c->r_head, take), c->r_len -= take;
         const uint32_t free = c->rmost > c->r_len ? c->rmost - c->r_len : 0;
         if (c->state != CLOSED && !c->rcv_fin && free > c->adv && (free - c->adv >= c->rmost / 4 || (c->adv < 2u * MSS && free >= 2u * MSS))) ack(c); /* the window has opened */
     }
@@ -954,12 +983,14 @@ long tcp_write(Tcp *c, uint64_t ubuf, uint64_t n, bool nonblock, bool more)
             if (r) break;
             continue;
         }
-        uint32_t take = (uint32_t)MIN(n - done, MIN(c->smost - c->s_len, CHUNK)), at = (c->s_head + c->s_len) % BUF, n1 = MIN(take, BUF - at);
+        uint32_t take = (uint32_t)MIN(n - done, MIN(c->smost - c->s_len, CHUNK)), at = (c->s_head + c->s_len) % BUF;
+        const bool mem = have(c->sbuf, at, take);
         spin_unlock(&c->lock, f);
-        bool bad = copy_in(c->sbuf + at, ubuf + done, n1) || copy_in(c->sbuf, ubuf + done + n1, take - n1);
+        bool bad = !mem;
+        for (uint32_t some = 0, k; some < take && !bad; some += k, at = (at + k) % BUF) k = whole(at, take - some), bad = copy_in(in(c->sbuf, at), ubuf + done + some, k);
         f = spin_lock(&c->lock);
         if (bad) {
-            r = -EFAULT;
+            r = mem ? -EFAULT : -ENOMEM;
             break;
         }
         if (unwritable(c)) continue; /* meanwhile: it is not to go after all */
@@ -991,7 +1022,7 @@ static Tcp *child(Tcp *l) /* one that wanted in and now never will; with a refer
 static void deafen(Tcp *c) /* its lock held, which is let go meanwhile: nobody comes in from now on */
 {
     spin_acquire(&door);
-    c->state = CLOSED, c->naccept = 0;
+    c->state = CLOSED, c->naccept = 0, c->first = nullptr;
     wq_wake(&c->cwait, ALL);
     spin_release(&door);
     spin_release(&c->lock); /* (interrupts stay off) */
@@ -1006,8 +1037,8 @@ void tcp_want(Tcp *c, TcpWant what, uint64_t v)
 {
     uint64_t f = spin_lock(&c->lock);
     switch (what) {
-    case TCP_SMOST: c->smost = (uint32_t)MIN(MAX(v, 4608), BUF), c->news = c->writable = true; break;
-    case TCP_RMOST: c->rmost = (uint32_t)MIN(MAX(v, 8192), BUF); break;
+    case TCP_SMOST: c->smost = (uint32_t)MIN(MAX(v, 4608), ROOM), c->news = c->writable = true; break;
+    case TCP_RMOST: c->rmost = (uint32_t)MIN(MAX(v, 8192), ROOM); break;
     case TCP_RPATIENCE: case TCP_WPATIENCE: c->patience[what == TCP_WPATIENCE] = v; break;
     case TCP_HARD: c->hard = v; break;
     case TCP_IDLE: c->idle = v; break;
