@@ -105,6 +105,13 @@ typedef struct {
     uint32_t gpu_heat_sensor, gpu_heat_gate;
     uint32_t chip_pins, chip_dog, chip_clock, chip_gauge; /* in the power chip */
     uint32_t battery_uah, gauge_uohm;                      /* what the battery holds when it is new, and what its current is measured across */
+    struct {
+        uint64_t spi, spi_gates, spi_clock, i2c, i2c_gates, i2c_clock; /* the clock: the register that says from where */
+        uint8_t stick_power, stick_reset, stick_wake, stick_more[3], touch_reset, touch_irq; /* pins; the three are said to be about power too */
+        uint8_t touch_at;
+        uint16_t wide, high;
+        char stick_supply[12], touch_supply[12];
+    } pads; /* the sticks and the touch screen: unisoc_pads.c */
     int nbuttons;
     Button button[32];
     uint32_t ramlog_size;

@@ -3,6 +3,7 @@
    order they want to be written is known from Linux's drivers (pwm-sprd, gpio-sprd, gpio-pmic-eic-sprd, spi-sprd-adi, and the watchdog's of the Cube's port).
    Nothing here touches voltages, the charger or fuses; the GPU's rail is another file's (unisoc_gpu.c). */
 #include "../fs.h"
+#include "pads.h"
 
 static volatile uint32_t *gates, *pwm, *pins, *adi;
 
@@ -177,6 +178,7 @@ static void watch(void *)
     uint64_t fed = now_ns(), asked = fed;
     int said = percent;
     buttons_ready();
+    pads_start(pins); /* (now that nobody else changes the pins any more) */
     kprintf("buttons: %d\n", board.nbuttons);
     for (uint32_t round = 0;; round++) {
         const int chip = board.chip_pins ? chip_read(board.chip_pins) : -1;
