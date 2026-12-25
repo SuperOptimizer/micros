@@ -394,7 +394,7 @@ static long attach(Proc *p, int tid, bool seize, uint64_t addr, uint64_t opts)
         Proc *q;
         uint64_t f = spin_lock(&procs);
         Thread *t = thread_of(tid, &q);
-        long e = !t || q->exiting ? -ESRCH : q == p || !cred_sees(q) || t->traced ? -EPERM : 0;
+        long e = !t || q->exiting ? -ESRCH : q == p || !cred_sees(q) || t->traced || t->helper ? -EPERM : 0;
         if (!e && q->execing) e = -EAGAIN;
         if (!e) {
             if (t->trace) kfree(r->fp), kfree(r), r = t->trace; /* (someone has just let go of it) */

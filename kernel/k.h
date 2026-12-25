@@ -421,6 +421,9 @@ struct Thread {
     uint64_t sigwaits;                      /* what sigtimedwait waits for: wanted, even if it would do nothing */
     uint64_t sigmask, sigpending, sigsaved; /* blocked; sent to this thread; the mask to go back to after sigsuspend and its like */
     bool restore_mask;
+    bool helper;       /* one of the kernel's own among a process's: it never runs any of its code (uring.c) */
+    bool nowait;       /* what would wait and can be cut short does not begin to */
+    struct File *lent; /* a file that has a number for this thread only */
     bool kbuf;         /* what it now hands to a file's read or write is the kernel's own memory */
     int still;         /* it has a file locked: a fault may not wait for one (share.c) */
     bool as_real;      /* access: what the real user may is asked for */
@@ -905,7 +908,7 @@ enum { EPERM = 1, ENOENT = 2, ESRCH = 3, EINTR = 4, EIO = 5, ENXIO = 6, E2BIG = 
        EMFILE = 24, ENOTTY = 25, ETXTBSY = 26, EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EPIPE = 32, ESTALE = 116, EDOM = 33, ERANGE = 34, EDEADLK = 35, ENAMETOOLONG = 36, ENOLCK = 37, ENOSYS = 38, ENODATA = 61,
        ENOTEMPTY = 39, ELOOP = 40, EOVERFLOW = 75, ENOTSOCK = 88, EDESTADDRREQ = 89, EMSGSIZE = 90, EPROTOTYPE = 91, EPROTONOSUPPORT = 93, EOPNOTSUPP = 95,
        EAFNOSUPPORT = 97, ENOPROTOOPT = 92, ESOCKTNOSUPPORT = 94, ECANCELED = 125, EADDRINUSE = 98, EADDRNOTAVAIL = 99, ENETDOWN = 100, ENETUNREACH = 101, ECONNABORTED = 103, ECONNRESET = 104, ENOBUFS = 105,
-       EISCONN = 106, ENOTCONN = 107, ETIMEDOUT = 110, ECONNREFUSED = 111, EHOSTUNREACH = 113, EALREADY = 114, EINPROGRESS = 115,
+       EISCONN = 106, ENOTCONN = 107, ETIMEDOUT = 110, ECONNREFUSED = 111, EHOSTUNREACH = 113, EALREADY = 114, EBADFD = 77, EINPROGRESS = 115,
        ERESTART = 512, ENOHAND = 514 /* the same, but if a handler has run it fails with EINTR whatever that one says */, EREST = 516 /* and it goes on for the time that was left */, EIDRM = 43, ENOMSG = 42 };
 
 /* fs.c: files. One tree, in memory, that starts as the initrd's contents; pipes; what each process has open. */
@@ -1132,6 +1135,13 @@ void shm_mapped(Space *s, void *at, void *m, uint64_t addr, uint64_t len);
 long mem_unmap(Space *s, uint64_t addr, uint64_t len);
 long aio_syscall(Proc *p, uint64_t nr, const uint64_t a[6]);
 void aio_drop(Space *s);
+long mem_advise(Space *s, uint64_t addr, uint64_t len, uint64_t how); /* madvise */
+int sock_error(File *f); /* what a connection ended with, once */
+typedef struct Uring Uring;
+bool uring_is(const File *f);
+File *uring_memory(File *f, uint64_t *off, uint64_t len);
+long uring_files(Uring *r, uint64_t ufds, uint32_t at, uint32_t n);
+long uring_syscall(Proc *p, uint64_t nr, const uint64_t a[6]);
 bool packet_is(File *f); /* packet.c */
 File *packet_ring(File *f, uint64_t len);
 long file_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64_t flags, File *file, uint64_t off, void *at, void *m); /* sys.c */
@@ -1201,6 +1211,7 @@ struct Proc {
     /* its threads and its signals: under `sig` */
     Spin sig;
     Thread *threads;
+    int nhelpers;            /* of its threads those that are the kernel's: when there are only these it ends */
     int nthreads, unreaped;  /* unreaped: ended, and not yet freed by the reaper */
     bool exiting;            /* every thread but `survivor` is to end: the process is ending (no survivor), or one thread's exec takes it over */
     Thread *survivor;
@@ -1236,6 +1247,7 @@ void proc_init(void);
 Proc *proc_spawn(const char *path, const char *const argv[], int cpu); /* a program of the tree, with the console; or null */
 int proc_wait(Proc *p);       /* its end, as wait(2) tells it: exit code << 8, or the signal that killed it; frees p */
 [[noreturn]] void proc_exit(int status);   /* the whole process, every thread */
+bool proc_helper(Proc *p, void (*fn)(void *), void *arg, const char *name); /* a thread of p's, the running process, that only does kernel work, and ends with thread_die once p->exiting; false: there is none */
 [[noreturn]] void thread_die(int status);  /* the calling thread; with it the process, if it is the last */
 void proc_kill_threads(Proc *p, Thread *survivor, int status); /* p->sig held: all but survivor are to end */
 bool proc_trap(Frame *f);     /* an exception in a process or in a copy on its behalf: true if the instruction can go on */

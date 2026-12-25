@@ -519,7 +519,7 @@ int wq_wait(WaitQ *q, Spin *l, uint64_t deadline_ns, unsigned intr)
     Thread *t = this_thread();
     Cpu *c = t->cpu;
     spin_acquire(&c->lock);
-    if (intr & atomic_load(&t->attention)) { /* looked at under the lock thread_attention takes after setting it */
+    if ((intr & atomic_load(&t->attention)) || (t->nowait && (intr & ATT_SIG))) { /* looked at under the lock thread_attention takes after setting it */
         spin_release(&c->lock);
         return INTERRUPTED;
     }

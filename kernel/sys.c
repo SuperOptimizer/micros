@@ -205,6 +205,11 @@ static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64
         file_put(f);
         if (!(f = ring)) return -EINVAL;
     }
+    if (f && uring_is(f)) {
+        File *ring = kind & 1 ? uring_memory(f, &off, len) : nullptr;
+        file_put(f);
+        if (!(f = ring)) return -EINVAL;
+    }
     if (kind == 3) { /* SHARED_VALIDATE: nothing that is not known */
         if (flags & ~known) return f ? file_put(f) : (void)0, -EOPNOTSUPP;
         flags &= ~2ull;
@@ -466,6 +471,8 @@ bool stack_grow(Space *s, uint64_t va) /* (a page fault) there is nothing at va:
     mutex_unlock(&s->lock);
     return r;
 }
+static long madvise(Space *s, uint64_t addr, uint64_t len, uint64_t how);
+long mem_advise(Space *s, uint64_t addr, uint64_t len, uint64_t how) { return madvise(s, addr, len, how); }
 static long madvise(Space *s, uint64_t addr, uint64_t len, uint64_t how)
 {
     enum { DONTNEED = 4, DONTFORK = 10, DOFORK = 11, WIPEONFORK = 18, KEEPONFORK = 19, POPULATE_READ = 22, POPULATE_WRITE = 23 };
@@ -987,6 +994,7 @@ static long call(Frame *f) /* the call it was, or -1 if it is not one to be made
     case 318: r = sys_getrandom(a, b, c); break;
     case 434: r = pidfd_open(p, a, b); break;
     case 312: r = sys_kcmp((int)a, (int)b, (int)c, d, arg[4]); break;
+    case 425: case 426: case 427: r = uring_syscall(p, nr, arg); break;
     case 206: case 207: case 208: case 209: case 210: case 333: r = aio_syscall(p, nr, arg); break;
     default:
         if (fs_syscall(p, nr, arg, &r) || sock_syscall(p, nr, arg, &r) || epoll_syscall(p, nr, arg, &r) || ipc_syscall(p, nr, arg, &r)) break;

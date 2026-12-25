@@ -605,6 +605,12 @@ static long sock_msg(File *f, uint64_t umsg, uint64_t flags, bool send)
     return total;
 }
 
+int sock_error(File *f)
+{
+    if (f->ops != &sock_ops) return 0;
+    Sock *s = f->priv;
+    return s->type == STREAM ? tcp_error(s->tcp) : (int)-refusal(s);
+}
 bool sock_is(File *f) { return f->ops == &sock_ops || f->ops == &local_ops || netlink_is(f) || packet_is(f); }
 static long option6(Sock *s, uint64_t opt, uint64_t uval, uint64_t ulen) /* setsockopt's, level IPPROTO_IPV6; one that is not known does nothing */
 {

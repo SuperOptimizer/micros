@@ -615,7 +615,7 @@ Node *proc_files_init(Node *(*make)(Node *dir, const char *name, uint32_t mode),
         n = make(make_path(make, sys, knobs[i].dir), knobs[i].name, S_IFREG | 0644), n->made = PROC_KNOB;
         if ((n->link = kzalloc(KNOB))) memcpy(n->link, knobs[i].text, strlen(knobs[i].text));
         for (unsigned c = 0; c < countof(known); c++)
-            if (!strcmp(knobs[i].name, known[c])) knobs_at[c] = n;
+            if (!knobs_at[c] && !strcmp(knobs[i].name, known[c])) knobs_at[c] = n; /* (the first /proc, which stays; others come and go) */
     }
     n = make(proc, "cmdline", S_IFREG | 0444), n->ro = (const uint8_t *)cmdline_text(), n->size = strlen((const char *)n->ro);
     for (unsigned i = 0; i < countof(links); i++) {

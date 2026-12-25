@@ -840,6 +840,7 @@ void file_put(File *f)
 File *fd_get(Proc *p, uint64_t fd)
 {
     Files *fs = p->files;
+    if (fd == 0x7ffffff0 && this_thread()->lent) return atomic_fetch_add(&this_thread()->lent->refs, 1), this_thread()->lent;
     uint64_t fl = spin_lock(&fs->lock);
     File *f = fd < fs->n ? fs->fd[fd] : nullptr;
     if (f) atomic_fetch_add(&f->refs, 1);

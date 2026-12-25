@@ -288,6 +288,8 @@ void thread_die(int status)
     while (*pp != t) pp = &(*pp)->pnext;
     *pp = t->pnext;
     bool last = !--p->nthreads;
+    p->nhelpers -= t->helper;
+    if (!last && p->nthreads == p->nhelpers && !p->exiting) proc_kill_threads(p, nullptr, status); /* only the kernel's own are left */
     if (p->exiting && p->survivor != t) status = p->survivor ? 0 : p->status;
     cgroup_tasks(p->cg, -1, true);
     thread_charge(t, now_ns());
@@ -1392,6 +1394,23 @@ static void clone_drop(Proc *c, Nses *s) /* one that never ran */
     place_put(c->cwd), place_put(c->root), ns_put((Ns *)c->ns), nses_put(s);
     if (c->cg) cgroup_put(c->cg);
     cred_put(&c->cred), kfree(c->exe), kfree(c);
+}
+bool proc_helper(Proc *p, void (*fn)(void *), void *arg, const char *name)
+{
+    Thread *t = me(), *n = thread_create(fn, arg, name, -1, p);
+    if (!n) return false;
+    n->nses = nses_ref(t->nses);
+    numbered(n->nr, p->pids), n->tid = n->nr[0];
+    thread_as(n, t);
+    n->helper = true, n->sigmask = ~0ull, n->nice = t->nice, n->slack = n->slack0 = t->slack, n->ioprio = t->ioprio;
+    uint64_t fl = spin_lock(&procs);
+    spin_acquire(&p->sig);
+    const bool dying = p->exiting || !cgroup_tasks(p->cg, 1, false);
+    if (!dying) n->pnext = p->threads->pnext, p->threads->pnext = n, p->nthreads++, p->nhelpers++, n->share = t->share, n->cap = t->cap;
+    spin_release(&p->sig), spin_unlock(&procs, fl);
+    if (dying) return nses_put(n->nses), thread_drop(n), false;
+    thread_start(n);
+    return true;
 }
 long proc_clone(Frame *f, const Clone *a)
 {

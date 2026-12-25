@@ -229,7 +229,7 @@ bool core_dump(long nr, int sig, const SigInfo *how) /* the running process is a
     p->dump = &d;
     for (Thread *o = p->threads; o; o = o->pnext)
         if (o != t) thread_attention(o, ATT_STOP | ATT_SIG); /* (out of any wait) */
-    for (const uint64_t end = now_ns() + 2000000000; d.n < p->nthreads && !p->exiting;)
+    for (const uint64_t end = now_ns() + 2000000000; d.n < p->nthreads - p->nhelpers && !p->exiting;)
         if (wq_wait(&d.come, &p->sig, end, ATT_KILL) != WOKEN) break;
     spin_unlock(&p->sig, f);
 
