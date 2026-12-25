@@ -1,4 +1,4 @@
-/* FAT12, FAT16 and FAT32, with long names, which is what Linux calls vfat: the partition that firmware starts from, and most USB sticks. As
+/* FAT12, FAT16, FAT32 and exFAT, with long names, which is what Linux calls vfat: the partition that firmware starts from, and most USB sticks. As
    with ext4.c, all there is to know of the volume is in memory from the start, and what happens to it comes here as records
    (vol_commit), which become changes of the table, of directories and of nothing else.
 
@@ -7,6 +7,9 @@
    put down differently is read all the same: its blocks have numbers from ODD on, and `odd` says where their clusters
    are. Before such a file is changed all of it gets proper blocks (cache.c).
    There are no holes: what a file is made longer by is written as zeroes.
+
+   exFAT (`ex`) is the same with other entries in its directories, and with a map of what is free. There the table says nothing of files that are in one piece; in memory it
+   says it of all of them, and it is still where to look for what is free. So the map is written from it, and it itself only where it counts, or did.
 
    There is no journal, so the order has to do, and no more than on Linux: a crash may leave clusters that are nobody's, and a file that was
    being renamed both its names, but no file without what an fsync has made sure of, and no cluster with two files.
@@ -31,6 +34,7 @@ struct Fi { /* a file or directory, as the disk has it, or is to have it at the 
     uint32_t n, cap;
     uint32_t good; /* so many of them, from the first on, are linked in the table */
     uint32_t mode;
+    bool solid; /* exFAT: in one piece, and the table on the disk does not know its clusters */
     bool touched, cut; /* cut: some at the end are gone, or others */
     bool moved; /* some in the middle are others now */
     Name *name;
@@ -51,6 +55,12 @@ struct Fat {
     uint32_t ntab;
     Runs over; /* (commit) blocks that nobody has any more, of which `odd` had some */
     uint32_t *odd, nodd, codd;
+    bool ex;
+    uint32_t most;                       /* entries in a directory */
+    uint8_t *map, *mapdirty;             /* exFAT: a bit for each cluster, from the second on; and a byte for each 512 of that */
+    uint32_t maplen;
+    Fi *mapfi;
+    uint16_t *up;                        /* and each letter's capital */
     Fi *hash[1024], *touched, *root;
     Name *names[4096];
     size_t held; /* in directories' bufs */
@@ -137,12 +147,13 @@ static bool short_as_is(const char *s, size_t len, uint8_t o[11]) /* NAME.EXT, i
         else if (i != dot) o[i < dot ? i : 8 + i - dot - 1] = (uint8_t)s[i];
     return true;
 }
-static uint32_t slots(const char *s, size_t len)
+static uint32_t slots(const Fat *x, const char *s, size_t len)
 {
     uint8_t o[11];
+    if (x->ex) return 2 + (to16(s, len, nullptr) + 14) / 15;
     return short_as_is(s, len, o) ? 1 : 1 + (to16(s, len, nullptr) + 12) / 13;
 }
-uint32_t fat_slots(const char *s, size_t len) { return slots(s, len); }
+uint32_t fat_slots(const Vol *v, const char *s, size_t len) { return slots(v->p->f, s, len); }
 long fat_name_ok(const Node *dir, const char *s, size_t len) /* (tree) may something be called so, and is there room for it in the directory? */
 {
     const Vol *v = dir->vol;
@@ -153,8 +164,8 @@ long fat_name_ok(const Node *dir, const char *s, size_t len) /* (tree) may somet
     }
     if (!len || s[len - 1] == '.' || s[len - 1] == ' ') return -EINVAL; /* (Windows would not find it) */
     if (to16(s, len, nullptr) > 255) return -ENAMETOOLONG;
-    if (dir->dsize + slots(s, len) > (dir == v->root && x->rootlen ? x->rootlen / SLOT : DIR_MOST)) return -ENOSPC;
-    const long need = v->p->more.dirs + 2 + (long)(v->p->more.slots + slots(s, len)) * SLOT / (long)(x->csize * x->inb); /* clusters, or blocks, for this and what has not been written yet */
+    if (dir->dsize + slots(x, s, len) > (dir == v->root && x->rootlen ? x->rootlen / SLOT : x->most)) return -ENOSPC;
+    const long need = v->p->more.dirs + 2 + (x->ex + 1) * (long)(v->p->more.slots + slots(x, s, len)) * SLOT / (long)(x->csize * x->inb); /* clusters, or blocks, for this and what has not been written yet */
     return atomic_load(&v->nfree) - atomic_load(&v->promised) < need * (long)x->clu ? -ENOSPC : 0;
 }
 
@@ -173,6 +184,10 @@ static bool rw(Fat *x, uint64_t sector, uint32_t n, void *buf, bool write)
 }
 static uint32_t get(const Fat *x, uint32_t c)
 {
+    if (x->ex) {
+        const uint32_t v = ((const uint32_t *)x->tab[c / 1024])[c % 1024];
+        return MIN(v, (uint32_t)END); /* (its end is larger, and here it is as elsewhere) */
+    }
     if (x->bits == 32) return ((const uint32_t *)x->tab[c / 1024])[c % 1024] & END;
     uint32_t at = x->bits == 16 ? c * 2 : c + c / 2, v = x->tab[at / PAGE][at % PAGE];
     at++, v |= (uint32_t)x->tab[at / PAGE][at % PAGE] << 8;
@@ -183,6 +198,11 @@ static void put(Fat *x, uint32_t c, uint32_t v)
     if (get(x, c) == (v & (x->bits == 32 ? END : (1u << x->bits) - 1))) return;
     if (x->bits == 32) {
         uint32_t *e = &((uint32_t *)x->tab[c / 1024])[c % 1024];
+        if (x->ex) {
+            if (!*e != !v) x->map[(c - 2) / 8] ^= (uint8_t)(1 << (c - 2) % 8), x->mapdirty[(c - 2) / 8 / 512] = 1;
+            *e = v == END ? ~0u : v, x->tabdirty[c / 1024] = 1;
+            return;
+        }
         *e = (*e & ~(uint32_t)END) | v, x->tabdirty[c / 1024] = 1;
         return;
     }
@@ -194,6 +214,7 @@ static void put(Fat *x, uint32_t c, uint32_t v)
     else *lo = (uint8_t)v, *hi = (uint8_t)((*hi & 0xf0) | (v >> 8 & 0x0f));
 }
 static bool is_end(const Fat *x, uint32_t v) { return v >= (x->bits == 32 ? 0x0ffffff8u : x->bits == 16 ? 0xfff8u : 0xff8u); }
+static bool map_out(Fat *x);
 static bool table_out(Fat *x)
 {
     const uint32_t pers = PAGE / x->ssize;
@@ -204,7 +225,7 @@ static bool table_out(Fat *x)
             if (!rw(x, x->fat0 + k * x->fatsz + (uint64_t)i * pers, n, x->tab[i], true)) return false;
         x->tabdirty[i] = 0;
     }
-    return true;
+    return !x->ex || map_out(x);
 }
 static uint32_t nth(const Fi *f, uint32_t i) /* its i-th cluster, or 0 */
 {
@@ -215,6 +236,19 @@ static uint32_t nth(const Fi *f, uint32_t i) /* its i-th cluster, or 0 */
         else hi = m;
     }
     return lo < f->n && f->run[lo].at <= i ? (uint32_t)(f->run[lo].disk + (i - f->run[lo].at)) : 0;
+}
+static bool map_out(Fat *x) /* exFAT's of what is free */
+{
+    const uint32_t unit = x->ssize / 512;
+    for (uint32_t i = 0; i * 512 < x->maplen; i += unit) {
+        bool on = false;
+        for (uint32_t k = 0; k < unit; k++) on |= x->mapdirty[i + k];
+        if (!on) continue;
+        const uint32_t c = nth(x->mapfi, i * 512 / x->csize);
+        if (!c || !rw(x, x->data0 + (uint64_t)(c - 2) * x->spc + i * 512 % x->csize / x->ssize, 1, x->map + i * 512, true)) return false;
+        memset(x->mapdirty + i, 0, unit);
+    }
+    return true;
 }
 static bool clusters(Fat *x, Fi *f, uint64_t at, uint64_t disk, uint64_t count) /* more of them, that it does not have: at their place */
 {
@@ -311,7 +345,7 @@ static Name *name_new(Fat *x, Fi *dir, const char *s, size_t len, Fi *f)
 static uint32_t dir_len(const Fat *x, const Fi *d)
 {
     if (d == x->root && x->rootlen) return x->rootlen;
-    return d->n ? (uint32_t)MIN((d->run[d->n - 1].at + d->run[d->n - 1].count) * x->csize, (uint64_t)DIR_MOST * SLOT + MiB) : 0;
+    return d->n ? (uint32_t)MIN((d->run[d->n - 1].at + d->run[d->n - 1].count) * x->csize, (uint64_t)x->most * SLOT + MiB) : 0;
 }
 static bool dir_rw(Fat *x, const Fi *d, uint8_t *buf, uint32_t at, uint32_t n, bool write) /* bytes, of whole sectors */
 {
@@ -334,7 +368,7 @@ static bool dir_in(Fat *x, Fi *d) /* its contents are in memory */
 {
     if (d->buf) return true;
     d->len = dir_len(x, d), d->hint = 0;
-    if (!d->len || !(d->buf = kmalloc(d->len)) || !(d->dirty = kzalloc(((size_t)DIR_MOST * SLOT + 2 * MiB) / 512 / 8))) {
+    if (!d->len || !(d->buf = kmalloc(d->len)) || !(d->dirty = kzalloc(((size_t)x->most * SLOT + 2 * MiB) / 512 / 8))) {
         kfree(d->buf), d->buf = nullptr;
         return fail(x, "no memory");
     }
@@ -393,6 +427,10 @@ static void set16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v, p[1] = (uint8_t)(
 static void set32(uint8_t *p, uint32_t v) { set16(p, v), set16(p + 2, v >> 16); }
 static const uint8_t long_at[13] = {1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30};
 
+static uint64_t le64(const uint8_t *p) { return le32(p) | (uint64_t)le32(p + 4) << 32; }
+static void set64(uint8_t *p, uint64_t v) { set32(p, (uint32_t)v), set32(p + 4, (uint32_t)(v >> 32)); }
+static bool vacant(const Fat *x, uint8_t first) { return x->ex ? !(first & 0x80) : !first || first == GONE; }
+
 static bool taken(const Fi *d, const uint8_t n[11])
 {
     for (uint32_t i = 0; i < d->len / SLOT && d->buf[i * SLOT]; i++)
@@ -427,6 +465,7 @@ static void shorten(const Fi *d, const char *s, size_t len, uint8_t o[11]) /* a 
         if (!taken(d, o)) return;
     }
 }
+static void touch(Fat *x, Fi *f);
 static uint32_t more_dir(Fat *x, Fi *d) /* another cluster for it, or as many as are in a block: the first, or 0 */
 {
     Vol *v = x->v;
@@ -444,6 +483,7 @@ static uint32_t more_dir(Fat *x, Fi *d) /* another cluster for it, or as many as
     for (uint32_t i = 0; ok && i < x->inb; i++) put(x, c + i, i + 1 < x->inb ? c + i + 1 : END);
     if (ok && last) put(x, nth(d, last - 1), c);
     d->good = last + x->inb;
+    if (x->ex && d->name) touch(x, d); /* its name says how long it is */
     return ok ? c : 0;
 }
 static bool longer(Fat *x, Fi *d)
@@ -464,7 +504,7 @@ static bool gone_out(Fat *x, const Fi *of) /* what is gone from that directory, 
                 continue;
             }
             if (!dir_in(x, e->dir)) return false;
-            for (uint32_t i = 0; i < e->n; i++) entry(e->dir, e->slot + i, true)[0] = GONE;
+            for (uint32_t i = 0; i < e->n; i++) *entry(e->dir, e->slot + i, true) = x->ex ? *entry(e->dir, e->slot + i, false) & 0x7f : GONE;
             e->dir->hint = MIN(e->dir->hint, e->slot);
             *s = e->hnext, kfree(e);
         }
@@ -487,17 +527,32 @@ static bool closer(Fat *x, Fi *d) /* the root of a small one, with room in too m
     kfree(moved);
     return true;
 }
+static uint32_t ex_hash(const Fat *x, const uint16_t *w, uint32_t n) /* a name's, in capitals */
+{
+    uint16_t h = 0;
+    for (uint32_t i = 0; i < 2 * n; i++) h = (uint16_t)((h << 15 | h >> 1) + (x->up[w[i / 2]] >> i % 2 * 8 & 255));
+    return h;
+}
+static uint16_t ex_sum(const uint8_t *e, uint32_t n) /* of the entries that belong to one name */
+{
+    uint16_t s = 0;
+    for (uint32_t i = 0; i < n * SLOT; i++)
+        if (i != 2 && i != 3) s = (uint16_t)((s << 15 | s >> 1) + e[i]);
+    return s;
+}
 static bool dir_add(Fat *x, Name *e) /* entries for it: the time and what else is there of the file come later (dir_put) */
 {
     Fi *d = e->dir;
     uint16_t w[256 + 13];
     uint8_t o[11];
     if (!dir_in(x, d)) return false;
-    const uint32_t n = slots(e->s, e->len), n16 = to16(e->s, e->len, w);
+    const uint32_t n = slots(x, e->s, e->len), n16 = to16(e->s, e->len, w);
     uint32_t at = d->hint, k = 0;
     for (bool tight = false; k < n;) {
         for (k = 0; at + k < d->len / SLOT && k < n;)
-            if (!d->buf[(at + k) * SLOT] || d->buf[(at + k) * SLOT] == GONE) k++;
+            if (x->ex && !k && n <= 16 && at % 16 + n > 16) at = UP(at, 16); /* in one sector: so a power cut leaves all of it, or nothing */
+            else
+            if (vacant(x, d->buf[(at + k) * SLOT])) k++;
             else at += k + 1, k = 0;
         if (k == n) break;
         if (d == x->root && x->rootlen && !tight) tight = true, at = 0;
@@ -508,10 +563,20 @@ static bool dir_add(Fat *x, Name *e) /* entries for it: the time and what else i
             k = n;
         } else if (!longer(x, d)) return false;
     }
-    if (n == 1) short_as_is(e->s, e->len, o);
+    if (x->ex) {}
+    else if (n == 1) short_as_is(e->s, e->len, o);
     else shorten(d, e->s, e->len, o);
     d->hint = at + n; /* (what is given up later is found again when the directory comes from the disk the next time) */
     e->slot = at, e->n = (uint8_t)n;
+    for (uint32_t i = at; x->ex && i-- && !d->buf[i * SLOT];) entry(d, i, true)[0] = 5; /* what is left out before it is free, and not the end */
+    for (uint32_t i = 0; x->ex && i < n; i++) {
+        uint8_t *l = entry(d, at + i, true);
+        memset(l, 0, SLOT), l[0] = i > 1 ? 0xc1 : i ? 0xc0 : 0x85;
+        if (!i) l[1] = (uint8_t)(n - 1);
+        else if (i == 1) l[1] = 1, l[3] = (uint8_t)n16, set16(l + 4, ex_hash(x, w, n16));
+        else for (uint32_t c = 0; c < 15; c++) set16(l + 2 + 2 * c, (i - 2) * 15 + c < n16 ? w[(i - 2) * 15 + c] : 0);
+    }
+    if (x->ex) return true;
     for (uint32_t i = 0; i + 1 < n; i++) {
         uint8_t *l = entry(d, at + i, true);
         const uint32_t part = n - 2 - i;
@@ -523,10 +588,29 @@ static bool dir_add(Fat *x, Name *e) /* entries for it: the time and what else i
     return true;
 }
 static uint32_t first_of(const Fat *x, const Fi *f) { return !f->n || (f == x->root) || (!(TYPE(f) == S_IFDIR) && !f->size) ? 0 : (uint32_t)f->run[0].disk; }
+static void ex_put(Fat *x, Fi *f)
+{
+    const Name *e = f->name;
+    uint8_t *s = entry(e->dir, e->slot, true), *l = s + SLOT;
+    for (uint32_t i = 1; i < e->n; i++) entry(e->dir, e->slot + i, true);
+    const bool dir = TYPE(f) == S_IFDIR;
+    const uint64_t size = dir ? (uint64_t)dir_len(x, f) : f->size;
+    uint16_t t, d;
+    stamp(f->mtime, &t, &d);
+    const uint8_t odd = (uint8_t)(MAX(f->mtime, 315532800000000000ul) / 10000000 % 200); /* hundredths, of two seconds */
+    if (!le32(s + 8)) set16(s + 8, t), set16(s + 10, d), s[20] = odd, s[22] = 0x80; /* it is new; and its time is UTC */
+    set16(s + 4, (le16(s + 4) & 6u) | (dir ? A_DIR : A_ARCHIVE) | (f->mode & 0222 ? 0 : A_RO));
+    set16(s + 12, t), set16(s + 14, d), s[21] = odd, s[23] = 0x80;
+    set16(s + 16, t), set16(s + 18, d), s[24] = 0x80;
+    l[1] = f->n == 1 && size ? 3 : 1; /* (in one piece: Windows, and cameras, need not look at the table then) */
+    set32(l + 20, size ? (uint32_t)f->run[0].disk : 0), set64(l + 8, size), set64(l + 24, size);
+    set16(s + 2, ex_sum(s, e->n));
+}
 static bool dir_put(Fat *x, Fi *f) /* what a file is now goes to its name */
 {
     Name *e = f->name;
     if (!e || !dir_in(x, e->dir)) return !e;
+    if (x->ex) return ex_put(x, f), true;
     uint8_t *s = entry(e->dir, e->slot + e->n - 1, true);
     const bool dir = TYPE(f) == S_IFDIR;
     uint16_t t, d;
@@ -544,6 +628,9 @@ static bool dir_put(Fat *x, Fi *f) /* what a file is now goes to its name */
 
 static void touch(Fat *x, Fi *f)
 {
+    for (uint32_t i = 0; f->solid && i < f->n; i++) /* it may be in pieces soon */
+        for (uint64_t c = f->run[i].disk / 1024; c <= (f->run[i].disk + f->run[i].count - 1) / 1024; c++) x->tabdirty[c] = 1;
+    f->solid = false;
     if (!f->touched) f->touched = true, f->tnext = x->touched, x->touched = f;
 }
 static bool name_on(Fat *x, Fi *dir, const MfsRec *r)
@@ -554,8 +641,9 @@ static bool name_on(Fat *x, Fi *dir, const MfsRec *r)
     touch(x, f);
     if (TYPE(f) == S_IFDIR) { /* "." and ".." */
         const bool new = !f->n;
-        const uint32_t up = first_of(x, dir);
+        const uint32_t up = x->ex ? 0 : first_of(x, dir);
         if (new && !more_dir(x, f)) return false;
+        if (x->ex) goto named;
         if (!dir_in(x, f)) return false;
         if (new) memcpy(entry(f, 0, true), ".          \x10", 12), memcpy(entry(f, 1, true), "..         \x10", 12);
         uint8_t *me = entry(f, 0, false), *it = entry(f, 1, true);
@@ -566,6 +654,7 @@ static bool name_on(Fat *x, Fi *dir, const MfsRec *r)
         }
         if (!memcmp(it, "..         ", 11)) set16(it + 26, up), set16(it + 20, x->bits == 32 ? up >> 16 : 0);
     }
+named:
     if (old) return old->gone = false, old->f = f, f->name = old, true; /* in place of what had that name: at one stroke */
     Name *e = name_new(x, dir, r->u.name.s, r->arg, f);
     return e && dir_add(x, e);
@@ -681,8 +770,8 @@ static bool release(Fat *x, Runs *frees) /* what is given up is free in the tabl
 }
 static bool state(Fat *x, bool open) /* whether somebody is at it is in the first sector */
 {
-    uint8_t *b = &x->boot[x->bits == 32 ? 0x41 : 0x25];
-    *b = (uint8_t)((*b & ~1) | open);
+    uint8_t *b = &x->boot[x->ex ? 106 : x->bits == 32 ? 0x41 : 0x25];
+    *b = (uint8_t)(x->ex ? (*b & ~2) | open << 1 : (*b & ~1) | open);
     return rw(x, 0, 1, x->boot, true);
 }
 static bool all_there(Fat *x) { return !x->v->b->flush(x->v->b) || fail(x, "writing failed"); }
@@ -744,6 +833,7 @@ long fat_rest(Vol *v) /* as if it had been unmounted */
 
 /* ---- finding it ---- */
 
+bool exfat_is(const uint8_t *s) { return !memcmp(s + 3, "EXFAT   ", 8); }
 bool fat_is(const uint8_t *s)
 {
     const uint32_t ssize = le16(s + 11), spc = s[13];
@@ -831,6 +921,136 @@ static bool blocks_in(Load *l, Fat *x, Node *n, Fi *f) /* where the file's block
     }
     return true;
 }
+static bool solid(Fat *x, Fi *f, uint32_t c, uint64_t *seen) /* exFAT: its clusters follow each other. In memory the table says so */
+{
+    const uint64_t n = UP(f->size, x->csize) / x->csize;
+    uint64_t i = 0;
+    for (; i < n && c + i >= 2 && c + i < x->nclusters + 2 && !(seen[(c + i) / 64] >> (c + i) % 64 & 1) && get(x, (uint32_t)(c + i)); i++) {
+        seen[(c + i) / 64] |= 1ull << (c + i) % 64;
+        ((uint32_t *)x->tab[(c + i) / 1024])[(c + i) % 1024] = i + 1 < n ? (uint32_t)(c + i + 1) : ~0u;
+    }
+    if (i < n) x->damaged = true;
+    f->good = (uint32_t)i, f->solid = true;
+    return !i || clusters(x, f, 0, c, i);
+}
+static bool zeroes(Fat *x, const Fi *f, uint64_t from) /* exFAT: a file's length, and how much of it has ever been written: the rest are zeroes, from now on on the disk as well */
+{
+    uint8_t *b = x->v->p->io;
+    for (uint64_t at = from, k; at < f->size; at += k) {
+        const uint32_t c = nth(f, (uint32_t)(at / x->csize)), in = (uint32_t)(at % x->csize), part = in % x->ssize;
+        const uint64_t to = x->data0 + (uint64_t)(c - 2) * x->spc + in / x->ssize;
+        k = part ? x->ssize - part : MIN(x->csize - in, MiB);
+        if (!c || (part && !rw(x, to, 1, b, false))) return false;
+        memset(b + part, 0, k);
+        if (!rw(x, to, (uint32_t)((part + k) / x->ssize), b, true)) return false;
+    }
+    return true;
+}
+static uint64_t ex_time(const uint8_t *s, const uint8_t *odd, uint8_t zone)
+{
+    const int64_t quarters = zone & 0x80 ? (int8_t)(uint8_t)(zone << 1) / 2 : 0;
+    return since(le16(s), le16(s + 2)) + (odd ? MIN(*odd, 199) * 10000000ull : 0) - (uint64_t)(quarters * 900 * 1000000000);
+}
+static bool see_ex(Load *l, Fat *x, Fi *d, uint64_t *ino, uint64_t *seen, const FatOptions *o) /* see_dir, for exFAT */
+{
+    Node *dir = by_ino(l, d->ino);
+    Long *name = kmalloc(sizeof *name + 1100);
+    bool ok = true, fixed = false;
+    if (!name) return fail(x, "no memory");
+    char *text = (char *)(name + 1);
+    if (dir_len(x, d) > x->most * SLOT) return kfree(name), fail(x, "a directory too long");
+    if (dir_len(x, d) && !dir_in(x, d)) return kfree(name), false;
+    dir->dsize = 0;
+    for (uint32_t i = 0, n; ok && d->buf && i < d->len / SLOT && d->buf[i * SLOT]; i += n) {
+        const uint8_t *e = d->buf + i * SLOT, *st = e + SLOT;
+        n = 1;
+        if (!(e[0] & 0x80)) continue;
+        if (e[0] == 0x83 && d == x->root) { /* what the volume is called */
+            *name = (Long){.n = MIN(e[1], 11)};
+            for (uint32_t c = 0; c < name->n; c++) name->w[c] = le16(e + 2 + 2 * c);
+            text[long_said(name, text, 32)] = 0, strlcpy(l->v->p->super.label, text, 32);
+        }
+        if (e[0] == 0x85) {
+            const uint32_t all = 1u + e[1], len = i + 1 < d->len / SLOT ? st[3] : 0, parts = 2 + (len + 14) / 15;
+            bool sound = all >= 3 && all <= 19 && i + all <= d->len / SLOT && st[0] == 0xc0 && len && parts <= all;
+            for (uint32_t k = 2; k < all && sound; k++) sound = k < parts ? e[k * SLOT] == 0xc1 : e[k * SLOT] & 0x80;
+            if (sound) n = all; /* (the sum over it may be wrong: a power cut has left one of two sectors as it was, and what they say is right either way) */
+        }
+        dir->dsize += n;
+        if (e[0] != 0x85) continue;
+        *name = (Long){.n = n > 1 ? st[3] : 0};
+        for (uint32_t c = 0; c < name->n; c++) name->w[c] = le16(e + (2 + c / 15) * SLOT + 2 + c % 15 * 2);
+        const size_t len = long_said(name, text, 1100);
+        if (!len || len > NAME_MAX || ent_find(dir, text, len)) continue; /* one that is no name here; or not whole, as it was being made or taken away: that is fsck's to see to */
+        const bool isdir = le16(e + 4) & A_DIR;
+        const uint64_t size = le64(st + 24), valid = isdir ? size : MIN(le64(st + 8), size);
+        Fi *f = fi(x, ++*ino, true);
+        Node *t = f ? ino_new(l, *ino, isdir ? S_IFDIR | (0777 & ~o->dmask) : S_IFREG | (0777 & ~o->fmask & (le16(e + 4) & A_RO ? 0555 : 0777))) : nullptr;
+        Name *m = t ? name_new(x, d, text, len, f) : nullptr;
+        Ent *ent = m ? ent_new(text, len) : nullptr;
+        if (!ent) {
+            ok = fail(x, "no memory");
+            break;
+        }
+        m->slot = i, m->n = (uint8_t)n;
+        f->mode = t->mode, f->size = size > (uint64_t)x->nclusters * x->csize ? x->damaged = true, 0 : size;
+        t->mtime = f->mtime = ex_time(e + 12, e + 21, e[23]), t->ctime = f->mtime, t->atime = MAX(ex_time(e + 16, nullptr, e[24]), f->mtime);
+        t->uid = o->uid, t->gid = o->gid;
+        const uint32_t c = le32(st + 20);
+        ok = !f->size || (st[1] & 2 ? solid(x, f, c, seen) : chain(x, f, c, seen));
+        if (ok && !isdir) t->size = f->size, ok = blocks_in(l, x, t, f);
+        if (ok && !isdir && valid < f->size) {
+            if (x->v->b->ro || x->damaged) t->size = t->dsize = f->size = valid; /* (that much can be read) */
+            else ok = zeroes(x, f, valid), ex_put(x, f), fixed = true;
+        }
+        if (isdir) f->size = 0;
+        if (isdir && !f->n) x->damaged = true, ok = ok || !x->bad;
+        ent_attach(dir, ent, t);
+    }
+    kfree(name);
+    if (ok && fixed) ok = !x->v->b->flush(x->v->b) && dirs_out(x, &fixed);
+    buf_off(x, d);
+    return ok && !x->bad;
+}
+static bool whole(Fat *x, const Fi *f, uint8_t *to, uint64_t n) /* so many bytes of that, up to a sector's end */
+{
+    for (uint64_t at = 0, k; at < n; at += k) {
+        const uint32_t c = nth(f, (uint32_t)(at / x->csize));
+        k = MIN(x->csize, UP(n - at, x->ssize));
+        if (!c || !rw(x, x->data0 + (uint64_t)(c - 2) * x->spc, (uint32_t)(k / x->ssize), to + at, false)) return fail(x, "what it needs to know of itself is not there");
+    }
+    return true;
+}
+static bool ex_load(Fat *x, uint64_t *seen) /* its map, and the capital letters: they are in the root directory */
+{
+    Fi *up = fi(x, ~0ull, true);
+    if (!up || !(x->mapfi = fi(x, ~1ull, true)) || !dir_in(x, x->root)) return false;
+    uint64_t nmap = 0, nup = 0;
+    bool ok = true;
+    for (uint32_t i = 0; ok && i < x->root->len / SLOT && x->root->buf[i * SLOT]; i++) {
+        const uint8_t *e = x->root->buf + i * SLOT;
+        if (e[0] == 0x81 && !nmap && !(e[1] & 1)) nmap = le64(e + 24), ok = chain(x, x->mapfi, le32(e + 20), seen);
+        if (e[0] == 0x82 && !nup) nup = le64(e + 24), ok = chain(x, up, le32(e + 20), seen);
+    }
+    x->maplen = (x->nclusters + 7) / 8;
+    if (ok && (nmap < x->maplen || !nup || nup > 2 * 65536 || nup % 2)) ok = fail(x, "what it needs to know of itself is not there");
+    uint8_t *t = ok ? kmalloc(2 * 65536 + PAGE) : nullptr;
+    if (!t || !(x->map = kzalloc(UP(x->maplen, PAGE))) || !(x->mapdirty = kzalloc(UP(x->maplen, PAGE) / 512)) || !(x->up = kmalloc(65536 * 2))) return kfree(t), fail(x, "no memory");
+    ok = whole(x, x->mapfi, x->map, x->maplen) && whole(x, up, t, nup);
+    for (uint32_t i = 0; i < 65536; i++) x->up[i] = (uint16_t)i;
+    for (uint32_t i = 0, c = 0; ok && i < nup / 2 && c < 65536; i++) { /* 0xffff and a number: so many are their own */
+        const uint16_t v = le16(t + 2 * i);
+        if (v == 0xffff && i + 1 < nup / 2) c += le16(t + 2 * ++i);
+        else x->up[c++] = v;
+    }
+    kfree(t);
+    for (uint32_t c = 2; ok && c < x->nclusters + 2; c++) { /* the table may say anything of what is free, and nothing of what is in one piece */
+        uint32_t *e = &((uint32_t *)x->tab[c / 1024])[c % 1024];
+        if (!(x->map[(c - 2) / 8] >> (c - 2) % 8 & 1)) *e = 0;
+        else if (!*e) *e = ~0u;
+    }
+    return ok;
+}
 static bool see_dir(Load *l, Fat *x, Fi *d, uint64_t *ino, uint64_t *seen, const FatOptions *o)
 {
     Node *dir = by_ino(l, d->ino);
@@ -878,7 +1098,7 @@ static bool see_dir(Load *l, Fat *x, Fi *d, uint64_t *ino, uint64_t *seen, const
         Name *m = n ? name_new(x, d, text, len, f) : nullptr;
         Ent *ent = m ? ent_new(text, len) : nullptr;
         if (!ent) return kfree(text), fail(x, "no memory");
-        m->slot = slot, m->n = (uint8_t)(1 + i - slot), dir->dsize += slots(text, len);
+        m->slot = slot, m->n = (uint8_t)(1 + i - slot), dir->dsize += slots(x, text, len);
         f->mode = n->mode, f->size = n->size = isdir ? 0 : le32(e + 28);
         f->mtime = n->mtime = n->ctime = since(le16(e + 22), le16(e + 24)), n->atime = MAX(since(0, le16(e + 18)), n->mtime);
         n->uid = o->uid, n->gid = o->gid;
@@ -896,11 +1116,12 @@ static bool load(Load *l, Fat *x, const FatOptions *o)
     Node *root = ino_new(l, 1, S_IFDIR | (0777 & ~o->dmask));
     if (!seen || !root || !(x->root = fi(x, 1, true))) return kfree(seen), fail(x, "no memory");
     root->uid = o->uid, root->gid = o->gid, root->mtime = root->ctime = root->atime = 0, x->root->mode = root->mode, v->root = root;
-    bool ok = x->rootlen || chain(x, x->root, le32(x->boot + 44) & END, seen);
+    bool ok = x->rootlen || chain(x, x->root, x->ex ? le32(x->boot + 96) : le32(x->boot + 44) & END, seen);
     if (ok && !x->rootlen && !x->root->n) ok = fail(x, "it has no root directory");
+    if (ok && x->ex) ok = ex_load(x, seen) || fail(x, "no memory");
     for (uint64_t at = 1; ok && at <= ino; at++) { /* (their numbers follow each other: what is in a directory comes after it) */
         Fi *f = fi(x, at, false);
-        if (f && TYPE(f) == S_IFDIR) ok = see_dir(l, x, f, &ino, seen, o);
+        if (f && TYPE(f) == S_IFDIR) ok = (x->ex ? see_ex : see_dir)(l, x, f, &ino, seen, o);
     }
     kfree(seen);
     return ok;
@@ -916,9 +1137,26 @@ uint64_t fat_run(const Vol *v, uint64_t b, bool *used) /* from block b on: how m
     }
     return n;
 }
+static const char *known_ex(Fat *x, const uint8_t *s)
+{
+    const Blk *b = x->v->b;
+    const uint64_t total = le64(s + 72), n = le32(s + 92);
+    if (s[108] < 9 || s[108] > 12 || s[109] > 25 - s[108]) return "its numbers make no sense";
+    x->ex = true, x->bits = 32, x->ssize = 1u << s[108], x->spc = 1u << s[109], x->csize = x->ssize * x->spc, x->nfats = 1, x->most = 4 * DIR_MOST;
+    x->fat0 = le32(s + 80), x->fatsz = le32(s + 84), x->data0 = le32(s + 88), x->nclusters = (uint32_t)n;
+    if (x->ssize < b->block_size) return "its sectors are smaller than the disk's";
+    if (x->csize > MiB) return "its clusters are larger than any known here";
+    if (s[110] != 1 || s[105] != 1) return "an exFAT of a kind not known here";
+    x->per = x->ssize / b->block_size;
+    if (!n || n > 0x0ffffff4 || x->fat0 < 24 || x->fat0 + x->fatsz > x->data0 || x->data0 + n * x->spc > total || total * x->per > b->nblocks || (n + 2) * 4 > x->fatsz * x->ssize) return "its numbers make no sense";
+    x->clu = MAX(x->csize / PAGE, 1), x->inb = MAX(PAGE / x->csize, 1);
+    return nullptr;
+}
 static const char *known(Fat *x, const uint8_t *s)
 {
     const Blk *b = x->v->b;
+    if (exfat_is(s)) return known_ex(x, s);
+    x->most = DIR_MOST;
     const uint32_t reserved = le16(s + 14), roots = le16(s + 17);
     const uint64_t total = le16(s + 19) ? le16(s + 19) : le32(s + 32);
     x->ssize = le16(s + 11), x->spc = s[13], x->nfats = s[16], x->fatsz = le16(s + 22) ? le16(s + 22) : le32(s + 36);
@@ -965,14 +1203,15 @@ Fat *fat_open(Load *l, const uint8_t *first, const FatOptions *o, const char **b
     v->p->f = x; /* (names are compared as here from now on) */
     v->clu = x->clu, v->nblocks = x->inb == 1 ? ((uint64_t)x->nclusters + 1) * x->clu : 1 + x->nclusters / x->inb;
     v->lba0 = x->data0 * x->per - x->clu * (PAGE / v->b->block_size); /* (block 0 is nowhere: it can lie before the disk's beginning) */
-    memcpy(v->p->super.label, first + (x->bits == 32 ? 71 : 43), 11);
-    if (first[x->bits == 32 ? 66 : 38] != 0x29 || !memcmp(v->p->super.label, "NO NAME", 7)) memset(v->p->super.label, 0, 12);
+    if (!x->ex) memcpy(v->p->super.label, first + (x->bits == 32 ? 71 : 43), 11);
+    if (!x->ex && (first[x->bits == 32 ? 66 : 38] != 0x29 || !memcmp(v->p->super.label, "NO NAME", 7))) memset(v->p->super.label, 0, 12);
     ok = ok && load(l, x, o);
     char *label = v->p->super.label;
-    for (int i = 11; i-- && (label[i] == ' ' || !label[i]);) label[i] = 0;
+    for (int i = x->ex ? 0 : 11; i-- && (label[i] == ' ' || !label[i]);) label[i] = 0;
     if (!ok) return *bad = x->bad, v->p->f = nullptr, fat_free(x), nullptr;
-    if (x->boot[x->bits == 32 ? 0x41 : 0x25] & 1) kprintf("%s: it was not unmounted the last time: fsck.fat should look at it\n", v->name);
-    if (x->damaged) kprintf("%s: there is damage in it, so nothing is written to it: fsck.fat should look at it\n", v->name);
+    const char *fsck = x->ex ? "fsck.exfat" : "fsck.fat";
+    if (x->ex ? x->boot[106] & 2 : x->boot[x->bits == 32 ? 0x41 : 0x25] & 1) kprintf("%s: it was not unmounted the last time: %s should look at it\n", v->name, fsck);
+    if (x->damaged) kprintf("%s: there is damage in it, so nothing is written to it: %s should look at it\n", v->name, fsck);
     return *bad = nullptr, x;
 }
 bool fat_damaged(const Vol *v) { return v->p->f->damaged; }
@@ -984,6 +1223,7 @@ void fat_free(Fat *x)
         while (x->hash[h]) fi_free(x, x->hash[h]);
     for (uint32_t i = 0; x->tab && i < x->ntab; i++)
         if (x->tab[i]) page_free(V2P(x->tab[i]), 0);
+    kfree(x->map), kfree(x->mapdirty), kfree(x->up);
     kfree(x->tab), kfree(x->tabdirty), kfree(x->boot), kfree(x->odd), kfree(x->over.a), kfree(x);
 }
 bool fat_adds_up(Vol *v, uint64_t nfree) /* the table says the same of what is free */

@@ -11,8 +11,8 @@
 #define MiB (1024 * KiB)
 #define GiB (1024 * MiB)
 #define PAGE ((uint64_t)4096)
-#define UP(x, a)   (((x) + (a) - 1) & ~((a) - 1))
-#define DOWN(x, a) ((x) & ~((a) - 1))
+#define UP(x, a)   (((x) + (a) - 1) & ~((typeof((x) + (a)))(a) - 1)) /* (a, a power of two, may be of a smaller type than x) */
+#define DOWN(x, a) ((x) & ~((typeof((x) + (a)))(a) - 1))
 #define MIN(a, b)  ((a) < (b) ? (a) : (b))
 #define MAX(a, b)  ((a) > (b) ? (a) : (b))
 #define countof(a) (sizeof(a) / sizeof((a)[0]))

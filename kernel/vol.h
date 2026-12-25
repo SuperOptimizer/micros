@@ -70,7 +70,7 @@ bool ext4_attr_fits(const Attr *all, const char *name, const void *v, size_t siz
 bool ext4_adds_up(Vol *v, uint64_t nfree); /* (commit, lock) so many blocks are free, the disk says as well */
 
 /* fat.c */
-bool fat_is(const uint8_t *first); /* the disk's first sector */
+bool fat_is(const uint8_t *first), exfat_is(const uint8_t *first); /* the disk's first sector */
 Fat *fat_open(Load *l, const uint8_t *first, const FatOptions *o, const char **bad); /* as ext4_open; which of its blocks are used fat_run says */
 uint64_t fat_run(const Vol *v, uint64_t b, bool *used);
 bool fat_damaged(const Vol *v);

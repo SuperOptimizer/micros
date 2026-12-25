@@ -624,7 +624,7 @@ static long node_truncate(Node *n, uint64_t size)
     if (n->marks & (MARK_FIXED | MARK_LONGER)) return -EPERM;
     if (n->swapped) return -ETXTBSY;
     if (n->fuse) return size > FILE_MAX ? -EFBIG : fuse_truncate(n, size);
-    if (size > (n->vol && n->vol->fat ? 0xffffffff : FILE_MAX)) return -EFBIG;
+    if (size > (n->vol && n->vol->fat ? n->vol->most : FILE_MAX)) return -EFBIG;
     if (n->vol && n->vol->fat && size > n->size) { /* it has no holes: that much is written */
         long r = file_fill(n, n->size, size, false);
         return image_stale(n), r;
@@ -2037,7 +2037,7 @@ static long sys_fallocate(Proc *p, uint64_t fd, uint64_t mode, uint64_t off, uin
     long r = !(f->flags & O_ACCMODE) || f->ops == &path_ops ? -EBADF : !n ? -ESPIPE : TYPE(n) == S_IFIFO ? -ESPIPE : TYPE(n) == S_IFDIR ? -EISDIR : f->ops != &reg_ops || n->made ? -ENODEV : end > FILE_MAX ? -EFBIG : 0;
     const bool over = mode & (PUNCH | ZERO);
     if (!r && n->fuse) return r = !(mode & KEEP) && end > n->size && (r = within(end, &(uint64_t){1})) ? r : fuse_allocate(f, (uint32_t)mode, off, len), file_put(f), r;
-    if (!r && n->vol && n->vol->fat) r = over ? -EOPNOTSUPP : end > 0xffffffff ? -EFBIG : (off = MIN(off, n->size), 0); /* (no holes) */
+    if (!r && n->vol && n->vol->fat) r = over ? -EOPNOTSUPP : end > n->vol->most ? -EFBIG : (off = MIN(off, n->size), 0); /* (no holes) */
     if (!r && (n->marks & MARK_FIXED || (n->marks & MARK_LONGER && over))) r = -EPERM;
     if (!r && n->swapped) r = -ETXTBSY;
     if (!r && (n->seals & 24) && over) r = -EPERM;
@@ -2239,7 +2239,7 @@ static long sys_statfs(Place at /* n: null, or the references are taken */, uint
     if (v) {
         long free = atomic_load(&v->nfree) - atomic_load(&v->promised), files = free - (long)v->margin;
         uint64_t f = (uint64_t)MAX(free, 0), av = (uint64_t)MAX(files, 0);
-        return copy_out(ubuf, (uint64_t[15]){v->still ? 0x73717368 : v->fat ? 0x4d44 : strcmp(v->type, "ext4") ? 0x316c6f76 : 0xef53, PAGE, v->nblocks, f, av, 1 << 30, 1 << 30, v->dev, v->fat ? 6 * NAME_MAX : NAME_MAX /* as Linux says there */, PAGE, how}, 120);
+        return copy_out(ubuf, (uint64_t[15]){v->still ? 0x73717368 : v->fat ? (v->most == 0xffffffff ? 0x4d44 : 0x2011bab0) : strcmp(v->type, "ext4") ? 0x316c6f76 : 0xef53, PAGE, v->nblocks, f, av, 1 << 30, 1 << 30, v->dev, v->fat ? 6 * NAME_MAX : NAME_MAX /* as Linux says there */, PAGE, how}, 120);
     }
     if (magic != 0x01021994) return copy_out(ubuf, (uint64_t[15]){magic, PAGE, [8] = NAME_MAX, PAGE, how}, 120);
     size = size ? size / PAGE : pmm_total_bytes() / PAGE;
@@ -2386,7 +2386,7 @@ long fs_open_loose(Proc *p, Place at, bool cloexec, View *v)
 }
 static bool fat_options(const char *o, FatOptions *f) /* false: there is one that is not known */
 {
-    static const char *const others[] = {"defaults", "codepage", "iocharset", "shortname", "errors", "utf8", "nonumtail", "check", "tz", "time_offset", "flush", "discard", "showexec", "usefree", "dots", "nodots", "nfs", "debug", "allow_utime", "uni_xlate", "rw", "ro"}; /* which change nothing here */
+    static const char *const others[] = {"defaults", "codepage", "iocharset", "shortname", "errors", "utf8", "nonumtail", "check", "tz", "time_offset", "flush", "discard", "showexec", "usefree", "dots", "nodots", "nfs", "debug", "allow_utime", "uni_xlate", "rw", "ro", "namecase", "keep_last_dots", "sys_tz", "zero_size_dir"}; /* which change nothing here */
     for (; *o; o += *o == ',') {
         size_t l = 0, i = 0;
         while (o[l] && o[l] != ',' && o[l] != '=') l++;
@@ -2412,7 +2412,7 @@ static long mount_disk(const char *source, uint64_t usource, Place to, const cha
     long err = 0;
     Proc *p = this_thread()->proc;
     FatOptions fat = {.uid = my_uid(), .gid = p->cred.fsgid, .fmask = p->umask, .dmask = p->umask};
-    if (!strcmp(type, "vfat") && !fat_options(opts, &fat)) return -EINVAL;
+    if ((!strcmp(type, "vfat") || !strcmp(type, "exfat")) && !fat_options(opts, &fat)) return -EINVAL;
     if (!can(CAP_SYS_ADMIN)) return -EPERM;
     if (!source && !usource) return -EINVAL;
     Place from = source ? resolve_here(p, (uint64_t)AT_FDCWD, source, true, nullptr, &err) : resolve(p, (uint64_t)AT_FDCWD, usource, true, nullptr, &err);
@@ -2426,7 +2426,7 @@ static long mount_disk(const char *source, uint64_t usource, Place to, const cha
     place_put(from);
     return err;
 }
-bool mount_volume(const char *type) { return !strcmp(type, "mfs") || !strcmp(type, "ext4") || !strcmp(type, "vfat") || !strcmp(type, "squashfs"); }
+bool mount_volume(const char *type) { return !strcmp(type, "mfs") || !strcmp(type, "ext4") || !strcmp(type, "vfat") || !strcmp(type, "exfat") || !strcmp(type, "squashfs"); }
 long fs_mount_at(Proc *p, const char *source, Place from, Place to, const char *type, uint32_t flags, const char *opts)
 {
     if (mount_volume(type) && !(flags & 32)) return mount_disk(source, 0, to, type, flags, opts);

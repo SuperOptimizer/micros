@@ -129,7 +129,8 @@ real machine" is how to try, and what it will and will not do to the machine.
   It gets larger while it is mounted (`resize2fs`, `lvextend -r`), as far as `mkfs.ext4` left room for: a thousand times what it was, as a rule.
 - **FAT** (`kernel/fat.c`), 12, 16 and 32, with long names: `mount -t vfat`, as for `/boot/efi`, which Ubuntu mounts at every start, and for USB sticks; never without being asked. `uid=`, `gid=`, `umask=`, `fmask=`,
   `dmask=` and `quiet` are as on Linux, names are UTF-8, and "a" is "A". `fsync` and `sync` can be relied on, and after a power cut the most that is left wrong is clusters that are nobody's, or a file that was being renamed with
-  both its names. Not here: exFAT, and names of more than 255 bytes.
+  both its names. Not here: names of more than 255 bytes.
+- **exFAT**, by the same means: `mount -t exfat`, as the larger sticks and cameras' cards have it, with files of more than 4 GiB. What belongs to one name is kept in one sector where that is possible, so that a power cut leaves all of it or nothing. Of a file that was given room and never written to the end, the rest is written as zeroes when the volume is mounted. Clusters of more than 1 MiB are not known.
 - **Volumes from within:** every disk and partition is a file in `/dev` (`/dev/nvme0n1p4`; `/proc/partitions` lists them), read and
   written as on Linux, any bytes at any place. `mount` and `umount` are Linux's calls: a volume goes to `/LABEL`, or in place of
   any directory, and `/proc/mounts` says which are where. One that somebody has a file of open, or is in, stays (`EBUSY`); when it
@@ -402,7 +403,7 @@ record the disk is put together as it could have been left, with any part of wha
 which shares no code with the kernel, must find there exactly what the finished steps left. (A kernel with any one of
 its flushes taken out, or that gives freed blocks out too early, or trims them before the change that frees them is on the disk
 or while they are being given out again, fails it.) That believes a drive that says it has flushed, and that
-a drive's sectors are old or new. `:crashtestfat` does the same to a FAT, of another kind each time, whose files lie about as others may have left them; `:crashtest4` to an ext4, where `e2fsck` has to recover the journal and find
+a drive's sectors are old or new. `:crashtestfat` does the same to a FAT, of another kind each time, whose files lie about as others may have left them, and `:crashtestexfat` to an exFAT; `:crashtest4` to an ext4, where `e2fsck` has to recover the journal and find
 nothing else (its first block is taken to be written whole, as Linux takes it). Of trims only QEMU's drive and microemu's have seen any (a volume's image is then as small as what is in it), so whether
 they make a real one any faster, or for a moment slower, is not known. Damage to a volume's log is noticed by checksum, and the volume is then left alone, except that a
 bad block at the log's very end cannot be told from a power cut; one of the two super blocks can be lost. Files' data has
@@ -451,7 +452,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/fs.c          the file tree, descriptors and the file system calls; pipe.c: pipes; initrd.c: the archive it starts as;
                          mount.c: what is mounted where, and for whom; inotify.c: who hears of what happens to files; kmsg.c: what the kernel has said
     kernel/cgroup.c      control groups; tests/glibc/service.c: these, as a service manager uses them; mounts.c: mounts
-    kernel/mfs.c         volumes: the log, free blocks, mounting; ext4.c: Linux's, by the same means; fat.c: FAT; vol.h: what the two share; cache.c: files' contents on them; share.c: these, mapped by programs; swap.c: swap; fuse.c: file systems served by programs; squash.c, unpack.c: squashfs; part.c: disks and partitions, also as files in /dev; dm.c, crypt.c, loop.c: disks made of others, enciphered, and of files
+    kernel/mfs.c         volumes: the log, free blocks, mounting; ext4.c: Linux's, by the same means; fat.c: FAT and exFAT; vol.h: what the two share; cache.c: files' contents on them; share.c: these, mapped by programs; swap.c: swap; fuse.c: file systems served by programs; squash.c, unpack.c: squashfs; part.c: disks and partitions, also as files in /dev; dm.c, crypt.c, loop.c: disks made of others, enciphered, and of files
     user/gpu.c           which GPU is there; include/vfio.h: how a program opens a device; tests/glibc/vfio.c, tests/vfio.sh: devices to try that on
     user/vol.c           volumes from within, for people; tests/glibc/mount.c: what they are put through
     kernel/locks.c       locks on files
@@ -459,7 +460,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/uring.c       io_uring; aio.c: libaio's calls, each done at once
     kernel/epoll.c       epoll and eventfd; tty.c: the terminal
     kernel/test.c        the self tests; tests/run.sh runs them; tools/mkdisk.py makes their disk
-    tools/mfs.py         volumes from Linux; tests/crash.py: the power cuts (tests/glibc/crash.c is what is interrupted); tests/ext4.sh, ext4.py, ext4attrs.py: ext4, by Linux's tools; vfat.py: FAT, by a reader of our own (and `fsck.fat`, where there is one)
+    tools/mfs.py         volumes from Linux; tests/crash.py: the power cuts (tests/glibc/crash.c is what is interrupted); tests/ext4.sh, ext4.py, ext4attrs.py: ext4, by Linux's tools; vfat.py, exfat.py: FAT and exFAT, by readers of our own (and `fsck.fat`, `fsck.exfat`, where there are any)
     tests/linux.sh       TCP against Linux's: linux.py the Linux end, tests/glibc/peer.c the program here
     tests/tools/         mcc, microbuild and git on micros and on Linux: run.sh, and work.sh, what they are to do
     tests/git.sh         git on micros and its servers on Linux: names.py has DHCP, DNS and git over HTTPS

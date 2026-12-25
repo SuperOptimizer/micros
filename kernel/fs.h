@@ -514,12 +514,13 @@ struct Vol {
     Blk *b;
     char name[48], label[NAME_MAX + 1]; /* its disk's; and its own, or what the directory is called that it was found a place at */
     Super *sb;
-    const char *type; /* "mfs", "ext4", "vfat" or "squashfs" */
+    const char *type; /* "mfs", "ext4", "vfat", "exfat" or "squashfs" */
     uint64_t dev /* its disk's number */, nblocks;
     uint64_t lba0; /* where block 0 is, in the disk's blocks (or would be: it may be before the beginning) */
     uint32_t clu;  /* so many blocks belong together, from a multiple of that on, and to one file: 1, but on a FAT */
     bool still;    /* squash.c: nobody can change anything on it */
     bool fat;      /* fat.c: no holes, no owners, and "a" is "A" */
+    uint64_t most; /* a FAT: bytes in a file; exFAT's may be longer */
     FatOptions says;
     Node *root;
     bool loading; /* or going: nothing that happens to it is a change */
@@ -541,7 +542,7 @@ static inline uint64_t vol_lba(const Vol *v, uint64_t block) { return v->lba0 + 
 #define FAT_ODD (1ull << 40) /* a block with a number from there on is in pieces: fat.c */
 bool fat_odd_read(Vol *v, uint64_t disk, uint64_t pa);
 bool squash_read(Vol *v, uint64_t page, uint64_t pa); /* or, of a volume that is packed, all of them: squash.c. Their numbers, less FAT_ODD */
-uint32_t fat_hash(const char *s, size_t len), fat_slots(const char *s, size_t len);
+uint32_t fat_hash(const char *s, size_t len), fat_slots(const Vol *v, const char *s, size_t len);
 bool fat_same(const char *a, size_t la, const char *b, size_t lb);
 long fat_name_ok(const Node *dir, const char *s, size_t len);
 long vol_unmount(Vol *v, Mount *m); /* m: the only mount of it, with the caller's reference */

@@ -383,9 +383,9 @@ void log_name(Node *dir, Ent *e, bool gone)
     if (dir->vol->fat && !gone) {
         VolPrivate *p = dir->vol->p;
         if (dir->cext != p->more.round + 1) dir->cext = p->more.round + 1, p->more.dirs++; /* (a directory has no use for that otherwise) */
-        p->more.dirs += TYPE(e->node) == S_IFDIR, p->more.slots += fat_slots(e->name, e->len);
+        p->more.dirs += TYPE(e->node) == S_IFDIR, p->more.slots += fat_slots(dir->vol, e->name, e->len);
     }
-    if (dir->vol->fat) dir->dsize += (gone ? -1ull : 1) * fat_slots(e->name, e->len); /* (how much of it is used) */
+    if (dir->vol->fat) dir->dsize += (gone ? -1ull : 1) * fat_slots(dir->vol, e->name, e->len); /* (how much of it is used) */
     if (!gone && e->node->linkable && e->node->nlink == 1) log_all(e->node), e->node->linkable = false;
     log_ent(dir, e, gone);
     log_inode(dir); /* its time */
@@ -847,7 +847,7 @@ static void vol_free(Vol *v)
     page_free(V2P(p->io), 8);
     kfree(p->g), kfree(p->log.runs.a), kfree(p->frees.a), kfree(p->ifrees.a), kfree(p->pend), kfree(p), kfree(v);
 }
-enum { MFS = 1, EXT4 = 2, VFAT = 4, SQUASH = 8 };
+enum { MFS = 1, EXT4 = 2, VFAT = 4, SQUASH = 8, EXFAT = 16 };
 static int kinds; /* what it may be: at the start ext4 only if somebody asks for it */
 static const char *wanted; /* the label that it is to have, or UUID= and that; or null */
 static bool is_wanted(const char *label, size_t most, const uint8_t *uuid)
@@ -877,7 +877,7 @@ static Vol *load(Blk *b, const FatOptions *o, uint64_t *files, uint64_t *dirs, l
     bool other = !best && kinds & EXT4 && *err != -EIO && ext4_is((uint8_t *)s);
     const uint8_t *e = (uint8_t *)s + 1024;
     if ((best && (!(kinds & MFS) || !is_wanted(best->label, sizeof best->label - 1, best->uuid))) || (other && !is_wanted((const char *)e + 0x78, 16, e + 0x68))) *err = !best || kinds & MFS ? -ENOENT : -EINVAL, best = nullptr, other = false;
-    const bool fat = !best && !other && kinds & VFAT && *err == -EINVAL && fat_is((uint8_t *)s);
+    const bool ex = !best && !other && *err == -EINVAL && kinds & EXFAT && exfat_is((uint8_t *)s), fat = ex || (!best && !other && *err == -EINVAL && kinds & VFAT && fat_is((uint8_t *)s));
     const bool still = !best && !other && !fat && kinds & SQUASH && *err == -EINVAL && squash_is((uint8_t *)s);
     if (best || other || fat || still) *err = -ENOMEM;
     Vol *v = (best || other || fat || still) && cache_init() ? kzalloc(sizeof *v) : nullptr;
@@ -898,7 +898,7 @@ static Vol *load(Blk *b, const FatOptions *o, uint64_t *files, uint64_t *dirs, l
         if (first) memcpy(first, s, PAGE); /* (its place is wanted) */
         else bad = "no memory";
         if (first && !(still ? (void *)(p->q = squash_open(&l, first, &bad)) : fat ? (void *)(p->f = fat_open(&l, first, o, &bad)) : (void *)(p->x = ext4_open(&l, first, &bad))) && !bad) bad = "no memory";
-        kfree(first), v->type = still ? "squashfs" : fat ? "vfat" : "ext4";
+        kfree(first), v->type = still ? "squashfs" : fat ? ex ? "exfat" : "vfat" : "ext4", v->most = fat && !ex ? 0xffffffff : FILE_MAX;
     } else
         bad = replay(&l), v->root = by_ino(&l, 1), v->type = "mfs";
     if (!bad && (!v->root || TYPE(v->root) != S_IFDIR)) bad = "it has no root directory";
@@ -979,7 +979,7 @@ static long mount(Blk *b, const Place *over, bool top, const FatOptions *o)
     if (!err && (b->ro || v->still)) mutex_lock(&tree), v->sb->ro = true, mutex_unlock(&tree);
     if (!err && v->fat) {
         char *o = kmalloc(160);
-        if (o) ksnprintf(o, 160, "uid=%u,gid=%u,fmask=%04o,dmask=%04o,codepage=437,iocharset=utf8,shortname=mixed%s,errors=remount-ro", v->says.uid, v->says.gid, v->says.fmask, v->says.dmask, v->says.quiet ? ",quiet" : "");
+        if (o) ksnprintf(o, 160, "uid=%u,gid=%u,fmask=%04o,dmask=%04o,%siocharset=utf8%s,errors=remount-ro", v->says.uid, v->says.gid, v->says.fmask, v->says.dmask, v->most == 0xffffffff ? "codepage=437,shortname=mixed," : "", v->says.quiet ? ",quiet" : "");
         mutex_lock(&tree);
         v->sb->opts = o, v->sb->ro |= fat_damaged(v);
         mutex_unlock(&tree);
@@ -990,7 +990,7 @@ static long mount(Blk *b, const Place *over, bool top, const FatOptions *o)
         vol_free(v), part_leave(b, TAKE_MOUNT);
         return err;
     }
-    kprintf("%s: %s %s%s: %lu files, %lu directories, %lu of %lu MiB free (its log: %lu KiB, %lu ms)\n", b->name, p->q ? "squashfs" : p->f ? "FAT" : p->x ? "ext4" : "volume", over || top ? "" : "/", v->label, files, dirs, left * PAGE / MiB,
+    kprintf("%s: %s %s%s: %lu files, %lu directories, %lu of %lu MiB free (its log: %lu KiB, %lu ms)\n", b->name, p->q ? "squashfs" : p->f ? (v->most == 0xffffffff ? "FAT" : "exFAT") : p->x ? "ext4" : "volume", over || top ? "" : "/", v->label, files, dirs, left * PAGE / MiB,
             v->nblocks * PAGE / MiB, used * PAGE / KiB, (now_ns() - t0) / 1000000);
     return 0;
 }
@@ -1017,7 +1017,7 @@ void vols_mount(void)
 long vol_mount(Blk *b, Place over, const char *type, const FatOptions *o) /* type: "" is any */
 {
     mutex_lock(&mounting);
-    kinds = !type[0] ? MFS | EXT4 | VFAT | SQUASH : !strcmp(type, "squashfs") ? SQUASH : !strcmp(type, "ext4") ? EXT4 : !strcmp(type, "vfat") ? VFAT : MFS;
+    kinds = !type[0] ? MFS | EXT4 | VFAT | SQUASH | EXFAT : !strcmp(type, "exfat") ? EXFAT : !strcmp(type, "squashfs") ? SQUASH : !strcmp(type, "ext4") ? EXT4 : !strcmp(type, "vfat") ? VFAT : MFS;
     long r = mount(b, &over, false, o);
     mutex_unlock(&mounting);
     return r;

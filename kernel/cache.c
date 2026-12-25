@@ -135,7 +135,7 @@ static uint64_t run_of(const Node *n, uint64_t at, uint64_t most, bool here)
     return k;
 }
 static uint64_t blocks(uint64_t size) { return UP(size, PAGE) / PAGE; }
-static uint64_t most_of(const Node *n) { return n->vol->fat ? 0xffffffff : FILE_MAX; }
+static uint64_t most_of(const Node *n) { return n->vol->fat ? n->vol->most : FILE_MAX; }
 static long price(const Vol *v, uint64_t at, uint64_t m) { return (long)(UP(at + m, v->clu) - UP(at, v->clu)); } /* what m blocks from `at` on take, when all before them are there */
 
 void disk_stir(bool now)

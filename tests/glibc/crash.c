@@ -32,7 +32,8 @@ int main(void)
     char line[400], a[200], b[200];
     unsigned x, y, z;
     int fat = 0;
-    if (access("/test/steps", R_OK)) (void)!mkdir("/test", 0755), (void)!mount(access("/dev/nvme0n1p1", F_OK) ? "/dev/nvme0n1" : "/dev/nvme0n1p1", "/test", "vfat", 0, ""), fat = 1; /* (which nobody mounts unasked) */
+    const char *const disk = access("/dev/nvme0n1p1", F_OK) ? "/dev/nvme0n1" : "/dev/nvme0n1p1";
+    if (access("/test/steps", R_OK)) (void)!mkdir("/test", 0755), (void)!(mount(disk, "/test", "vfat", 0, "") && mount(disk, "/test", "exfat", 0, "")), fat = 1; /* (which nobody mounts unasked) */
     int step = 0, fd, mark = open("/test/mark", O_RDWR);
     FILE *f = fopen("/test/steps", "r");
     if (!f || mark < 0 || chdir("/test")) die(0, "nothing to do");
