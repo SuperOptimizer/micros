@@ -216,6 +216,11 @@ static void unisoc(void) /* for unisoc.c */
     if (pins >= 0) fdt_reg(pins, 0, &board.pins, &size);
     if (chip >= 0) board.chip_pins = fdt_u32(chip, "reg", 0);
     static const char *const of[] = {"gpio-keys", "singleadc-joypad"};
+    if ((n = fdt_find(of[1], -1)) >= 0) {
+        const char *s = fdt_prop(n, "joypad-name", nullptr);
+        strlcpy(board.pad_name, s ? s : "joypad", sizeof board.pad_name);
+        board.pad_product = (uint16_t)fdt_u32(n, "joypad-product", 1), board.pad_version = (uint16_t)fdt_u32(n, "joypad-revision", 1);
+    }
     for (unsigned i = 0; i < countof(of); i++)
         for (int all = fdt_find(of[i], -1), c = -1; all >= 0 && (c = fdt_child(all, c)) >= 0;) {
             uint32_t len;
@@ -225,7 +230,8 @@ static void unisoc(void) /* for unisoc.c */
             if (whose < 0 || (whose != pins && whose != chip) || fdt_be32(g + 4) > (whose == chip ? 15 : 255)) continue;
             Button *b = &board.button[board.nbuttons++];
             strlcpy(b->label, strncmp(s, "GPIO ", 5) ? s : s + 5, sizeof b->label);
-            b->pin = (uint8_t)fdt_be32(g + 4), b->chip = whose == chip, b->low = fdt_be32(g + 8) & 1;
+            b->pin = (uint8_t)fdt_be32(g + 4), b->chip = whose == chip, b->low = fdt_be32(g + 8) & 1, b->pad = i;
+            b->type = (uint16_t)fdt_u32(c, "linux,input-type", 1), b->code = (uint16_t)fdt_u32(c, "linux,code", 0), b->way = fdt_u32(c, "linux,abs-value", 0) == 2 ? -1 : 1;
         }
     pads(), usb();
 }

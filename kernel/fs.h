@@ -401,7 +401,9 @@ void loop_start(void);
 enum { FUSE_RDEV = DEV(10, 229), DM_RDEV = DEV(10, 236), LOOP_RDEV = DEV(10, 237), TUN_RDEV = DEV(10, 200) };
 
 /* arm64/render.c: a GPU for programs */
-enum { RENDER_RDEV = DEV(226, 128) };
+enum { RENDER_RDEV = DEV(226, 128), FB_RDEV = DEV(29, 0) };
+extern const FileOps fb_ops; /* fb.c: the screen */
+bool fb_there(void);
 #ifdef __aarch64__
 extern const FileOps render_ops;
 bool render_there(void);

@@ -185,6 +185,7 @@ static long hold_new(GpuFile *g, Bo *b /* the reference is taken */, uint32_t *h
     h->bo = b, h->refs = 1;
     if (!place(g, h)) return bo_put(b), kfree(h), -ENOSPC;
     if (!(b->flags & BO_HEAP) && !show(g, h, 0, b->size / PAGE)) return drop(g, h), -ENOMEM;
+    if (!(b->flags & BO_HEAP)) gpu_forget(g->root, false); /* it may have read this part of the tables for what lies next to it, and know that nothing is here */
     do g->numbers++;
     while (!g->numbers || held(g, g->numbers));
     *handle = h->handle = g->numbers, *va = h->va;

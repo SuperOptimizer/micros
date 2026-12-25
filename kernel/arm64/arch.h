@@ -93,6 +93,9 @@ typedef struct {
     uint8_t pin;
     bool chip; /* the power chip's, not the processor's */
     bool low;  /* down is 0 */
+    bool pad;  /* the joypad's, and not one at the side */
+    uint16_t type, code; /* for programs, linux/input-event-codes.h */
+    int8_t way; /* of the cross: -1, 1 */
 } Button;
 typedef struct {
     uint64_t gicd, gicr, gicr_size, uart, rtc, dpu, ramlog;
@@ -114,6 +117,8 @@ typedef struct {
     } pads; /* the sticks and the touch screen: unisoc_pads.c */
     uint64_t usb[12]; /* the controller, then what is around it: unisoc_usb.c */
     int nbuttons;
+    char pad_name[32];
+    uint16_t pad_product, pad_version;
     Button button[32];
     uint32_t ramlog_size;
     uint32_t uart_irq, uart_kind;

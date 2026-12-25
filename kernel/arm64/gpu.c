@@ -107,7 +107,9 @@ static bool fault(GpuFile *g, int n) /* false: what runs there will end */
     R(MMU_CLEAR) = BOTH(n);
     const bool grown = stat == 1u << n && (why & 0xf8) == 0xc0 && !bo_grow(g, where); /* nothing was there, and it is where memory comes when it is asked for */
     mutex_lock(&spaces);
-    bool ok = grown ? space_flush(n, FLUSH_TABLES) : space_set(n, 0);
+    bool ok = grown || space_set(n, 0);
+    for (int k = 0; k < 2 && grown; k++) /* (the other part may know, too, that nothing was there) */
+        if (k == n || shown[k] == g->root) ok &= space_flush(k, FLUSH_TABLES);
     mutex_unlock(&spaces);
     const uint64_t f = spin_lock(&lock);
     if (!ok) broken = true;
@@ -150,6 +152,11 @@ static void ask(void) /* what it is, by the numbers of panfrost_drm.h */
     for (int i = 2; i < GPU_FACTS; i++) gpu_facts[i] = i >= 22 && i < 38 ? R(0xc0 + 4 * (i - 22)) : at[i] ? R(at[i]) : 0;
     gpu_facts[0] = R(ID) >> 16, gpu_facts[1] = R(ID) & 0xffff, gpu_facts[38] = (uint32_t)__builtin_popcount(gpu_facts[4]);
 }
+/* It is to stay below 60 degrees. What we read is not corrected by what the fuses say of the sensor: on the one Cube there is to compare, Linux says some 8 degrees
+   more. So from 45 of ours on nothing begins any more, and what runs is stopped, until it is below 40. If nobody knows how warm it is, it does nothing either. */
+enum { WARM = 45000, COOL = 40000 };
+static _Atomic(int) warmest = GPU_NO_HEAT;
+static atomic_bool resting;
 static void stop(void)
 {
     mutex_lock(&spaces);
@@ -162,6 +169,8 @@ static void stop(void)
     if (vec >= 0) gic_unroute(board.gpu_irq), irq_free(vec), vec = -1;
     R(SHADERS + OFF) = R(SHADERS), until(SHADERS + MOVING, ~0u, 0, 2000), R(TILERS + OFF) = R(TILERS), until(TILERS + MOVING, ~0u, 0, 2000), R(L2S + OFF) = R(L2S), until(L2S + MOVING, ~0u, 0, 2000);
     gpu_power_off();
+    const int most = atomic_exchange(&warmest, GPU_NO_HEAT), now = gpu_heat();
+    if (most != GPU_NO_HEAT) kprintf("gpu: it was at about %d.%d degrees at most, and is at %d.%d\n", most / 1000, most / 100 % 10, now / 1000, now / 100 % 10);
 }
 bool gpu_use(void) /* false: there is none, or it does not work */
 {
@@ -192,6 +201,22 @@ void gpu_unuse(void)
 
 /* ---- jobs ---- */
 
+static bool rests(int t, bool did) { return t == GPU_NO_HEAT || t >= (did ? COOL : WARM); }
+int gpu_rests_test(void) { return rests(44999, false) + !rests(45000, false) + !rests(40000, true) + rests(39999, true) + !rests(GPU_NO_HEAT, false); }
+static bool cool(void)
+{
+    const int t = gpu_heat();
+    int most = atomic_load(&warmest);
+    while (t > most && !atomic_compare_exchange_weak(&warmest, &most, t)) {}
+    const bool r = rests(t, atomic_load(&resting));
+    if (atomic_exchange(&resting, r) != r && t != GPU_NO_HEAT) kprintf("gpu: about %d.%d degrees: %s\n", t / 1000, t / 100 % 10, r ? "too warm, it rests" : "it goes on");
+    else if (r && t == GPU_NO_HEAT) {
+        static atomic_bool told;
+        if (!atomic_exchange(&told, true)) kprintf("gpu: how warm it is, is not known: it does nothing\n");
+    }
+    return !r;
+}
+
 static int wait_for(GpuFile *g, int n)
 {
     static int said;
@@ -200,7 +225,12 @@ static int wait_for(GpuFile *g, int n)
     uint64_t f = spin_lock(&lock);
     for (;;) {
         bool late = false;
-        while (!part[n].ended && !part[n].fault && !late) late = wq_wait(&news, &lock, end, 0) == TIMEDOUT;
+        while (!part[n].ended && !part[n].fault && !late) {
+            const uint64_t look = MIN(end, now_ns() + 100000000);
+            if (wq_wait(&news, &lock, look, 0) != TIMEDOUT) continue;
+            late = look == end;
+            if (!late && !stopped) spin_unlock(&lock, f), late = !cool(), f = spin_lock(&lock);
+        }
         if (part[n].ended) break;
         if (part[n].fault) {
             part[n].fault = false;
@@ -223,6 +253,7 @@ static int wait_for(GpuFile *g, int n)
 }
 int gpu_run(GpuFile *g, uint64_t at, int n, bool cycles) /* a chain of jobs, till it is over: 0, or what went wrong. One at a time on each part */
 {
+    if (!cool()) return -EIO;
     uint64_t f = spin_lock(&lock);
     while (mending || (broken && running)) wq_sleep(&news, &lock);
     if (broken) {

@@ -3,6 +3,7 @@
    order they want to be written is known from Linux's drivers (pwm-sprd, gpio-sprd, gpio-pmic-eic-sprd, spi-sprd-adi, and the watchdog's of the Cube's port).
    Nothing here touches voltages, the charger or fuses: three supplies can be switched on, as they are. The GPU's rail is another file's (unisoc_gpu.c). */
 #include "../fs.h"
+#include "../input.h"
 #include "pads.h"
 #include "dwc3.h"
 
@@ -215,6 +216,45 @@ static const char *stands_for(const Button *b) /* on the console: what a keyboar
         if (!strcmp(all[i].label, b->label)) return all[i].keys;
     return nullptr;
 }
+/* For programs they are two devices, as in Linux: those at the side, and the joypad, which says what the maker's says, so that who knows that one knows ours. The
+   cross is two axes and four buttons at once. */
+static Input *keys, *pad;
+Input *joypad(void) { return pad; } /* (from when pads_start is called) */
+static void inputs_make(void)
+{
+    enum { HOST = 0x19, MAKER = 0x484b, BTN_C = 0x132, BTN_Z = 0x135, BTN_MODE = 0x13c };
+    int n[2] = {0};
+    for (int i = 0; i < board.nbuttons; i++) n[board.button[i].pad]++;
+    if (n[0]) keys = input_new("gpio-keys", "gpio-keys/input0", HOST, 1, 1, 0x100);
+    if (n[1]) pad = input_new(board.pad_name, "joypad/input0", HOST, MAKER, board.pad_product, board.pad_version);
+    for (int i = 0; i < board.nbuttons; i++) {
+        const Button *b = &board.button[i];
+        Input *d = b->pad ? pad : keys;
+        if (!d || !b->code) continue;
+        if (b->type == EV_ABS) input_axis(d, b->code, -1, 1, 0, 0);
+        else input_can(d, EV_KEY, b->code);
+    }
+    for (int i = 0; i < 4 && pad; i++) input_can(pad, EV_KEY, (uint16_t)(BTN_UP + i));
+    if (pad) input_can(pad, EV_KEY, BTN_C), input_can(pad, EV_KEY, BTN_Z), input_can(pad, EV_KEY, BTN_MODE); /* there are none; the maker's says so, and programs count them */
+    if (pad && board.pads.spi) { /* the sticks: up and left are less than 0; the two that are pulled begin at 0 (unisoc_pads.c) */
+        static const uint16_t sticks[] = {ABS_X, ABS_Y, ABS_RX, ABS_RY};
+        for (unsigned i = 0; i < countof(sticks); i++) input_axis(pad, sticks[i], -STICK_FAR, STICK_FAR - 1, 64, 512);
+        input_axis(pad, ABS_Z, 0, PULL_FAR, 64, 64), input_axis(pad, ABS_RZ, 0, PULL_FAR, 64, 64);
+    }
+    if (keys && !input_there(keys)) keys = nullptr;
+    if (pad && !input_there(pad)) pad = nullptr;
+}
+static bool pressed(const Button *b, bool down) /* true: a program has it for itself */
+{
+    Input *d = b->pad ? pad : keys;
+    if (b->type == EV_ABS) {
+        input_say(d, EV_ABS, b->code, down ? b->way : 0);
+        input_say(d, EV_KEY, (uint16_t)(b->code == ABS_HAT_X ? b->way < 0 ? BTN_LEFT : BTN_RIGHT : b->way < 0 ? BTN_UP : BTN_DOWN), down);
+    } else
+        input_say(d, EV_KEY, b->code, down);
+    input_end(d);
+    return input_taken(d);
+}
 static void watch(void *)
 {
     static struct {
@@ -224,7 +264,7 @@ static void watch(void *)
     const bool say = cmdline_get("buttons");
     uint64_t fed = now_ns(), asked = fed;
     int said = percent;
-    buttons_ready();
+    buttons_ready(), inputs_make();
     pads_start(pins); /* (now that nobody else changes the pins any more) */
     kprintf("buttons: %d\n", board.nbuttons);
     for (uint32_t round = 0;; round++) {
@@ -246,7 +286,8 @@ static void watch(void *)
             }
             is[i].down = down;
             if (say) kprintf("button: %s %s\n", b->label, down ? "down" : "up");
-            const char *k = down ? stands_for(b) : nullptr;
+            const bool taken = pressed(b, down);
+            const char *k = down && !taken ? stands_for(b) : nullptr;
             if (k) tty_key(k, strlen(k));
         }
         if (dog && now_ns() - fed > 15 * 1000000000ull) fed = now_ns(), dog_feed();

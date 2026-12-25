@@ -28,6 +28,7 @@ struct Tty {
     Node *pts; /* a pseudo-terminal: the /dev/pts it is in, and as which number */
     int number;
     int index; /* 0 up: one of those; -1: the console; -1 - N: /dev/ttyN */
+    bool draws;     /* KDSETMODE: a program draws there itself */
     Screen *screen; /* that one's, once somebody has opened or looked at it */
     uint32_t gen; /* it was hung up so many times: a file from before that is dead */
     Spin lock;
@@ -290,10 +291,14 @@ static long vt_ioctl(Tty *y, bool mine, uint64_t cmd, uint64_t arg)
     int n = 0;
     switch (cmd) {
     case 0x4b33: return copy_out(arg, "\2", 1); /* KDGKBTYPE: a PC's */
-    case 0x4b3b: return copy_out(arg, &n, 4);    /* KDGETMODE: text */
+    case 0x4b3b: return n = y->draws, copy_out(arg, &n, 4); /* KDGETMODE */
     case 0x4b44: return n = 3, copy_out(arg, &n, 4); /* KDGKBMODE: UTF-8 */
     case 0x4b31: case 0x4b64: return copy_out(arg, &n, 1); /* KDGETLED, KDGKBLED */
-    case 0x4b3a: return !may ? -EPERM : arg ? -EINVAL : 0;              /* KDSETMODE: there is no way to draw */
+    case 0x4b3a: /* KDSETMODE: 1: a program draws (/dev/fb0) */
+        if (!may) return -EPERM;
+        if (arg > 3) return -EINVAL;
+        if (!vt_there((int)(y - vts))) return -ENOMEM;
+        return screen_draws(y->screen, y->draws = arg == 1), 0;
     case 0x4b45: return !may ? -EPERM : arg == 1 || arg == 3 ? 0 : -EINVAL; /* KDSKBMODE: nor to have the keys themselves */
     case 0x5600: /* VT_OPENQRY */
         for (n = 1; n <= NVT && vts[n].slaves; n++) {}

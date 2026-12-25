@@ -56,6 +56,7 @@ struct Screen {
     bool hidden, still, origin, insert, arrows /* ESC O A, not ESC [ A */; /* modes; still: the last column takes no more, and no line begins */
     bool g1, draws[2]; /* which of two sets is in use, and which of them are the VT100's lines */
     uint32_t esc, num[16], nnum, cp, more, last;
+    bool drawn; /* a program draws while this one is seen: the letters are kept, but not painted */
     char kind; /* what came between ESC [ and the numbers */
     char said[32]; /* answers to a program that asked */
     uint32_t nsaid;
@@ -71,6 +72,7 @@ static bool turned; /* the panel sits a quarter turn to the left: what we draw i
 static uint32_t pitch, scale, cols, rows, colours[16];
 static bool held; /* the pager has the console's screen: what the console says meanwhile is in the log, which the pager shows */
 static bool lost, cursor; /* cursor: it is to be shown */
+static bool strange; /* what is on the glass is not ours: a program has drawn */
 
 /* ---- painting ---- */
 
@@ -128,10 +130,17 @@ static void draw(uint32_t col, uint32_t row, uint32_t cell)
         for (uint32_t x = 0; x < 8 * scale; x++) line[x * step] = bits >> (x / scale) & 1 ? fg : bg;
     }
 }
+static void wipe(void) /* (glass_lock) after a program: black, and nothing of what glass says is there */
+{
+    if (!strange || !fb || lost) return;
+    strange = false;
+    for (uint32_t y = 0; y < boot->fb_height; y++) memset(fb + (uint64_t)y * pitch, 0, boot->fb_width * 4);
+    for (uint32_t i = 0; i < rows * cols; i++) glass[i] = ' ' | PLAIN;
+}
 static void paint(Screen *s) /* what has changed of it, if it is the one to be seen */
 {
     uint64_t f = spin_lock(&glass_lock);
-    if (fb && !lost && s == seen)
+    if (fb && !lost && s == seen && !s->drawn)
         for (uint32_t r = s->lo; r < s->hi; r++)
             for (uint32_t c = 0; c < cols; c++) {
                 uint32_t want = s->cells[r * cols + c];
@@ -450,13 +459,21 @@ void screen_show(Screen *s) /* null: the console's */
     Screen all = *seen; /* (whoever writes to it meanwhile paints that; this paints all as it is) */
     all.lo = 0, all.hi = rows;
     spin_acquire(&glass_lock);
-    for (uint32_t i = 0; fb && !lost && i < rows * cols; i++) {
+    if (seen->drawn) strange = true;
+    else wipe();
+    for (uint32_t i = 0; fb && !lost && !seen->drawn && i < rows * cols; i++) {
         uint32_t want = seen->cells[i];
         if (cursor && !all.hidden && i == all.cy * cols + MIN(all.cx, cols - 1)) want |= CURSOR;
         if (glass[i] != want) glass[i] = want, draw(i % cols, i / cols, want);
     }
     spin_release(&glass_lock);
     irq_restore(f);
+}
+
+void screen_draws(Screen *s, bool on) /* a program does, or no more */
+{
+    s->drawn = on;
+    if (seen == s) screen_show(s);
 }
 
 /* The size of the letters: s screen dots to a dot of the font, or 0 for what suits the screen. Clears the screen. (At the start: there is only the console's.) */
@@ -489,6 +506,7 @@ void fbcon_panic(void) /* the console's screen, whatever is held by whom */
 {
     atomic_store(&glass_lock.v, 0);
     held = false, seen = &con;
+    wipe();
     if (fb) touch(&con, 0, rows);
 }
 void fbcon_putc(char c)

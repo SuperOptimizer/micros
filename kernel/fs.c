@@ -5,6 +5,7 @@
    expects under /dev, pipes, each process's table of open files, and the system calls about all of them. Who may
    do what with a file is asked of cred.c. */
 #include "fs.h"
+#include "input.h"
 
 enum {
     O_ACCMODE = 3, O_RDONLY = 0, O_WRONLY = 1, O_CREAT = 0x40, O_EXCL = 0x80, O_TRUNC = 0x200, O_APPEND = 0x400, O_NONBLOCK = 0x800, O_ASYNC = 0x2000, O_DSYNC = 0x1000 /* O_SYNC has it too */, O_DIRECT = 0x4000,
@@ -826,6 +827,7 @@ static const struct {
     const FileOps *ops;
 } devs[] = {{"null", 0x103, &null_ops},     {"zero", 0x105, &zero_ops}, {"full", 0x107, &full_ops}, {"random", 0x108, &random_ops}, {"urandom", 0x109, &random_ops}, {"kmsg", 0x10b, &kmsg_ops},
             {"tty", 0x500, &tty_ops},       {"console", 0x501, &tty_ops}, {"ptmx", 0x502, &ptm_ops}, {"ttyS0", TTYS0, &tty_ops},  {"vfio/vfio", VFIO_RDEV, &vfio_ops}, {"mapper/control", DM_RDEV, &dm_ops}, {"loop-control", LOOP_RDEV, &loop_ops}, {"net/tun", TUN_RDEV, &tun_ops}, {"fuse", FUSE_RDEV, &fuse_ops},
+            {"fb0", FB_RDEV, &fb_ops},
 #ifdef __aarch64__
             {"dri/renderD128", RENDER_RDEV, &render_ops},
 #endif
@@ -1086,6 +1088,7 @@ static long open_place(Proc *p, Place at /* the references are taken */, uint64_
     for (unsigned i = 0; TYPE(n) == S_IFCHR && i < countof(devs); i++)
         if (devs[i].rdev == n->rdev) ops = devs[i].ops;
     if (TYPE(n) == S_IFCHR && n->rdev >> 8 == VFIO_GROUP_MAJOR) ops = &vfio_group_ops;
+    if (TYPE(n) == S_IFCHR && n->rdev >> 8 == INPUT_MAJOR && (n->rdev & 0xff) >= INPUT_MINOR) ops = &input_ops;
     if (TYPE(n) == S_IFCHR && ((n->rdev >> 8 & 0xfff) == PTS_MAJOR || (n->rdev >> 8 == 4 && n->rdev < TTYS0))) ops = &tty_ops;
     if (flags & O_PATH) ops = &path_ops, flags &= O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, acc = 0; /* only the place, to start from or to ask about */
     long r = TYPE(n) == S_IFLNK && ops != &path_ops ? -ELOOP : (flags & O_DIRECTORY) && TYPE(n) != S_IFDIR ? -ENOTDIR : TYPE(n) == S_IFDIR && (acc || (flags & O_CREAT)) ? -EISDIR : TYPE(n) == S_IFSOCK && !ops ? -ENXIO : !ops ? -ENODEV : 0;
@@ -1118,6 +1121,7 @@ static long open_place(Proc *p, Place at /* the references are taken */, uint64_
     if (ops == &kmsg_ops || ops == &kmsg_text_ops) kmsg_open();
     if (ops == &tty_ops || ops == &ptm_ops) r = tty_open(f);
     if (ops == &vfio_ops || ops == &vfio_group_ops || ops == &vfio_bar_ops) r = vfio_open(f);
+    if (ops == &input_ops) r = input_open(f);
 #ifdef __aarch64__
     if (ops == &render_ops) r = render_open(f);
 #endif
@@ -2717,6 +2721,21 @@ void fs_disk(const Blk *b, uint64_t rdev, bool gone, const char *more)
     mutex_unlock(&tree);
     sys_disk(b, rdev, gone, more);
 }
+static bool dev_ready; /* (tree) fs_init is done: until then nobody else puts anything there */
+void fs_input(const Input *d, bool gone)
+{
+    char name[12];
+    ksnprintf(name, sizeof name, "event%d", d->n);
+    mutex_lock(&tree);
+    const bool ready = dev_ready;
+    Node *dir = ready ? find(dev_root, "input") : nullptr, *n;
+    if (ready && !dir && !gone && (dir = node_new(S_IFDIR | 0755, nullptr))) link(dev_root, "input", dir), node_put(dir), dir = find(dev_root, "input");
+    n = dir ? find(dir, name) : nullptr;
+    if (n && gone) inotify_tell(dir, IN_DELETE, 0, name, strlen(name)), ent_remove(dir, ent_find(dir, name, strlen(name)));
+    if (dir && !n && !gone && (n = node_new(S_IFCHR | 0660, nullptr))) n->rdev = DEV(INPUT_MAJOR, INPUT_MINOR + d->n), n->uid = n->gid = 0, link(dir, name, n), node_put(n), inotify_tell(dir, IN_CREATE, 0, name, strlen(name));
+    mutex_unlock(&tree);
+    if (ready) sys_input(d, gone);
+}
 void dev_link(const char *in, const char *name, const char *to, bool on)
 {
     mutex_lock(&tree);
@@ -2803,12 +2822,13 @@ Node *proc_make(void)
     t->proc = p;
     return n;
 }
-static bool apart(uint64_t rdev) { return rdev == VFIO_RDEV || rdev == DM_RDEV || rdev == TUN_RDEV || rdev == RENDER_RDEV || (rdev == TTYS0 && !uart_present()); } /* it is made by itself, or not there */
+static bool apart(uint64_t rdev) { return rdev == VFIO_RDEV || rdev == DM_RDEV || rdev == TUN_RDEV || rdev == RENDER_RDEV || rdev == FB_RDEV || (rdev == TTYS0 && !uart_present()); } /* it is made by itself, or not there */
 static void dev_each(void (*f)(const char *name, uint64_t rdev))
 {
     for (unsigned i = 0; i < countof(devs); i++)
         if (!apart(devs[i].rdev)) f(devs[i].name, devs[i].rdev);
     if (render_there()) f("dri/renderD128", RENDER_RDEV);
+    if (fb_there()) f("fb0", FB_RDEV);
     char name[8];
     for (int i = 0; fbcon_rows() && i <= TTYS; i++) ksnprintf(name, sizeof name, "tty%d", i), f(name, 0x400 | (uint64_t)i);
 }
@@ -2857,6 +2877,7 @@ void fs_init(void)
     for (unsigned i = 0; i < countof(devs); i++)
         if (!apart(devs[i].rdev)) make(dev, devs[i].name, S_IFCHR | (devs[i].ops == &kmsg_ops ? 0644 : devs[i].ops == &loop_ops ? 0660 : 0666))->rdev = devs[i].rdev;
     make(make(dev, "mapper", S_IFDIR | 0755), "control", S_IFCHR | 0600)->rdev = DM_RDEV, make(make(dev, "net", S_IFDIR | 0755), "tun", S_IFCHR | 0666)->rdev = TUN_RDEV, make(dev, "fuse", S_IFCHR | 0666)->rdev = FUSE_RDEV;
+    if (fb_there()) make(dev, "fb0", S_IFCHR | 0660)->rdev = FB_RDEV;
     if (render_there()) make(make(dev, "dri", S_IFDIR | 0755), "renderD128", S_IFCHR | 0666)->rdev = RENDER_RDEV;
     dev_each(screen_node);
     if (blks) parts_find();
@@ -2877,6 +2898,10 @@ void fs_init(void)
     dm_told();
     vfio_files(make, sys, dev);
     mounts_init(root, make);
+    mutex_lock(&tree);
+    dev_ready = true;
+    mutex_unlock(&tree);
+    for (int i = 0; input_nth(i); i++) fs_input(input_nth(i), false); /* drivers were faster */
     kprintf("fs: %lu files from the initrd, %lu KiB\n", files, bytes / KiB);
     vols_mount();
     loop_start();
