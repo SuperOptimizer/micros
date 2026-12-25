@@ -128,6 +128,16 @@ extern Machine board;
 void unisoc_init(void), unisoc_start(void); /* the second as a thread */
 int chip_read(uint32_t reg);                     /* the power chip; -1: no answer */
 bool chip_write(uint32_t reg, uint32_t v);
+typedef struct {
+    char name[9];
+    uint16_t off, volts; /* registers */
+    uint8_t bit;
+    uint16_t mv;
+} Feed; /* a supply */
+const Feed *feed_known(const char *name, int volts);
+bool feed_on(const char *whose, const char *name);
+void feed_off(const char *name);
+int feed_test(void);
 void gpu_try(void);                              /* gpu.c */
 uint64_t unisoc_date(void);                      /* seconds since 1970, or 0 */
 void unisoc_off(void), unisoc_restart(void);     /* they return if they cannot */

@@ -2,7 +2,7 @@
    a Goodix GT9xx on another one (I2C). Where all that is, the device tree says (boot.c). What the registers are and in what order they want to be written is known
    from Linux's drivers (spi-sprd, i2c-sprd, goodix), what the small processor says from watching the maker's.
    Both buses are asked every few milliseconds, and no interrupt is used: what is there to be moved fits into what they hold by themselves.
-   Neither is given power here. What feeds them is looked at, and if it is off they stay alone. */
+   What feeds them is switched on if it is off, as it is (feed_on); if they do not answer it goes off again. */
 #include "../fs.h"
 #include "pads.h"
 
@@ -10,23 +10,6 @@ static volatile uint32_t *spi, *i2c, *pins;
 
 /* ---- what they need ---- */
 
-static bool fed(const char *whose, const char *by)
-{
-    static const struct {
-        const char *name;
-        uint16_t off, bit, volts;
-    } all[] = {{"vddsim0", 0x217c, 0, 0x2180}, {"vdd28", 0x201c, 1, 0x21c8}, {"vddldo0", 0x21f4, 0, 0x21f8}};
-    for (size_t i = 0; i < countof(all); i++) {
-        if (strcmp(all[i].name, by)) continue;
-        const int off = chip_read(all[i].off), v = chip_read(all[i].volts);
-        if (off < 0 || v < 0) break;
-        const bool on = !(off >> all[i].bit & 1);
-        const int mv = 1200 + 10 * (v & 0xff);
-        kprintf("%s: %s is %s, at %d.%02d V\n", whose, by, on ? "on" : "off", mv / 1000, mv / 10 % 100);
-        return on;
-    }
-    return kprintf("%s: it is not known whether %s is on\n", whose, *by ? by : "what feeds it"), false;
-}
 enum { VALUE, SEEN, OUT, LISTENS = 0x28 / 4 }; /* a pin's, 16 of them to a bank */
 static volatile uint32_t *bank(uint32_t n) { return pins + n / 16 * 0x80 / 4; }
 static bool pin(uint32_t n) { return bank(n)[VALUE] >> n % 16 & 1; }
@@ -38,6 +21,7 @@ static void pin_put(uint32_t n, bool high)
     bank(n)[VALUE] = (bank(n)[VALUE] & ~bit) | (high ? bit : 0);
     bank(n)[OUT] |= bit;
     bank(n)[VALUE] = (bank(n)[VALUE] & ~bit) | (high ? bit : 0); /* (in case it only takes that from one that is an output) */
+    dsb();
 }
 static void pin_hear(uint32_t n)
 {
@@ -108,13 +92,14 @@ static bool sticks_ask(uint16_t axis[AXES])
     uint8_t in[64] = {0};
     return swap64(ask, in) && sticks_said(in, axis);
 }
-static bool sticks_find(uint16_t axis[AXES])
+static bool sticks_wake(uint16_t axis[AXES])
 {
     const typeof(board.pads) *p = &board.pads;
-    if (!p->spi || !fed("sticks", p->stick_supply)) return false;
-    kprintf("sticks: pin %u, their power, is %s%s; reset %d, wake %d; pins %u, %u, %u are %d, %d, %d\n", p->stick_power, pin(p->stick_power) ? "high" : "low", pin_out(p->stick_power) ? "" : " and not ours", pin(p->stick_reset),
-            pin(p->stick_wake), p->stick_more[0], p->stick_more[1], p->stick_more[2], pin(p->stick_more[0]), pin(p->stick_more[1]), pin(p->stick_more[2]));
-    if (!pin(p->stick_power)) return kprintf("sticks: they are without power, and stay so\n"), false;
+    if (!pin(p->stick_power) || !pin_out(p->stick_power)) {
+        pin_put(p->stick_power, true);
+        if (!pin(p->stick_power) || !pin_out(p->stick_power)) return kprintf("sticks: their power does not come on\n"), false;
+        kprintf("sticks: pin %u is high now\n", p->stick_power);
+    }
     if (!(spi = awake(p->spi_gates, 1 << 5 | 1 << 18, 0, p->spi_clock, p->spi))) return false;
     for (int i = 0; i < 5; i++, thread_sleep(8 * 1000000ull))
         if (sticks_ask(axis)) return true; /* it runs already */
@@ -126,6 +111,20 @@ static bool sticks_find(uint16_t axis[AXES])
         if (sticks_ask(axis)) return kprintf("sticks: they answer %d ms after a reset\n", 10 * i + 10), true;
     }
     return kprintf("sticks: no answer\n"), false;
+}
+static bool sticks_find(uint16_t axis[AXES])
+{
+    const typeof(board.pads) *p = &board.pads;
+    if (!p->spi) return false;
+    kprintf("sticks: pin %u, their power, is %s%s; reset %d, wake %d; pins %u, %u, %u are %d, %d, %d\n", p->stick_power, pin(p->stick_power) ? "high" : "low", pin_out(p->stick_power) ? "" : " and not ours", pin(p->stick_reset),
+            pin(p->stick_wake), p->stick_more[0], p->stick_more[1], p->stick_more[2], pin(p->stick_more[0]), pin(p->stick_more[1]), pin(p->stick_more[2]));
+    const uint32_t bit = 1u << p->stick_power % 16;
+    const bool was = pin(p->stick_power), was_out = pin_out(p->stick_power);
+    if (!feed_on("sticks", p->stick_supply)) return false;
+    if (sticks_wake(axis)) return true;
+    pin_put(p->stick_power, was); /* as it was */
+    if (!was_out) bank(p->stick_power)[OUT] &= ~bit;
+    return feed_off(p->stick_supply), false;
 }
 
 /* ---- the touch screen ---- */
@@ -167,11 +166,9 @@ static bool touch_name(void)
     kprintf("touch: a GT%c%c%c%c, version %x%02x\n", s[0], s[1], s[2], s[3] ? s[3] : ' ', s[5], s[4]);
     return true;
 }
-static bool touch_find(void)
+static bool touch_wake(void)
 {
     const typeof(board.pads) *p = &board.pads;
-    if (!p->i2c || !fed("touch", p->touch_supply)) return false;
-    kprintf("touch: reset %d, its interrupt %d\n", pin(p->touch_reset), pin(p->touch_irq));
     if (!(i2c = awake(p->i2c_gates, 1 << 13, 1 << 19, p->i2c_clock, p->i2c))) return false;
     pin_hear(p->touch_irq);
     if (touch_name()) return true;
@@ -188,6 +185,14 @@ static bool touch_find(void)
     for (int i = 0; i < 10; i++, thread_sleep(20 * 1000000ull))
         if (touch_name()) return true;
     return kprintf("touch: no answer\n"), false;
+}
+static bool touch_find(void)
+{
+    const typeof(board.pads) *p = &board.pads;
+    if (!p->i2c) return false;
+    kprintf("touch: reset %d, its interrupt %d\n", pin(p->touch_reset), pin(p->touch_irq));
+    if (!feed_on("touch", p->touch_supply)) return false;
+    return touch_wake() || (feed_off(p->touch_supply), false);
 }
 int touch_said(const uint8_t *in, int n, Finger f[FINGERS]) /* n: how many it says there are. Who is not among them has gone */
 {
@@ -235,7 +240,7 @@ static void pads(void *)
                 if (s != is[i] && say) kprintf("sticks: %s: %d\n", names[i], v);
                 const bool new = s && s != is[i];
                 if (new || (s && i <= LEFT_Y && now_ns() > again)) { /* the left one is the arrows on the console, again and again */
-                    const char *k = i == LEFT_X ? (s > 0 ? "\33[C" : "\33[D") : i == LEFT_Y ? (s > 0 ? "\33[B" : "\33[A") : i == L2 ? "\33[H" : i == R2 ? "\33[F" : nullptr;
+                    const char *k = i == LEFT_X ? (s > 0 ? "\33[C" : "\33[D") : i == LEFT_Y ? (s > 0 ? "\33[A" : "\33[B") : i == L2 ? "\33[H" : i == R2 ? "\33[F" : nullptr;
                     if (k) tty_key(k, strlen(k));
                     if (i <= LEFT_Y) again = now_ns() + (new ? 400 : 100) * 1000000ull;
                 }

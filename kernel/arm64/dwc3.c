@@ -10,7 +10,7 @@
 
 enum { NOTE = 1, DATA = 2, NOTE_MAX = 10 }; /* the endpoints */
 #define W(x) (uint8_t)(x), (uint8_t)((x) >> 8)
-static const uint8_t device[] = {18, 1, W(0x200), 0xef, 2, 1, 64, W(0x1209), W(0x0001) /* pid.codes' number for what is only tried */, W(0x100), 1, 2, 0, 1};
+static const uint8_t device[] = {18, 1, W(0x200), 0xef, 2, 1, 64, W(0x1209), W(0x0001) /* pid.codes' number for private tests, which is nobody's: not for anything that is given away */, W(0x100), 1, 2, 0, 1};
 static const uint8_t other[] = {10, 6, W(0x200), 0xef, 2, 1, 64, 1, 0};
 static const uint8_t config[] = {
     9, 2, W(75), 2, 1, 0, 0x80, 250,                                              /* two interfaces; 500 mA */
@@ -162,8 +162,10 @@ static void asked(void)
     uint8_t to[sizeof sh->control];
     for (uint32_t i = 0; i < sizeof ask; i++) ((uint8_t *)&ask)[i] = sh->ask[i];
     const uint8_t was = us.config;
+    const bool open = us.open;
     const int n = serial_answer(&us, &ask, to);
     if (n < 0) return refuse();
+    if (us.open != open) kprintf("usb: the port is %s\n", us.open ? "open" : "closed");
     if (ask.type == 0 && ask.request == 5) wr(DEVICE, (rd(DEVICE) & ~(0x7fu << 3)) | (uint32_t)us.address << 3); /* (it knows that it is only true after the end of this) */
     if (ask.type == 0 && ask.request == 9 && (was || us.config)) configured();
     if (!ask.length) {
@@ -206,7 +208,7 @@ static void on_endpoint(uint32_t e)
 static void on_bus(uint32_t what)
 {
     enum { GONE, RESET, CONNECTED };
-    if (what == CONNECTED) us.slow = (rd(STATE) & 7) != 0;
+    if (what == CONNECTED) us.slow = (rd(STATE) & 7) != 0, kprintf("usb: a host, at %s speed\n", us.slow ? "full" : "high");
     if (what != GONE && what != RESET) return;
     close();
     us.address = us.config = 0, us.open = false;
@@ -287,6 +289,6 @@ bool dwc3_start(uint64_t at)
     hear();
     wr(RUN, (rd(RUN) & ~(0xfu << 17 /* link */ | 1 << 19)) | 1u << 31);
     const bool ok = until(STATE, HALTED, false, 20000);
-    kprintf("usb: controller %x %s\n", id, ok ? "waits for a host" : "does not run");
+    kprintf("usb: controller %x (%x, %x) %s; its memory is at %lx\n", id, rd(0xc1a0), rd(0xc140), ok ? "waits for a host" : "does not run", sh_pa);
     return ok;
 }

@@ -22,5 +22,6 @@ void serial_typed(char c);    /* who has the port open has typed that: whoever s
 
 /* unisoc_usb.c */
 void usb_console(void);       /* a thread, if the command line wants it (usb=) */
+void usb_console_end(void);
 
 #endif

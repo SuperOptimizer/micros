@@ -84,7 +84,7 @@ void uart_listen(void (*fn)(char))
 
 static void stop_the_rest(void)
 {
-    usb_shutdown(), nvme_shutdown(), net_shutdown(), dwc3_stop();
+    usb_console_end(), usb_shutdown(), nvme_shutdown(), net_shutdown();
     irq_off();
     if (ncpu > 1) lapic_ipi_others(VEC_HALT);
 }
