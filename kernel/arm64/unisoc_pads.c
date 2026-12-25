@@ -14,19 +14,24 @@ enum { VALUE, SEEN, OUT, LISTENS = 0x28 / 4 }; /* a pin's, 16 of them to a bank 
 static volatile uint32_t *bank(uint32_t n) { return pins + n / 16 * 0x80 / 4; }
 static bool pin(uint32_t n) { return bank(n)[VALUE] >> n % 16 & 1; }
 static bool pin_out(uint32_t n) { return bank(n)[OUT] >> n % 16 & 1; }
-static void pin_put(uint32_t n, bool high)
+static Spin pins_lock; /* (sixteen share their registers) */
+void pin_put(uint32_t n, bool high)
 {
     const uint32_t bit = 1u << n % 16;
+    const uint64_t f = spin_lock(&pins_lock);
     bank(n)[SEEN] |= bit;
     bank(n)[VALUE] = (bank(n)[VALUE] & ~bit) | (high ? bit : 0);
     bank(n)[OUT] |= bit;
     bank(n)[VALUE] = (bank(n)[VALUE] & ~bit) | (high ? bit : 0); /* (in case it only takes that from one that is an output) */
     dsb();
+    spin_unlock(&pins_lock, f);
 }
 static void pin_hear(uint32_t n)
 {
     const uint32_t bit = 1u << n % 16;
+    const uint64_t f = spin_lock(&pins_lock);
     bank(n)[OUT] &= ~bit, bank(n)[LISTENS] |= bit, bank(n)[SEEN] |= bit;
+    spin_unlock(&pins_lock, f);
 }
 static volatile uint32_t *awake(uint64_t gates, uint32_t bits, uint32_t reset, uint64_t clock, uint64_t at) /* its clock runs, with 26 MHz; its registers answer */
 {
@@ -123,7 +128,9 @@ static bool sticks_find(uint16_t axis[AXES])
     if (!feed_on("sticks", p->stick_supply)) return false;
     if (sticks_wake(axis)) return true;
     pin_put(p->stick_power, was); /* as it was */
+    const uint64_t f = spin_lock(&pins_lock);
     if (!was_out) bank(p->stick_power)[OUT] &= ~bit;
+    spin_unlock(&pins_lock, f);
     return feed_off(p->stick_supply), false;
 }
 

@@ -709,3 +709,44 @@ static void load(void *)
     }
 }
 void load_start(void) { thread_spawn(load, nullptr, "load", -1); }
+
+/* Rest, against heat: at the start of every twentieth of a second all processors stop for a part of it, and only answer interrupts. All together, or what had to stop on
+   one would just go on another. A thread on each does it that goes before all others: to the rest of us it is one that has much to do. */
+#define REST_EVERY 50000000ull
+static Spin rest_lock;
+static WaitQ rest_wait;
+static atomic_int rest_part;
+static void halted(uint64_t until)
+{
+    for (;;) {
+        irq_off();
+        if (now_ns() >= until) break;
+        Cpu *c = this_cpu();
+        if (!c->timer_ns || c->timer_ns > until) timer_set(c, until);
+        irq_on_halt();
+    }
+    irq_on();
+}
+static void rest(void *)
+{
+    thread_rank(this_thread(), 1, 100);
+    for (;;) {
+        uint64_t f = spin_lock(&rest_lock);
+        while (!atomic_load(&rest_part)) wq_sleep(&rest_wait, &rest_lock);
+        spin_unlock(&rest_lock, f);
+        const uint64_t start = now_ns() / REST_EVERY * REST_EVERY;
+        halted(start + REST_EVERY / 100 * (uint64_t)atomic_load(&rest_part));
+        thread_sleep_until(start + REST_EVERY, 0);
+    }
+}
+void cpus_rest(int of100)
+{
+    static bool made;
+    for (int i = 0; of100 && !made && i < ncpu; i++)
+        if (atomic_load(&cpus[i]->online)) thread_spawn(rest, nullptr, "rest", i);
+    made |= of100 != 0;
+    const uint64_t f = spin_lock(&rest_lock);
+    atomic_store(&rest_part, of100);
+    wq_wake(&rest_wait, ncpu);
+    spin_unlock(&rest_lock, f);
+}

@@ -106,6 +106,14 @@ typedef struct {
     uint32_t gpu_irq;
     uint64_t gpu_heat;              /* what says how warm it is: which sensor there, and the bit of its clock */
     uint32_t gpu_heat_sensor, gpu_heat_gate;
+    struct {
+        uint64_t at;
+        uint8_t sensor, gate;
+        char name[8];
+    } heat[12]; /* what says how warm the processors and their neighbours are: unisoc_heat.c */
+    int nheat;
+    uint64_t clocks;                /* from what others are made */
+    uint8_t fan_pin, fan_channel;   /* 0: no fan */
     uint32_t chip_pins, chip_dog, chip_clock, chip_gauge; /* in the power chip */
     uint32_t battery_uah, gauge_uohm;                      /* what the battery holds when it is new, and what its current is measured across */
     struct {

@@ -5,6 +5,7 @@
 #include "../fs.h"
 #include "../input.h"
 #include "pads.h"
+#include "heat.h"
 #include "dwc3.h"
 
 static volatile uint32_t *gates, *pwm, *pins, *adi;
@@ -266,6 +267,7 @@ static void watch(void *)
     int said = percent;
     buttons_ready(), inputs_make();
     pads_start(pins); /* (now that nobody else changes the pins any more) */
+    heat_start();
     kprintf("buttons: %d\n", board.nbuttons);
     for (uint32_t round = 0;; round++) {
         const int chip = board.chip_pins ? chip_read(board.chip_pins) : -1;

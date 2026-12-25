@@ -16,6 +16,7 @@ int touch_said(const uint8_t *in, int n, Finger f[FINGERS]);
 int32_t stick_value(int axis, uint16_t now, uint16_t rest); /* for programs */
 Input *joypad(void); /* unisoc.c; may be null */
 void pads_start(volatile uint32_t *pins); /* as a thread, if there are any */
+void pin_put(uint32_t n, bool high); /* one of the processor's pins, as an output; after pads_start */
 int pads_test(void);
 
 #endif

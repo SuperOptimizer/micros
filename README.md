@@ -48,7 +48,8 @@ real machine" is how to try, and what it will and will not do to the machine.
   serial port shows its boot log). The kernel's lines start with the time since boot; a program's output is as the
   program wrote it. Everything is kept in a log; `pager=SECONDS` shows the whole of it on the screen a page at a time,
   over and over, for a machine whose screen is all there is to read it from, `turn=90` turns the text a quarter to the right, for a panel that is mounted a quarter to the left, and `scale=N` sets the size of the
-  letters.
+  letters. `heat=N` pretends N degrees more than the sensors say, to see what an RG Cube does when it gets hot (its fan, less work, off at 105), and
+  `heat=wave` one more each second up to 100 and back.
 - **The machine, said:** boot ends with a screenful on what this machine is: its maker's name for it, the processor
   and what it has, memory, and the PCI devices by kind with the numbers a driver is chosen by.
 - **Processors:** all of them (INIT/start-up IPIs, our own real-mode trampoline), each with its own GDT, TSS and

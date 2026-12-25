@@ -530,6 +530,7 @@ void thread_times(Thread *t, uint64_t ns[2]); /* anyone's, added to ns */
 extern uint32_t load_avg[3]; /* times 2048 */
 uint32_t threads_running(void); /* the processes', now */
 void load_start(void);
+void cpus_rest(int of100); /* so much of the time every processor does nothing but answer interrupts, all at the same moments; 0: none. For one thread to call */
 int thread_sleep_until(uint64_t deadline_ns, unsigned intr); /* TIMEDOUT, or INTERRUPTED by one of the ATT_ bits in intr */
 void thread_cap(Thread *t, uint32_t cap);
 void thread_attention(Thread *t, unsigned bits); /* sets t's ATT_ bits: a sleep that allows one ends, a thread in its program comes in */

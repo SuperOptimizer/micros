@@ -172,6 +172,31 @@ static void pads(void)
         p->i2c = at, p->i2c_clock += 0xa0;
     }
 }
+static void heat(void)
+{
+    uint64_t size;
+    uint32_t len = 0, n;
+    const char *of = fdt_prop(fdt_find("virtual-thermal", -1), "thmzone-cells", &len); /* the maker's own list of what counts */
+    for (uint32_t i = 0; of && i + 4 <= len && board.nheat < (int)countof(board.heat); i += 4) {
+        typeof(board.heat[0]) *h = &board.heat[board.nheat];
+        const int zone = fdt_handle(fdt_be32(of + i));
+        const char *s = zone >= 0 ? fdt_prop(zone, "thermal-sensors", &n) : nullptr;
+        const int at = s && n >= 8 && fdt_be32(s + 4) < 8 ? fdt_handle(fdt_be32(s)) : -1;
+        const char *gate = at >= 0 ? fdt_prop(at, "clocks", &n) : nullptr;
+        if (!gate || n < 8 || fdt_be32(gate + 4) - 39 >= 4 || !fdt_reg(at, 0, &h->at, &size)) continue; /* the clocks 39 to 42 are the sensors' */
+        h->sensor = (uint8_t)fdt_be32(s + 4), h->gate = (uint8_t)(fdt_be32(gate + 4) - 39);
+        strlcpy(h->name, fdt_name(zone), sizeof h->name);
+        for (unsigned c = 0; c < sizeof h->name; c++)
+            if (h->name[c] == '-') h->name[c] = 0; /* lit0-thmzone */
+        board.nheat++;
+    }
+    const int fan = fdt_find("pwm-fan", -1);
+    const char *by = fan >= 0 ? fdt_prop(fan, "pwms", &n) : nullptr;
+    if (by && n >= 12 && fdt_be32(by + 4) < 4 && fdt_be32(by + 8) == 40000 && fdt_handle(fdt_be32(by)) == fdt_find("sprd,qogirn6pro-pwm", -1) && pin_of(fan, "enable-gpios", &board.fan_pin))
+        board.fan_channel = (uint8_t)fdt_be32(by + 4);
+    const int clocks = fdt_find("sprd,ums9620-aonapb-clk", -1);
+    if (clocks >= 0) fdt_reg(clocks, 0, &board.clocks, &size);
+}
 static void usb(void)
 {
     uint64_t size;
@@ -233,7 +258,7 @@ static void unisoc(void) /* for unisoc.c */
             b->pin = (uint8_t)fdt_be32(g + 4), b->chip = whose == chip, b->low = fdt_be32(g + 8) & 1, b->pad = i;
             b->type = (uint16_t)fdt_u32(c, "linux,input-type", 1), b->code = (uint16_t)fdt_u32(c, "linux,code", 0), b->way = fdt_u32(c, "linux,abs-value", 0) == 2 ? -1 : 1;
         }
-    pads(), usb();
+    pads(), usb(), heat();
 }
 static uint64_t number(int node, const char *name)
 {
