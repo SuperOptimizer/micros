@@ -1,5 +1,6 @@
 /* The rest of what a PC has and this has not, or has in another way: the serial port, power, the other processors, the clock's date. */
 #include "../fs.h"
+#include "dwc3.h"
 
 /* acpi.c's: from the device tree (boot.c), or nothing */
 uint32_t acpi_apic_ids[MAX_CPUS];
@@ -58,7 +59,7 @@ static void put(char c)
 }
 void uart_putc(char c)
 {
-    ramlog_putc(c);
+    ramlog_putc(c), serial_putc(c);
     if (!present) return;
     if (c == '\n') put('\r');
     put(c);
@@ -83,7 +84,7 @@ void uart_listen(void (*fn)(char))
 
 static void stop_the_rest(void)
 {
-    usb_shutdown(), nvme_shutdown(), net_shutdown();
+    usb_shutdown(), nvme_shutdown(), net_shutdown(), dwc3_stop();
     irq_off();
     if (ncpu > 1) lapic_ipi_others(VEC_HALT);
 }

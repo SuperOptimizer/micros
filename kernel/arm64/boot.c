@@ -172,6 +172,18 @@ static void pads(void)
         p->i2c = at, p->i2c_clock += 0xa0;
     }
 }
+static void usb(void)
+{
+    uint64_t size;
+    const int core = fdt_find("sprd,qogirn6pro-dwc3", -1), phy = fdt_find("sprd,qogirn6pro-ssphy", -1), sleep = fdt_find("sprd,qogirn6pro-ipa-sys-power-domain", -1), clocks = fdt_find("sprd,ums9620-ipa-clk", -1);
+    if (core < 0 || phy < 0 || sleep < 0 || clocks < 0) return;
+    const struct {
+        int node;
+        const char *by;
+    } of[] = {{core, nullptr}, {phy, "sprd,syscon-aon-apb"}, {sleep, "ipa-sys-state"}, {phy, "sprd,syscon-ana-g0l"}, {phy, "sprd,syscon-ipa-apb"}, {phy, "sprd,syscon-ipa-dispc1-glb-apb"},
+              {phy, "sprd,syscon-ipa-usb31-dp"}, {phy, "sprd,syscon-ipa-usb31-dptx"}, {sleep, "sprd,syscon-anlg-phy"}, {phy, nullptr}, {clocks, nullptr}};
+    for (unsigned i = 0; i < countof(of); i++) fdt_reg(of[i].by ? fdt_handle(fdt_u32(of[i].node, of[i].by, 0)) : of[i].node, 0, &board.usb[i], &size);
+}
 static void unisoc(void) /* for unisoc.c */
 {
     uint64_t size;
@@ -215,7 +227,7 @@ static void unisoc(void) /* for unisoc.c */
             strlcpy(b->label, strncmp(s, "GPIO ", 5) ? s : s + 5, sizeof b->label);
             b->pin = (uint8_t)fdt_be32(g + 4), b->chip = whose == chip, b->low = fdt_be32(g + 8) & 1;
         }
-    pads();
+    pads(), usb();
 }
 static uint64_t number(int node, const char *name)
 {

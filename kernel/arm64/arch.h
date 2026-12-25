@@ -112,6 +112,7 @@ typedef struct {
         uint16_t wide, high;
         char stick_supply[12], touch_supply[12];
     } pads; /* the sticks and the touch screen: unisoc_pads.c */
+    uint64_t usb[12]; /* the controller, then what is around it: unisoc_usb.c */
     int nbuttons;
     Button button[32];
     uint32_t ramlog_size;

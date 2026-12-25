@@ -4,6 +4,7 @@
    Nothing here touches voltages, the charger or fuses; the GPU's rail is another file's (unisoc_gpu.c). */
 #include "../fs.h"
 #include "pads.h"
+#include "dwc3.h"
 
 static volatile uint32_t *gates, *pwm, *pins, *adi;
 
@@ -245,5 +246,6 @@ void unisoc_start(void)
     dog_find(), battery(), gpu_look();
     if (board.dpu) screen_look();
     if (dog || board.nbuttons || percent >= 0) thread_spawn(watch, nullptr, "buttons", -1);
+    usb_console();
     gpu_try();
 }
