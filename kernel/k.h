@@ -243,6 +243,7 @@ void vm_map(uint64_t va, uint64_t pa, uint64_t len, uint64_t flags); /* with the
 void vm_unmap(uint64_t va, uint64_t len);                              /* gone from every processor's TLB on return */
 uint64_t vm_resolve(uint64_t va);                                      /* the physical address behind va, or 0 */
 void *vm_map_mmio(uint64_t pa, uint64_t len, uint64_t cache);          /* device memory: PTE_UC or PTE_WC */
+const volatile void *vm_map_look(uint64_t pa, uint64_t len); /* registers that are not to be written, whatever happens: a store there is a fault */
 void *vm_alloc_stack(uint64_t size);                                   /* its lowest address; an unmapped page below it */
 void vm_free_stack(void *base, uint64_t size);
 void *phys_ptr(uint64_t pa, uint64_t len); /* firmware data: through the direct map when it reaches, else mapped */

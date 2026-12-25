@@ -128,14 +128,16 @@ static uint64_t kva_take(uint64_t len, uint64_t align, uint64_t phase)
     spin_unlock(&lock, f);
     return va;
 }
-void *vm_map_mmio(uint64_t pa, uint64_t len, uint64_t cache)
+static void *map_there(uint64_t pa, uint64_t len, uint64_t how)
 {
     uint64_t p0 = DOWN(pa, PAGE), n = UP(pa + len, PAGE) - p0;
     uint64_t align = n >= GiB ? GiB : n >= 2 * MiB ? 2 * MiB : PAGE; /* congruent with the physical address, so large pages fit */
     uint64_t va = kva_take(n, align, p0 & (align - 1));
-    vm_map(va, p0, n, PTE_W | PTE_NX | PTE_G | cache);
+    vm_map(va, p0, n, PTE_NX | PTE_G | how);
     return (void *)(va + (pa - p0));
 }
+void *vm_map_mmio(uint64_t pa, uint64_t len, uint64_t cache) { return map_there(pa, len, PTE_W | cache); }
+const volatile void *vm_map_look(uint64_t pa, uint64_t len) { return map_there(pa, len, PTE_UC); }
 void *phys_ptr(uint64_t pa, uint64_t len) { return pa + len <= boot->dmap_size ? P2V(pa) : vm_map_mmio(pa, len, 0); }
 
 void *vm_alloc_stack(uint64_t size)

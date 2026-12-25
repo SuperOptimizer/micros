@@ -109,9 +109,11 @@ typedef struct {
     struct {
         uint64_t at;
         uint8_t sensor, gate;
+        uint8_t slope, offset; /* its calibration: which bytes of the fuses; 0: none */
         char name[8];
     } heat[12]; /* what says how warm the processors and their neighbours are: unisoc_heat.c */
     int nheat;
+    uint64_t fuses, fuses_lock;     /* and the lock that all who read them take */
     uint64_t clocks;                /* from what others are made */
     uint8_t fan_pin, fan_channel;   /* 0: no fan */
     uint32_t chip_pins, chip_dog, chip_clock, chip_gauge; /* in the power chip */

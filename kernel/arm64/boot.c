@@ -172,6 +172,12 @@ static void pads(void)
         p->i2c = at, p->i2c_clock += 0xa0;
     }
 }
+static uint8_t fuse_of(int node) /* the byte of the fuses that it names */
+{
+    const int cell = fdt_handle(fdt_u32(node, "nvmem-cells", 0));
+    const uint32_t at = cell >= 0 && bus_of("sprd,qogirn6pro-efuse", cell) >= 0 ? fdt_u32(cell, "reg", 0) : 0;
+    return at < 204 ? (uint8_t)at : 0;
+}
 static void heat(void)
 {
     uint64_t size;
@@ -185,11 +191,18 @@ static void heat(void)
         const char *gate = at >= 0 ? fdt_prop(at, "clocks", &n) : nullptr;
         if (!gate || n < 8 || fdt_be32(gate + 4) - 39 >= 4 || !fdt_reg(at, 0, &h->at, &size)) continue; /* the clocks 39 to 42 are the sensors' */
         h->sensor = (uint8_t)fdt_be32(s + 4), h->gate = (uint8_t)(fdt_be32(gate + 4) - 39);
+        h->slope = fuse_of(at);
+        for (int c = -1; (c = fdt_child(at, c)) >= 0;)
+            if (fdt_u32(c, "reg", 8) == h->sensor) h->offset = fuse_of(c);
         strlcpy(h->name, fdt_name(zone), sizeof h->name);
         for (unsigned c = 0; c < sizeof h->name; c++)
             if (h->name[c] == '-') h->name[c] = 0; /* lit0-thmzone */
         board.nheat++;
     }
+    const int fuses = fdt_find("sprd,qogirn6pro-efuse", -1);
+    const char *lock = fuses >= 0 ? fdt_prop(fuses, "hwlocks", &n) : nullptr;
+    if (lock && n >= 8 && fdt_be32(lock + 4) < 32 && fdt_handle(fdt_be32(lock)) == fdt_find("sprd,hwspinlock-r3p0", -1) && fdt_reg(fdt_handle(fdt_be32(lock)), 0, &board.fuses_lock, &size) && fdt_reg(fuses, 0, &board.fuses, &size))
+        board.fuses_lock += 0x800 + 4 * fdt_be32(lock + 4);
     const int fan = fdt_find("pwm-fan", -1);
     const char *by = fan >= 0 ? fdt_prop(fan, "pwms", &n) : nullptr;
     if (by && n >= 12 && fdt_be32(by + 4) < 4 && fdt_be32(by + 8) == 40000 && fdt_handle(fdt_be32(by)) == fdt_find("sprd,qogirn6pro-pwm", -1) && pin_of(fan, "enable-gpios", &board.fan_pin))
