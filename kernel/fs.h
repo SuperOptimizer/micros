@@ -76,6 +76,7 @@ struct Node {
     _Atomic uint32_t over;   /* cache.c: programs' memory is being written straight over some of it: nothing of it that is not in the cache may come there */
     struct Share *shares;    /* share.c: who has it mapped (lock) */
     uint32_t nwriting;       /* and of them, how many may write to it */
+    bool odd;                /* some of its blocks are FAT_ODD's */
     bool scribbled;          /* somebody could once: there may be anything in its last page after its end */
     uint32_t dirty, ndirty;  /* cache.c: its pages that the disk does not have yet */
     struct Lease *leases;
@@ -446,13 +447,18 @@ Node *proc_make(void); /* (tree) fs.c: another /proc; with a reference */
 size_t files_list(int pid, int *v, size_t cap); /* (fs.c) the numbers a process has files under: how many, and as many of them as fit */
 
 /* mfs.c */
+typedef struct { uint32_t uid, gid, fmask, dmask; bool quiet; } FatOptions; /* whose all is on a FAT, and who may do what with it: the disk does not say */
 struct Vol {
     Vol *next;
     Blk *b;
     char name[48], label[NAME_MAX + 1]; /* its disk's; and its own, or what the directory is called that it was found a place at */
     Super *sb;
-    const char *type; /* "mfs" or "ext4" */
+    const char *type; /* "mfs", "ext4" or "vfat" */
     uint64_t dev, nblocks;
+    uint64_t lba0; /* where block 0 is, in the disk's blocks (or would be: it may be before the beginning) */
+    uint32_t clu;  /* so many blocks belong together, from a multiple of that on, and to one file: 1, but on a FAT */
+    bool fat;      /* fat.c: no holes, no owners, and "a" is "A" */
+    FatOptions says;
     Node *root;
     bool loading; /* or going: nothing that happens to it is a change */
     atomic_bool failed; /* the disk did not do as it was told: nothing more is written */
@@ -468,7 +474,13 @@ struct Vol {
 extern Vol *vols;
 extern RwLock vols_lock; /* the list: before all of a volume's locks, and `tree` */
 void vols_mount(void);
-long vol_mount(Blk *b, Place over, const char *type);
+long vol_mount(Blk *b, Place over, const char *type, const FatOptions *o);
+static inline uint64_t vol_lba(const Vol *v, uint64_t block) { return v->lba0 + block * (PAGE / v->b->block_size); }
+#define FAT_ODD (1ull << 40) /* a block with a number from there on is in pieces: fat.c */
+bool fat_odd_read(Vol *v, uint64_t disk, uint64_t pa);
+uint32_t fat_hash(const char *s, size_t len), fat_slots(const char *s, size_t len);
+bool fat_same(const char *a, size_t la, const char *b, size_t lb);
+long fat_name_ok(const Node *dir, const char *s, size_t len);
 long vol_unmount(Vol *v, Mount *m); /* m: the only mount of it, with the caller's reference */
 void vol_close(Vol *v);             /* the last mount of it has gone already */
 long vol_commit(Vol *v); /* all that was logged is on the disk when it returns, with the data it speaks of */
@@ -476,6 +488,7 @@ bool vol_check(Vol *v);  /* everything written; does what is free add up to all 
 void vols_trim(void);     /* the disks are told now of what has become free */
 long vol_trim(Vol *v, uint64_t start, uint64_t *len, uint64_t least); /* and of all that is free in *len bytes from start on, in runs of `least` or more: how many */
 bool vol_frees(Vol *v);  /* blocks are about to become free: vol_commit would do it */
+uint64_t vol_room(Vol *v, uint64_t at, uint64_t before, uint64_t want, uint64_t *got); /* lock held: for a file's blocks from `at` on, of which the one before is there (or 0) */
 uint64_t vol_alloc(Vol *v, uint64_t goal, uint64_t want, uint64_t *got); /* lock held: a run of up to `want` free blocks, at goal if it can be; 0: none */
 void vol_unalloc(Vol *v, uint64_t at, uint64_t count); /* lock held: vol_alloc's, and no file was given them */
 bool vol_node(Vol *v, Node *n);      /* a new one of v's */

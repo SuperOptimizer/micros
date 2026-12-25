@@ -20,8 +20,10 @@ typedef struct {
     Runs runs;
 } Log;
 typedef struct Ext4 Ext4;
+typedef struct Fat Fat;
 typedef struct VolPrivate {
-    Ext4 *x; /* it is one of those; or null */
+    Ext4 *x; /* it is one of those; or */
+    Fat *f;  /* of those; or neither: our own */
     MfsSuper super;
     Log log; /* (commit) */
     int slot; /* which super block counted: the other one is written first */
@@ -29,6 +31,7 @@ typedef struct VolPrivate {
     uint8_t *io; /* MFS_CHUNK_BLOCKS of memory (commit) */
     uint8_t *pend;
     size_t npend, cpend;
+    struct { uint32_t round, dirs, slots; } more; /* (fat.c) since the last vol_commit: directories that are new or have new names, and how many entries those take */
     Runs frees; /* blocks given up by what is in pend */
     Runs ifrees; /* and files' numbers, which are used again (ext4) */
     bool freeing; /* and there are some that a vol_commit under way is about to free */
@@ -62,4 +65,15 @@ uint64_t ext4_ino(Vol *v); /* lock held: a number for a new file, or 0: there is
 void ext4_ino_free(Vol *v, uint64_t ino);
 bool ext4_attr_fits(const Attr *all, const char *name, const void *v, size_t size);
 bool ext4_adds_up(Vol *v, uint64_t nfree); /* (commit, lock) so many blocks are free, the disk says as well */
+
+/* fat.c */
+bool fat_is(const uint8_t *first); /* the disk's first sector */
+Fat *fat_open(Load *l, const uint8_t *first, const FatOptions *o, const char **bad); /* as ext4_open; which of its blocks are used fat_run says */
+uint64_t fat_run(const Vol *v, uint64_t b, bool *used);
+bool fat_damaged(const Vol *v);
+long fat_commit(Vol *v, const uint8_t *recs, size_t n, Runs *frees);
+long fat_rest(Vol *v);
+void fat_free(Fat *x);
+void fat_ino_free(Vol *v, uint64_t ino);
+bool fat_adds_up(Vol *v, uint64_t nfree);
 #endif

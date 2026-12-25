@@ -8,7 +8,8 @@ part, by sectors. What is trimmed is
 filled with noise, as a drive may give back anything from there. Each time the volume must add up (tools/mfs.py, which knows the format and not the kernel's code) and hold
 what every finished step left; the step that was under way may be done, or not, or as far as such a step may be. The
 last few of those disks are given to the kernel, which must find on them what mfs.py finds, and pass its own tests there.
-With `ext4` the volume is one of those, and it is Linux's tools that take the place of mfs.py (ext4.py)."""
+With `ext4` the volume is one of those, and it is Linux's tools that take the place of mfs.py (ext4.py); with `vfat` one of
+those, of some kind, with files on it that lie about as others may have left them (vfat.py)."""
 import concurrent.futures
 import io
 import os
@@ -24,6 +25,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(here, "..", "tools"))
 import ext4  # noqa: E402
 import mfs  # noqa: E402
+import vfat  # noqa: E402
 
 SEC, MIB = 512, 8  # small, so that room is used again soon
 
@@ -82,8 +84,8 @@ class Model:  # the tree as it should be: name -> [contents, its attribute], Non
                 del t["%s%d" % (a, i)]
 
 
-def invent(rnd, steps):
-    m, out, serial, sets = Model(), [], 0, []
+def invent(rnd, steps, m, never=()):
+    m, out, serial, sets = m.copy(), [], 0, []
     while len(out) < steps:
         files = [k for k, v in m.t.items() if v is not None and k[0] not in "mb"]
         raw = [k for k in m.t if k[0] == "b"]
@@ -143,6 +145,8 @@ def invent(rnd, steps):
         elif op == 13 and sets:
             s = "few m%d- %d" % sets.pop(0)
         else:
+            continue
+        if s.split()[0] in never:
             continue
         m.step(s)
         out.append(s)
@@ -245,7 +249,7 @@ def qemu(b, ovmf, disk, cmdline, log, timeout=300):
     return r.returncode, out
 
 
-KINDS = {"mfs": mfs, "ext4": ext4}
+KINDS = {"mfs": mfs, "ext4": ext4, "vfat": vfat}
 
 
 def judge(fs, disk, before, after, step):  # None or what is wrong, and which log it has
@@ -265,16 +269,26 @@ def main(b, ovmf, seed=None, steps=300, cuts=400, fs="mfs"):
         MIB, NOISE = 24, NOISE * 3
     seed = int(seed) if seed else random.randrange(1 << 32)
     rnd, steps, cuts = random.Random(seed), int(steps), int(cuts)
-    name = "%s/crash" % b + ("" if kind is mfs else "-ext4")
+    name = "%s/crash" % b + ("" if kind is mfs else "-" + fs)
     img, log = name + ".img", name + ".writes"
     print("crash: %s, seed %d" % (fs, seed))
-    script = invent(rnd, steps)
+    first = Model()
+    if kind is vfat:
+        form = vfat.shape(rnd)
+        print("crash: FAT%d, clusters of %d bytes" % form[:2])
+        for i in range(25):
+            first.t["%s%d" % (rnd.choice("fffb"), 10000 + i)] = [pattern(0, rnd.choice([rnd.randrange(300), rnd.randrange(20000), 4096 * rnd.randrange(40)]), i), b""]
+        for k in [k for k in first.t if k[0] == "b"]:
+            first.t[k][0] = first.t[k][0][: len(first.t[k][0]) & -4096]
+    script = invent(rnd, steps, first, ("link", "mark", "punch") if kind is vfat else ())
     with tempfile.TemporaryDirectory(dir=b) as t:
         with open(t + "/steps", "w") as f:
             f.write("\n".join(script) + "\n")
         with open(t + "/mark", "wb") as f:
             f.write(b"\1" * 4096)
-        if kind is ext4:
+        if kind is vfat:
+            vfat.make(img, rnd, form, {**{k: v[0] for k, v in first.t.items()}, "steps": ("\n".join(script) + "\n").encode(), "mark": b"\1" * 4096})
+        elif kind is ext4:
             if os.path.exists(img):
                 os.unlink(img)
             ext4.mkfs(img, MIB << 20, "test", t)
@@ -291,9 +305,11 @@ def main(b, ovmf, seed=None, steps=300, cuts=400, fs="mfs"):
     if "crash: %d steps done" % steps not in out:
         sys.exit("FAIL: the steps were not done (qemu status %d; the log: %s.log)" % (status, name))
     writes, trims = record(log)
+    if kind is vfat and vfat.fsck(img):
+        sys.exit("FAIL: fsck.fat has something to say of %s, which was unmounted: %s" % (img, vfat.fsck(img)))
     if len(trims) < steps // 4:
         sys.exit("FAIL: only %d trims, in %d steps" % (len(trims), steps))
-    models = [Model()]
+    models = [first]
     for s in script:
         m = models[-1].copy()
         m.step(s)
@@ -301,7 +317,7 @@ def main(b, ovmf, seed=None, steps=300, cuts=400, fs="mfs"):
 
     places = set(rnd.sample(range(1, len(writes) + 1), min(cuts, len(writes))))
     for i, (_, where, data) in enumerate(writes):  # and wherever one log takes another's place
-        if data and where < 2 * mfs.BLOCK:
+        if data and where < 2 * mfs.BLOCK and kind is not vfat:
             places |= set(range(i, min(i + 5, len(writes) + 1)))
     places = sorted(places)
     pending, at, done, checked, kept, supers, asked = [], 0, 0, 0, [], set(), []
@@ -342,7 +358,7 @@ def main(b, ovmf, seed=None, steps=300, cuts=400, fs="mfs"):
             asked.append((pool.submit(judge, fs, io.BytesIO(image), models[done], models[min(done + 1, steps)], step), lambda image=image: image, cut, done, step))
             answers(8)
             checked += 1
-            if (len(kept) < 3 and cut >= places[(len(kept) + 1) * len(places) // 4] and share not in (0, 1)):
+            if (kind is not vfat and len(kept) < 3 and cut >= places[(len(kept) + 1) * len(places) // 4] and share not in (0, 1)):
                 kept.append(image)
     answers(0)
     print("crash: %d steps, %d writes, %d trims; %d disks as a power cut could leave them, with %d different logs: all of them right" % (steps, len(writes) - len(trims), len(trims), checked, len(supers)))

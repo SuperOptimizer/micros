@@ -135,6 +135,8 @@ static uint64_t run_of(const Node *n, uint64_t at, uint64_t most, bool here)
     return k;
 }
 static uint64_t blocks(uint64_t size) { return UP(size, PAGE) / PAGE; }
+static uint64_t most_of(const Node *n) { return n->vol->fat ? 0xffffffff : FILE_MAX; }
+static long price(const Vol *v, uint64_t at, uint64_t m) { return (long)(UP(at + m, v->clu) - UP(at, v->clu)); } /* what m blocks from `at` on take, when all before them are there */
 
 void disk_stir(bool now)
 {
@@ -199,7 +201,10 @@ static long fill(Node *n, uint64_t at, uint64_t want, bool mark)
     if (mark) pg[ids[0]].mark = (uint16_t)k; /* (ours until it is valid) */
     if (!disk)
         for (uint32_t i = 0; i < k; i++) memset(P2V(list[i]), 0, PAGE);
-    else if (n->vol->b->pages(n->vol->b, disk * (PAGE / n->vol->b->block_size), list, k, false))
+    else if (disk >= FAT_ODD) {
+        for (uint32_t i = 0; i < k && !r; i++)
+            if (!fat_odd_read(n->vol, disk + i, list[i])) r = -EIO;
+    } else if (n->vol->b->pages(n->vol->b, vol_lba(n->vol, disk), list, k, false))
         r = -EIO;
     came(n, at, ids, list, k, !r);
     page_free(lpa, 0);
@@ -227,7 +232,7 @@ static uint32_t ahead_some(Node *n, uint64_t at, uint64_t want) /* one request: 
 {
     uint64_t run, disk = map_find(n, at, &run), lpa;
     bool there;
-    if (!disk) return 0; /* a hole: nothing to wait for */
+    if (!disk || disk >= FAT_ODD) return 0; /* a hole: nothing to wait for */
     Ahead *a = kmalloc(sizeof *a);
     if (!a || !(lpa = page_alloc(0))) {
         kfree(a);
@@ -236,7 +241,7 @@ static uint32_t ahead_some(Node *n, uint64_t at, uint64_t want) /* one request: 
     *a = (Ahead){.io.done = ahead_done, .n = n, .at = at, .list = P2V(lpa)};
     uint32_t k = a->k = claim(n, at, MIN(MIN(want, LIST), run), a->ids, a->list, &there);
     rw_again(&n->lock);
-    if (k && n->vol->b->begin(n->vol->b, disk * (PAGE / n->vol->b->block_size), a->list, k, false, &a->io)) return k;
+    if (k && n->vol->b->begin(n->vol->b, vol_lba(n->vol, disk), a->list, k, false, &a->io)) return k;
     if (k) came(n, at, a->ids, a->list, k, false);
     rw_unlock(&n->lock);
     page_free(lpa, 0);
@@ -274,7 +279,7 @@ static long read_past(Node *n, uint64_t buf, uint64_t len, uint64_t off, bool us
 {
     uint64_t at = off / PAGE, run, disk = map_find(n, at, &run), pa = page_zalloc(0);
     if (!pa) return -ENOMEM;
-    long r = disk && n->vol->b->pages(n->vol->b, disk * (PAGE / n->vol->b->block_size), &pa, 1, false) ? -EIO : 0;
+    long r = disk && n->vol->b->pages(n->vol->b, vol_lba(n->vol, disk), &pa, 1, false) ? -EIO : 0;
     if (!r) r = move(buf, (char *)P2V(pa) + off % PAGE, len, false, user);
     page_free(pa, 0);
     return r;
@@ -400,7 +405,7 @@ static long straight(Node *n, uint64_t buf, uint64_t at, uint64_t want, bool wri
     bool nomem = false;
     rw_lock(&s->lent, false);
     for (uint64_t k; off < want; off += k) {
-        uint64_t disk = to ? run = want - off, to + off : map_find(n, at + off, &run), lba = disk * (PAGE / b->block_size);
+        uint64_t disk = to ? run = want - off, to + off : map_find(n, at + off, &run), lba = vol_lba(n->vol, disk);
         Leg *l = nullptr;
         f = spin_lock(&t.lock);
         while (!l) {
@@ -446,7 +451,7 @@ static bool cached(Node *n, uint64_t at, uint64_t most, uint64_t *run)
 static long direct(Node *n, uint64_t buf, uint64_t len, uint64_t off)
 {
     static const char none[PAGE];
-    if ((buf | off) % PAGE || !urange(buf, len)) return read_all(n, buf, len, off, true);
+    if ((buf | off) % PAGE || !urange(buf, len) || n->odd) return read_all(n, buf, len, off, true);
     uint64_t done = 0, k;
     long r = 0;
     rw_lock(&n->lock, false); /* nobody writes to the file, and no block of it is given to another, until this is done */
@@ -492,7 +497,7 @@ static void dirty_node(Node *n, bool on) /* todo locked: among the files that ha
 static void clean(Node *n, uint32_t i) /* page i has nothing to write any more: it was written, or given up; n locked for writing */
 {
     Part *p = &parts[pg[i].home - 1]; /* (where it stays as long as it is dirty) */
-    if (pg[i].held) atomic_fetch_sub(&n->vol->promised, 1), atomic_fetch_sub(&n->nheld, 1);
+    if (pg[i].held) atomic_fetch_sub(&n->vol->promised, price(n->vol, pg[i].at, 1)), atomic_fetch_sub(&n->nheld, 1);
     uint64_t f = spin_lock(&p->lock);
     pg[i].dirty = pg[i].held = false;
     spin_unlock(&p->lock, f);
@@ -528,7 +533,7 @@ static long put(Node *n, const uint32_t *ids, uint64_t disk, uint64_t count, uin
     for (uint64_t i = 0, k; i < count; i += k) {
         k = MIN(count - i, LIST);
         for (uint64_t j = 0; j < k; j++) list[j] = phys(ids[i + j]);
-        if (b->pages(b, (disk + i) * (PAGE / b->block_size), list, (uint32_t)k, true)) return -EIO;
+        if (b->pages(b, vol_lba(n->vol, disk + i), list, (uint32_t)k, true)) return -EIO;
     }
     return 0;
 }
@@ -552,6 +557,7 @@ long file_flush(Node *n, bool attrs)
     uint32_t count = n->ndirty, *ids = nullptr, nnew = 0, cnew = 0;
     Ext *new = nullptr; /* blocks that got a place now; the file has them once all is written, all at once and with its new size */
     long r = 0;
+    bool moved = false;
     if (count) {
         uint64_t lpa = page_alloc(0);
         if (!lpa || !(ids = kmalloc(count * sizeof *ids))) {
@@ -570,12 +576,13 @@ long file_flush(Node *n, bool attrs)
             uint64_t at = pg[ids[i]].at, run, disk = map_find(n, at, &run);
             for (m = 1; i + m < count && m < run && pg[ids[i + m]].at == at + m;) m++;
             if (atomic_load(&v->failed)) r = -EIO;
-            else if (disk) r = put(n, ids + i, disk, m, P2V(lpa));
+            else if (disk && disk < FAT_ODD) r = put(n, ids + i, disk, m, P2V(lpa));
             else {
+                const bool odd = disk; /* it gets a block of its own */
                 uint64_t got = 0, goal = nnew && new[nnew - 1].at + new[nnew - 1].count == at ? new[nnew - 1].disk + new[nnew - 1].count - 1 :
                                          at ? map_find(n, at - 1, &run) : 0;
                 mutex_lock(&v->lock);
-                disk = vol_alloc(v, goal ? goal + 1 : 0, m, &got);
+                disk = vol_room(v, at, goal < FAT_ODD ? goal : 0, m, &got);
                 mutex_unlock(&v->lock);
                 m = (uint32_t)got;
                 if (!disk) {
@@ -592,7 +599,7 @@ long file_flush(Node *n, bool attrs)
                         break;
                     }
                 }
-                new[nnew++] = (Ext){at, disk, m};
+                new[nnew++] = (Ext){at, disk, m}, moved |= odd;
             }
         }
         page_free(lpa, 0);
@@ -600,7 +607,7 @@ long file_flush(Node *n, bool attrs)
     if (!r && (count || attrs || n->dsize != n->size)) {
         mutex_lock(&v->lock);
         for (uint32_t i = 0; i < nnew && !r; i++)
-            if (!map_put(n, new[i].at, new[i].disk, new[i].count)) r = -ENOMEM;
+            if ((moved && !map_punch(n, new[i].at, new[i].at + new[i].count)) || !map_put(n, new[i].at, new[i].disk, new[i].count)) r = -ENOMEM;
         n->dsize = n->size;
         log_inode(n);
         mutex_unlock(&v->lock);
@@ -697,9 +704,11 @@ static bool make_dirty(Node *n, uint32_t i) /* false: the disk has no room for i
     CPage *p = &pg[i];
     uint64_t run;
     if (p->dirty) return true;
-    bool held = !map_find(n, p->at, &run);
-    if (held && atomic_fetch_add(&v->promised, 1) + 1 + (long)v->margin > atomic_load(&v->nfree)) {
-        atomic_fetch_sub(&v->promised, 1);
+    const uint64_t disk = map_find(n, p->at, &run);
+    const bool held = !disk || disk >= FAT_ODD;
+    const long cost = held ? price(v, p->at, 1) : 0;
+    if (held && atomic_fetch_add(&v->promised, cost) + cost + (long)v->margin > atomic_load(&v->nfree)) {
+        atomic_fetch_sub(&v->promised, cost);
         return false;
     }
     p->held = held, p->dirty = true, p->dnext = n->dirty, n->dirty = i; /* (pinned: nobody looks at these until unpin) */
@@ -728,6 +737,7 @@ static long write_some(Node *n, uint64_t buf, uint64_t len, uint64_t off, bool u
 {
     uint64_t done = 0;
     long err = atomic_load(&n->vol->failed) ? -EIO : 0;
+    if (n->vol->fat && off > n->size) return -EAGAIN; /* (somebody has just made it shorter: file_fill comes first) */
     if (off + len > n->size) tidy(n);
     if (!err && off + len > n->size && off / PAGE > n->size / PAGE) err = settle(n);
     while (!err && done < len) {
@@ -762,14 +772,15 @@ static long write_all(Node *n, uint64_t buf, uint64_t len, uint64_t off, bool us
     uint64_t done = 0;
     long r = 0;
     bool again = false;
-    if (off > FILE_MAX || len > FILE_MAX - off) return -EFBIG;
+    if (off > most_of(n) || len > most_of(n) - off) return -EFBIG;
     while (done < len) {
         while (ndirty > cap / 2 && flush_one()) {}
         uint64_t some = MIN(len - done, MIN(MiB, cap * PAGE / 16));
+        if (n->vol->fat && off + done > n->size && (r = file_fill(n, n->size, off + done, false))) break;
         rw_lock(&n->lock, true);
         r = write_some(n, buf + done, some, off + done, user);
         rw_unlock(&n->lock);
-        if (r == -ENOSPC && !again && (again = true) && more_room(n->vol)) continue;
+        if (r == -EAGAIN || (r == -ENOSPC && !again && (again = true) && more_room(n->vol))) continue;
         if (r <= 0) break;
         done += (uint64_t)r;
     }
@@ -816,6 +827,7 @@ static long place(Node *n, uint64_t buf, uint64_t at, uint64_t k)
 {
     Vol *v = n->vol;
     uint64_t done = 0, run;
+    if (v->fat && at * PAGE > n->size) return -EAGAIN;
     if (n->shares) shares_forget(n, at, at + k); /* (who wants them waits until this is done) */
     if ((at + k) * PAGE > n->size) tidy(n);
     long r = at > n->size / PAGE ? settle(n) : 0;
@@ -823,15 +835,16 @@ static long place(Node *n, uint64_t buf, uint64_t at, uint64_t k)
     while (!r && done < k) {
         uint64_t disk = map_find(n, at + done, &run), m = MIN(k - done, run), new = 0;
         if (!disk) {
-            if (atomic_fetch_add(&v->promised, (long)m) + (long)m + (long)v->margin > atomic_load(&v->nfree)) {
-                atomic_fetch_sub(&v->promised, (long)m);
+            const long cost = price(v, at + done, m);
+            if (atomic_fetch_add(&v->promised, cost) + cost + (long)v->margin > atomic_load(&v->nfree)) {
+                atomic_fetch_sub(&v->promised, cost);
                 break;
             }
             uint64_t goal = at + done ? map_find(n, at + done - 1, &run) : 0;
             mutex_lock(&v->lock);
-            disk = vol_alloc(v, goal ? goal + 1 : 0, m, &new);
+            disk = vol_room(v, at + done, goal, m, &new);
             mutex_unlock(&v->lock);
-            atomic_fetch_sub(&v->promised, (long)m);
+            atomic_fetch_sub(&v->promised, cost);
             if (!disk) break;
             m = new;
         }
@@ -861,12 +874,14 @@ static bool all_there(Node *n, uint64_t at, uint64_t k) /* the file has blocks f
 }
 static long direct_write(Node *n, uint64_t buf, uint64_t len, uint64_t off)
 {
-    if ((buf | off) % PAGE || !urange(buf, len) || off > FILE_MAX || len > FILE_MAX - off) return write_all(n, buf, len, off, true);
+    if ((buf | off) % PAGE || !urange(buf, len) || off > most_of(n) || len > most_of(n) - off) return write_all(n, buf, len, off, true);
     Vol *v = n->vol;
     uint64_t done = 0;
     long r = 0;
     bool again = false;
+    if (n->odd) return write_all(n, buf, len, off, true);
     while (len - done >= PAGE) {
+        if (v->fat && off + done > n->size && (r = file_fill(n, n->size, off + done, false))) break;
         uint64_t at = (off + done) / PAGE, k = MIN((len - done) / PAGE, 8 * LIST);
         if (atomic_load(&v->failed)) {
             r = -EIO;
@@ -893,7 +908,7 @@ static long direct_write(Node *n, uint64_t buf, uint64_t len, uint64_t off)
         if ((r = place(n, buf + done, at, k)) > 0) r *= PAGE;
         else if (!r) r = write_some(n, buf + done, MIN(k * PAGE, MIN(MiB, cap * PAGE / 16)), off + done, true); /* by way of the cache, then */
         rw_unlock(&n->lock);
-        if (r == -ENOSPC && !again && (again = true) && more_room(v)) continue;
+        if (r == -EAGAIN || (r == -ENOSPC && !again && (again = true) && more_room(v))) continue;
         if (r <= 0) break;
         done += (uint64_t)r;
     }
@@ -934,7 +949,8 @@ long file_fill(Node *n, uint64_t off, uint64_t end, bool over)
         const uint64_t from = has == over ? off : MAX(off, n->size); /* (after the end there is nothing, whatever the page holds) */
         r = from < off + c ? write_some(n, (uint64_t)none, off + c - from, from, false) : 0;
         rw_unlock(&n->lock);
-        if (r == -ENOSPC && !again && (again = true) && more_room(n->vol)) c = 0;
+        if (r == -EAGAIN) off = MIN(off, n->size), c = 0;
+        else if (r == -ENOSPC && !again && (again = true) && more_room(n->vol)) c = 0;
         else if (r < 0) return r;
     }
     return 0;

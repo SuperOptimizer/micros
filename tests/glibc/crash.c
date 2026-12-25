@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -30,6 +31,8 @@ int main(void)
 {
     char line[400], a[200], b[200];
     unsigned x, y, z;
+    int fat = 0;
+    if (access("/test/steps", R_OK)) (void)!mkdir("/test", 0755), (void)!mount(access("/dev/nvme0n1p1", F_OK) ? "/dev/nvme0n1" : "/dev/nvme0n1p1", "/test", "vfat", 0, ""), fat = 1; /* (which nobody mounts unasked) */
     int step = 0, fd, mark = open("/test/mark", O_RDWR);
     FILE *f = fopen("/test/steps", "r");
     if (!f || mark < 0 || chdir("/test")) die(0, "nothing to do");
@@ -88,6 +91,7 @@ int main(void)
         memset(buf, 0, 4096), memcpy(buf, "MARK OF A STEP: ", 16), memcpy(buf + 16, &step, 4);
         if (pwrite(mark, buf, 4096, 0) != 4096 || fsync(mark)) die(step, "the mark");
     }
+    if (fat && (close(mark), close(here), fclose(f), chdir("/") || umount("/test"))) die(step, "umount");
     printf("crash: %d steps done\n", step);
     return 0;
 }

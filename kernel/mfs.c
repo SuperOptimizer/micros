@@ -149,10 +149,27 @@ again:
     if (at != goal) p->cursor = at + *got;
     return at;
 }
-void vol_unalloc(Vol *v, uint64_t at, uint64_t count) { mark(v, at, count, false); }
+uint64_t vol_room(Vol *v, uint64_t at, uint64_t before, uint64_t want, uint64_t *got)
+{
+    if (at % v->clu) return *got = MIN(want, v->clu - at % v->clu), before + 1; /* it has them already */
+    uint64_t b = vol_alloc(v, before ? before + 1 : 0, UP(want, v->clu), got);
+    return *got = MIN(*got, want), b;
+}
+static BlkRun whole(const Vol *v, uint64_t at, uint64_t count) /* what is free without these blocks at a file's end */
+{
+    if (at >= FAT_ODD) return (BlkRun){at, count};
+    const uint64_t a = UP(at, v->clu), e = UP(at + count, v->clu);
+    return (BlkRun){a, e - a};
+}
+void vol_unalloc(Vol *v, uint64_t at, uint64_t count)
+{
+    const BlkRun r = whole(v, at, count);
+    mark(v, r.start, r.count, false);
+}
 static void give_up(Vol *v, uint64_t at, uint64_t count) /* free once what is in pend is on the disk */
 {
-    if (!v->loading && !runs_add(&v->p->frees, at, count, true)) failed(v, "no memory");
+    const BlkRun r = whole(v, at, count);
+    if (!v->loading && r.count && !runs_add(&v->p->frees, r.start, r.count, true)) failed(v, "no memory");
 }
 bool vol_frees(Vol *v)
 {
@@ -214,7 +231,7 @@ static long trim(Vol *v, uint64_t from, uint64_t to, uint64_t least, bool all)
             mutex_lock(&p->trimming), mutex_lock(&v->lock);
             n = atomic_load(&v->failed) ? r = -EIO, 0 : gather(v, k, &at, end, least, all, runs);
             mutex_unlock(&v->lock);
-            for (uint32_t i = 0; i < n; i++) lbas[i] = (BlkRun){runs[i].start * per, runs[i].count * per};
+            for (uint32_t i = 0; i < n; i++) lbas[i] = (BlkRun){vol_lba(v, runs[i].start), runs[i].count * per};
             if (n && trimmer.slow) thread_sleep(trimmer.slow);
             int e = n ? v->b->trim(v->b, lbas, n) : 0;
             mutex_lock(&v->lock);
@@ -339,6 +356,7 @@ static void log_attrs(Node *n)
 {
     for (const Attr *a = n->attrs; a; a = a->next) log_attr(n, a->name, a->len, a->name + a->len + 1, a->size);
 }
+static bool ours(const VolPrivate *p) { return !p->x && !p->f; }
 bool vol_attr_fits(const Node *n, const char *name, const void *v, size_t size) { return !n->vol->p->x || ext4_attr_fits(n->attrs, name, v, size); }
 static void log_ent(Node *dir, Ent *e, bool gone)
 {
@@ -358,6 +376,12 @@ void log_name(Node *dir, Ent *e, bool gone)
 {
     if (dir->vol->loading) return;
     mutex_lock(&dir->vol->lock);
+    if (dir->vol->fat && !gone) {
+        VolPrivate *p = dir->vol->p;
+        if (dir->cext != p->more.round + 1) dir->cext = p->more.round + 1, p->more.dirs++; /* (a directory has no use for that otherwise) */
+        p->more.dirs += TYPE(e->node) == S_IFDIR, p->more.slots += fat_slots(e->name, e->len);
+    }
+    if (dir->vol->fat) dir->dsize += (gone ? -1ull : 1) * fat_slots(e->name, e->len); /* (how much of it is used) */
     if (!gone && e->node->linkable && e->node->nlink == 1) log_all(e->node), e->node->linkable = false;
     log_ent(dir, e, gone);
     log_inode(dir); /* its time */
@@ -453,7 +477,7 @@ void vol_node_gone(Node *n)
     mutex_lock(&v->lock);
     for (uint32_t i = 0; i < n->next; i++) give_up(v, n->ext[i].disk, n->ext[i].count);
     if ((*n->vprev = n->vnext)) n->vnext->vprev = n->vprev;
-    if (v->p->x && !v->loading && !runs_add(&v->p->ifrees, n->ino, 1, true)) failed(v, "no memory");
+    if ((v->p->x || v->fat) && !v->loading && !runs_add(&v->p->ifrees, n->ino, 1, true)) failed(v, "no memory");
     if (n->next) disk_stir(false);
     mutex_unlock(&v->lock);
     kfree(n->ext);
@@ -464,7 +488,7 @@ void vol_node_gone(Node *n)
 int blocks_rw(Vol *v, uint64_t at, uint32_t n, void *buf, bool write)
 {
     uint32_t per = (uint32_t)(PAGE / v->b->block_size);
-    return v->b->rw(v->b, at * per, n * per, buf, write);
+    return v->b->rw(v->b, vol_lba(v, at), n * per, buf, write);
 }
 static uint32_t chunk_crc(MfsChunk *c) /* and with crc 0, for the moment */
 {
@@ -555,7 +579,7 @@ long vol_commit(Vol *v)
     mutex_lock(&v->commit);
     mutex_lock(&tree); /* between two changes of the tree, not in the middle of one */
     mutex_lock(&v->lock);
-    bool big = !p->x && p->npend && p->log.used > 2 * p->base + MIN(4096, v->nblocks / 32);
+    bool big = ours(p) && p->npend && p->log.used > 2 * p->base + MIN(4096, v->nblocks / 32);
     uint8_t *recs = p->pend, *all = nullptr;
     size_t n = p->npend, nall = 0;
     if (big) {
@@ -565,13 +589,15 @@ long vol_commit(Vol *v)
     }
     Runs frees = p->frees, ifrees = p->ifrees;
     p->pend = nullptr, p->npend = p->cpend = 0, p->frees = p->ifrees = (Runs){}, p->freeing = frees.n;
+    p->more.round++, p->more.dirs = p->more.slots = 0;
     mutex_unlock(&v->lock);
     mutex_unlock(&tree);
     long r = atomic_load(&v->failed) ? -EIO : 0;
     bool wrote = !r && atomic_exchange(&v->wrote, false);
     if (!r && p->x) r = wrote || n || frees.n ? ext4_commit(v, recs, n, &frees) : 0;
+    else if (!r && p->f) r = wrote || n || frees.n ? fat_commit(v, recs, n, &frees) : 0;
     else if (!r && (wrote || n) && flush(v)) r = -EIO; /* the data first */
-    if (!r && n && !p->x) {
+    if (!r && n && ours(p)) {
         r = big ? renew(v, all, nall) : -ENOSPC;
         if (r == -ENOSPC) {
             if (big) p->base = p->log.used; /* no room for a new one now: not again until it has grown a good deal more */
@@ -583,7 +609,7 @@ long vol_commit(Vol *v)
     else if (frees.n || ifrees.n) {
         mutex_lock(&v->lock);
         for (uint32_t i = 0; i < ifrees.n; i++)
-            for (uint64_t k = 0; k < ifrees.a[i].count; k++) ext4_ino_free(v, ifrees.a[i].start + k);
+            for (uint64_t k = 0; k < ifrees.a[i].count; k++) p->f ? fat_ino_free(v, ifrees.a[i].start + k) : ext4_ino_free(v, ifrees.a[i].start + k);
         for (uint32_t i = 0; i < frees.n; i++)
             if (!mark(v, frees.a[i].start, frees.a[i].count, false)) failed(v, "blocks were freed twice");
         p->freeing = false;
@@ -603,6 +629,7 @@ bool vol_check(Vol *v)
     for (uint32_t i = 0; i < v->p->log.runs.n; i++) used += v->p->log.runs.a[i].count;
     for (Node *n = v->nodes; n; n = n->vnext) used += n->nmapped;
     long left = (long)(v->nblocks - used), nfree = atomic_load(&v->nfree), promised = atomic_load(&v->promised);
+    if (v->p->f) left = fat_adds_up(v, (uint64_t)nfree) ? nfree : -1;
     if (v->p->x) left = ext4_adds_up(v, (uint64_t)nfree) ? nfree : -1;
     bool ok = left == nfree && !promised && !v->p->frees.n && !v->p->npend;
     if (!ok) kprintf("%s: %ld blocks free, %ld nobody's, %ld promised\n", v->name, nfree, left, promised);
@@ -795,10 +822,11 @@ static void vol_free(Vol *v)
         if (p->g[i].stale) page_free(V2P(p->g[i].stale), 0);
     }
     if (p->x) ext4_free(p->x);
+    if (p->f) fat_free(p->f);
     page_free(V2P(p->io), 8);
     kfree(p->g), kfree(p->log.runs.a), kfree(p->frees.a), kfree(p->ifrees.a), kfree(p->pend), kfree(p), kfree(v);
 }
-enum { MFS = 1, EXT4 = 2 };
+enum { MFS = 1, EXT4 = 2, VFAT = 4 };
 static int kinds; /* what it may be: at the start ext4 only if somebody asks for it */
 static const char *wanted; /* the label that it is to have, or UUID= and that; or null */
 static bool is_wanted(const char *label, size_t most, const uint8_t *uuid)
@@ -811,7 +839,7 @@ static bool is_wanted(const char *label, size_t most, const uint8_t *uuid)
     return !*o && !wanted[5 + (o - t)];
 }
 /* The volume on b, whole in memory and in no list yet; or null and why not. b is taken. */
-static Vol *load(Blk *b, uint64_t *files, uint64_t *dirs, long *err)
+static Vol *load(Blk *b, const FatOptions *o, uint64_t *files, uint64_t *dirs, long *err)
 {
     static uint64_t dev = 2;
     uint64_t io;
@@ -828,26 +856,27 @@ static Vol *load(Blk *b, uint64_t *files, uint64_t *dirs, long *err)
     bool other = !best && kinds & EXT4 && *err != -EIO && ext4_is((uint8_t *)s);
     const uint8_t *e = (uint8_t *)s + 1024;
     if ((best && (!(kinds & MFS) || !is_wanted(best->label, sizeof best->label - 1, best->uuid))) || (other && !is_wanted((const char *)e + 0x78, 16, e + 0x68))) *err = !best || kinds & MFS ? -ENOENT : -EINVAL, best = nullptr, other = false;
-    if (best || other) *err = -ENOMEM;
-    Vol *v = (best || other) && cache_init() ? kzalloc(sizeof *v) : nullptr;
+    const bool fat = !best && !other && kinds & VFAT && *err == -EINVAL && fat_is((uint8_t *)s);
+    if (best || other || fat) *err = -ENOMEM;
+    Vol *v = (best || other || fat) && cache_init() ? kzalloc(sizeof *v) : nullptr;
     VolPrivate *p = v ? kzalloc(sizeof *p) : nullptr;
     if (!p) {
         kfree(v), page_free(io, 8);
         return nullptr;
     }
     v->p = p, v->b = b, v->dev = ++dev, v->loading = true, v->next_ino = 2;
-    p->io = P2V(io);
+    p->io = P2V(io), v->clu = 1, v->fat = fat, v->says = *o;
     if (best) p->slot = (int)(best - s), p->super = *best, p->super.label[31] = 0, v->nblocks = p->super.nblocks;
-    else memcpy(p->super.label, e + 0x78, 16);
+    else if (other) memcpy(p->super.label, e + 0x78, 16);
     strlcpy(v->name, b->name, sizeof v->name);
     Load l = {.v = v};
     const char *bad = nullptr;
-    if (other) {
+    if (other || fat) {
         uint8_t *first = kmalloc(PAGE);
         if (first) memcpy(first, s, PAGE); /* (its place is wanted) */
         else bad = "no memory";
-        if (first && !(p->x = ext4_open(&l, first, &bad)) && !bad) bad = "no memory";
-        kfree(first), v->type = "ext4";
+        if (first && !(fat ? (void *)(p->f = fat_open(&l, first, o, &bad)) : (void *)(p->x = ext4_open(&l, first, &bad))) && !bad) bad = "no memory";
+        kfree(first), v->type = fat ? "vfat" : "ext4";
     } else
         bad = replay(&l), v->root = by_ino(&l, 1), v->type = "mfs";
     if (!bad && (!v->root || TYPE(v->root) != S_IFDIR)) bad = "it has no root directory";
@@ -860,23 +889,28 @@ static Vol *load(Blk *b, uint64_t *files, uint64_t *dirs, long *err)
     }
     kfree(l.by_ino);
     uint64_t ng = (v->nblocks + GROUP - 1) / GROUP;
-    if (!bad && best && !(p->g = kzalloc(ng * sizeof *p->g))) bad = "no memory";
-    if (!bad && best) {
+    if (!bad && !other && !(p->g = kzalloc(ng * sizeof *p->g))) bad = "no memory";
+    if (!bad && !other) {
         for (uint64_t i = 0; i < ng; i++) p->g[i].nfree = p->g[i].most = GROUP;
         atomic_store(&v->nfree, (long)(ng * GROUP));
-        bool ok = mark(v, 0, 2, true) && mark(v, v->nblocks, ng * GROUP - v->nblocks, true);
+        bool ok = mark(v, 0, fat ? v->clu : 2, true) && mark(v, v->nblocks, ng * GROUP - v->nblocks, true);
         for (uint32_t i = 0; i < p->log.runs.n && ok; i++) ok = mark(v, p->log.runs.a[i].start, p->log.runs.a[i].count, true);
-        for (Node *n = v->nodes; n && ok; n = n->vnext)
+        for (uint64_t at = v->clu, k; fat && ok && at < v->nblocks; at += k) {
+            bool used;
+            k = fat_run(v, at, &used);
+            if (used) ok = mark(v, at, k, true);
+        }
+        for (Node *n = fat ? nullptr : v->nodes; n && ok; n = n->vnext)
             for (uint32_t i = 0; i < n->next && ok; i++) ok = mark(v, n->ext[i].disk, n->ext[i].count, true);
         if (!ok) bad = "blocks that belong to two files";
     }
     if (bad) {
-        kprintf("%s: %s, \"%s\", that cannot be used: %s. It is left alone.\n", b->name, other ? "an ext4" : "a volume", p->super.label, bad);
+        kprintf("%s: %s, \"%s\", that cannot be used: %s. It is left alone.\n", b->name, fat ? "a FAT" : other ? "an ext4" : "a volume", p->super.label, bad);
         vol_free(v);
         *err = -EIO;
         return nullptr;
     }
-    v->margin = MIN(v->nblocks / 16, best ? 16384 : 1024);
+    v->margin = fat ? MIN(v->nblocks / 32, 256) : MIN(v->nblocks / 16, best ? 16384 : 1024);
     p->unit = MIN(MAX((uint32_t)((uint64_t)b->trim_unit * b->block_size / PAGE), 1), GROUP);
     const char *t = cmdline_get("trim");
     uint64_t wait[2] = {0, 0};
@@ -899,12 +933,12 @@ static void enlist(Vol *v) /* (vols_lock) at the end: the first found is the fir
     *t = v;
 }
 /* The volume on b into the tree: at a place, or, if that is null, at /LABEL, or as "/" itself. */
-static long mount(Blk *b, const Place *over, bool top)
+static long mount(Blk *b, const Place *over, bool top, const FatOptions *o)
 {
     uint64_t t0 = now_ns(), files, dirs;
     long err;
     if (!part_take(b, true)) return -EBUSY;
-    Vol *v = load(b, &files, &dirs, &err);
+    Vol *v = load(b, o, &files, &dirs, &err);
     if (!v) {
         part_leave(b, true);
         return err;
@@ -920,13 +954,20 @@ static long mount(Blk *b, const Place *over, bool top)
     rw_lock(&vols_lock, true);
     strlcpy(v->label, label, sizeof v->label);
     if (!(err = mount_vol(v, b->name, over, over || top ? nullptr : label, other))) enlist(v);
+    if (!err && v->fat) {
+        char *o = kmalloc(160);
+        if (o) ksnprintf(o, 160, "uid=%u,gid=%u,fmask=%04o,dmask=%04o,codepage=437,iocharset=utf8,shortname=mixed%s,errors=remount-ro", v->says.uid, v->says.gid, v->says.fmask, v->says.dmask, v->says.quiet ? ",quiet" : "");
+        mutex_lock(&tree);
+        v->sb->opts = o, v->sb->ro = fat_damaged(v);
+        mutex_unlock(&tree);
+    }
     rw_unlock(&vols_lock);
     if (err) {
         if (!over) kprintf("%s: a volume, and no name for it\n", b->name);
         vol_free(v), part_leave(b, true);
         return err;
     }
-    kprintf("%s: %s %s%s: %lu files, %lu directories, %lu of %lu MiB free (its log: %lu KiB, %lu ms)\n", b->name, p->x ? "ext4" : "volume", over || top ? "" : "/", v->label, files, dirs, left * PAGE / MiB,
+    kprintf("%s: %s %s%s: %lu files, %lu directories, %lu of %lu MiB free (its log: %lu KiB, %lu ms)\n", b->name, p->f ? "FAT" : p->x ? "ext4" : "volume", over || top ? "" : "/", v->label, files, dirs, left * PAGE / MiB,
             v->nblocks * PAGE / MiB, used * PAGE / KiB, (now_ns() - t0) / 1000000);
     return 0;
 }
@@ -940,7 +981,7 @@ void vols_mount(void)
         kinds = MFS | EXT4;
         if (!dev) wanted = strncmp(r, "LABEL=", 6) ? r : r + 6; /* (or UUID=) */
         for (Blk *b = parts_first(); b && err; b = b->next)
-            if (!part_parted(b) && (!dev || !strcmp(r + 5, b->name))) err = mount(b, nullptr, true);
+            if (!part_parted(b) && (!dev || !strcmp(r + 5, b->name))) err = mount(b, nullptr, true, &(FatOptions){});
         kinds = MFS, wanted = nullptr;
         if (!err) return;
         kprintf("root: there is no volume %s\n", r);
@@ -948,13 +989,13 @@ void vols_mount(void)
     if (m && !strcmp(m, "off")) return;
     kinds = m && !strcmp(m, "all") ? MFS | EXT4 : MFS;
     for (Blk *b = parts_first(); b; b = b->next)
-        if (!part_parted(b)) mount(b, nullptr, false);
+        if (!part_parted(b)) mount(b, nullptr, false, &(FatOptions){});
 }
-long vol_mount(Blk *b, Place over, const char *type) /* type: "" is either */
+long vol_mount(Blk *b, Place over, const char *type, const FatOptions *o) /* type: "" is any */
 {
     mutex_lock(&mounting);
-    kinds = !type[0] ? MFS | EXT4 : !strcmp(type, "ext4") ? EXT4 : MFS;
-    long r = mount(b, &over, false);
+    kinds = !type[0] ? MFS | EXT4 | VFAT : !strcmp(type, "ext4") ? EXT4 : !strcmp(type, "vfat") ? VFAT : MFS;
+    long r = mount(b, &over, false, o);
     mutex_unlock(&mounting);
     return r;
 }
@@ -1008,7 +1049,7 @@ static long unmount(Vol *v, Mount *m)
     }
     if (!r) {
         Blk *b = v->b;
-        if (v->p->x && !atomic_load(&v->failed) && ext4_rest(v)) failed(v, "writing failed");
+        if (!ours(v->p) && !atomic_load(&v->failed) && (v->p->f ? fat_rest(v) : ext4_rest(v))) failed(v, "writing failed");
         if (!was && atomic_load(&v->failed)) r = -EIO;
         if (v->p->tell && !atomic_load(&v->failed)) trim(v, 0, v->nblocks, 1, false); /* nobody else would tell the disk */
         kprintf("%s: volume %s is unmounted%s\n", b->name, v->label, r ? ", and what was written last is not on it" : "");
@@ -1021,10 +1062,10 @@ void vols_rest(void)
 {
     rw_lock(&vols_lock, false);
     for (Vol *v = vols; v; v = v->next) {
-        if (!v->p->x) continue;
+        if (ours(v->p)) continue;
         vol_commit(v);
         mutex_lock(&v->commit);
-        if (!atomic_load(&v->failed) && ext4_rest(v)) failed(v, "writing failed");
+        if (!atomic_load(&v->failed) && (v->p->f ? fat_rest(v) : ext4_rest(v))) failed(v, "writing failed");
         mutex_unlock(&v->commit);
     }
     rw_unlock(&vols_lock);

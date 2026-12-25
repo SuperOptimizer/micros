@@ -1,8 +1,9 @@
-/* Partitions: the GPT of each disk, from its start or, if that copy is not whole, its end. Each partition is a disk of its
+/* Partitions: the GPT of each disk, from its start or, if that copy is not whole, its end; or the older kind of table (MBR), as most USB sticks have one. Each partition is a disk of its
    own to whoever reads it, that starts further on; so is all of the disk.
 
-   They are files in /dev, for programs that make volumes and tables. Such a file is the disk itself: nothing of it is kept in memory, and a write
-   is with the drive when it returns, and there to stay after fsync or when the file is closed. Nobody writes to a disk, or a part of one, that a
+   They are files in /dev, for programs that make volumes and tables. Such a file is the disk itself: a write is with the drive when it returns, and
+   there to stay after fsync or when the file is closed. A little of what has been read is kept (`kept`), for programs that read it
+   by the word, until somebody writes to the disk. Nobody writes to a disk, or a part of one, that a
    volume is mounted from, and what somebody has open to write is not mounted. When a program has changed a disk's table it says so (BLKRRPART), and
    the disk has other partitions from then on; not while anybody has one of the old ones. */
 #include "fs.h"
@@ -35,7 +36,11 @@ typedef struct {
 static int rw(Blk *b, uint64_t lba, uint32_t n, void *buf, bool write)
 {
     Part *p = b->dev;
-    return lba + n > b->nblocks ? -1 : p->of->rw(p->of, p->start + lba, n, buf, write);
+    if (lba + n > b->nblocks) return -1;
+    if (write) atomic_fetch_add(&p->of->writes, 1);
+    const int r = p->of->rw(p->of, p->start + lba, n, buf, write);
+    if (write) atomic_fetch_add(&p->of->writes, 1); /* (what was read meanwhile may be either) */
+    return r;
 }
 static int pages(Blk *b, uint64_t lba, const uint64_t *pa, uint32_t n, bool write)
 {
@@ -59,7 +64,9 @@ static int trim(Blk *b, const BlkRun *r, uint32_t n)
     if (!a) return -1;
     int bad = 0;
     for (uint32_t i = 0; i < n; i++) bad |= r[i].count > b->nblocks || r[i].start > b->nblocks - r[i].count, a[i] = (BlkRun){p->start + r[i].start, r[i].count};
+    atomic_fetch_add(&p->of->writes, 1);
     int e = bad ? -1 : p->of->trim(p->of, a, n);
+    atomic_fetch_add(&p->of->writes, 1);
     kfree(a);
     return e;
 }
@@ -86,6 +93,34 @@ static Entry *table(Blk *b, uint64_t lba, void *buf, Gpt *h)
     if (h->esize != sizeof(Entry) || !len || len > 64 * KiB || b->rw(b, h->table, (uint32_t)(UP(len, bs) / bs), buf, false)) return nullptr;
     return crc32(0, buf, len) == h->tcrc ? buf : nullptr;
 }
+/* The older table, in the first block: four partitions, of which one may be a chain of more (from number 5 on). How many; or -1: there is no such table. */
+static int mbr(Blk *b, uint8_t *t, Blk ***tail)
+{
+    int n = 0, next = 5;
+    if (b->rw(b, 0, 1, t, false) || t[510] != 0x55 || t[511] != 0xaa) return -1;
+    struct { uint32_t type, start, count; } e[4];
+    for (int i = 0; i < 4; i++) {
+        const uint8_t *p = t + 446 + 16 * i;
+        if (p[0] & 0x7f) return -1; /* (a volume's first block, which ends in the same way) */
+        e[i].type = p[4], memcpy(&e[i].start, p + 8, 4), memcpy(&e[i].count, p + 12, 4);
+        if (e[i].type == 0xee) return -1; /* it says that there is a GPT, and there was none */
+        if (e[i].type && e[i].count && (!e[i].start || (uint64_t)e[i].start + e[i].count > b->nblocks)) return -1;
+    }
+    for (int i = 0; i < 4; i++) {
+        const bool more = e[i].type == 5 || e[i].type == 0xf || e[i].type == 0x85;
+        if (!e[i].type || !e[i].count) continue;
+        *tail = add(*tail, b, i + 1, e[i].start, more ? MIN(e[i].count, 2) : e[i].count), n++; /* (of the chain only its first link is a disk, as on Linux) */
+        for (uint64_t at = e[i].start, left = 64; more && left--;) {
+            if (b->rw(b, at, 1, t, false) || t[510] != 0x55 || t[511] != 0xaa) break;
+            uint32_t start, count, on;
+            memcpy(&start, t + 446 + 8, 4), memcpy(&count, t + 446 + 12, 4), memcpy(&on, t + 462 + 8, 4);
+            if (t[446 + 4] && count && start && at + start + count <= b->nblocks) *tail = add(*tail, b, next++, at + start, count), n++;
+            if (!t[462 + 4] || !on || (uint64_t)e[i].start + on >= b->nblocks) break;
+            at = (uint64_t)e[i].start + on;
+        }
+    }
+    return n;
+}
 /* The partitions of `whole`, by the table that is on it now, into the list after it. */
 static void scan(Blk *whole)
 {
@@ -97,14 +132,17 @@ static void scan(Blk *whole)
     Entry *e = pa && b->nblocks > 2 ? table(b, 1, buf, &h) : nullptr;
     if (!e && pa && b->nblocks > 2 && (e = table(b, b->nblocks - 1, buf, &h))) kprintf("%s: its partition table is damaged; by the copy at its end\n", b->name);
     int n = 0;
+    const int old = !e && pa && b->nblocks > 2 ? mbr(b, buf, &tail) : -1;
+    if (old > 0) n = old;
     for (uint32_t i = 0; e && i < h.n; i++) {
         static const uint8_t none[16];
         if (!memcmp(e[i].type, none, 16) || e[i].first > e[i].last || e[i].last >= b->nblocks) continue;
         tail = add(tail, b, (int)i + 1, e[i].first, e[i].last - e[i].first + 1), n++;
     }
     *tail = rest;
-    if ((e || w->parted) && !(e && w->parted && n == w->has)) kprintf("%s: %d partitions\n", b->name, n);
-    w->parted = e, w->has = n;
+    const bool any = e || old > 0;
+    if ((any || w->parted) && !(any && w->parted && n == w->has)) kprintf("%s: %d partitions\n", b->name, n);
+    w->parted = any, w->has = n;
     if (pa) page_free(pa, 4);
 }
 void parts_find(void)
@@ -155,7 +193,7 @@ bool part_take(Blk *b, bool mount)
         Part *q = o->dev;
         if (q->of == p->of && q->start < p->start + b->nblocks && p->start < q->start + o->nblocks && (q->mounted || (mount && q->writers))) free = false;
     }
-    if (free && mount) p->mounted = true;
+    if (free && mount) p->mounted = true, atomic_fetch_add(&p->of->nmounted, 1);
     else if (free) p->writers++;
     mutex_unlock(&taking);
     return free;
@@ -164,7 +202,7 @@ void part_leave(Blk *b, bool mount)
 {
     Part *p = b->dev;
     mutex_lock(&taking);
-    if (mount) p->mounted = false;
+    if (mount) p->mounted = false, atomic_fetch_add(&p->of->writes, 1), atomic_fetch_sub(&p->of->nmounted, 1);
     else p->writers--;
     mutex_unlock(&taking);
 }
@@ -187,6 +225,41 @@ void part_put(Blk *b)
     mutex_unlock(&taking);
 }
 static uint64_t size_of(const Blk *b) { return b->nblocks * b->block_size; }
+static struct { /* what was read last of disks from which nothing is mounted (a volume's writes are not counted) */
+    Mutex lock;
+    struct { const Blk *of; uint64_t at, writes, used; uint32_t n; char *b; } a[16];
+    uint64_t clock;
+} kept;
+/* Some of the disk, from there or from what is kept: how many bytes, or 0: not this way. */
+static long read_kept(Blk *b, uint64_t buf, uint64_t n, uint64_t off)
+{
+    enum { ORDER = 4, SIZE = PAGE << ORDER };
+    Blk *of = ((Part *)b->dev)->of;
+    if (n > SIZE / 2 || atomic_load(&of->nmounted)) return 0;
+    const uint64_t at = ((Part *)b->dev)->start * b->block_size + off, from = DOWN(at, SIZE), now = atomic_load(&of->writes);
+    unsigned k = 0;
+    mutex_lock(&kept.lock);
+    for (unsigned i = 0; i < countof(kept.a); i++) {
+        if (kept.a[i].of == of && kept.a[i].at == from && kept.a[i].writes == now) {
+            k = i;
+            break;
+        }
+        if (kept.a[i].used < kept.a[k].used) k = i;
+    }
+    typeof(kept.a[0]) *e = &kept.a[k];
+    if (e->of != of || e->at != from || e->writes != now) {
+        const uint64_t pa = e->b ? V2P(e->b) : page_alloc(ORDER);
+        const uint32_t some = (uint32_t)MIN(SIZE, size_of(of) - from);
+        if (pa) e->b = P2V(pa);
+        e->of = pa && !of->rw(of, from / of->block_size, some / of->block_size, e->b, false) ? of : nullptr;
+        e->at = from, e->writes = now, e->n = some;
+    }
+    e->used = ++kept.clock;
+    const uint64_t c = e->of ? MIN(n, from + e->n - at) : 0;
+    const long r = c && copy_out(buf, e->b + (at - from), c) ? -EFAULT : (long)c;
+    mutex_unlock(&kept.lock);
+    return r;
+}
 static long blk_rw(File *f, uint64_t buf, uint64_t n, uint64_t off, bool write)
 {
     enum { ORDER = 6 }; /* so much at a time */
@@ -194,6 +267,10 @@ static long blk_rw(File *f, uint64_t buf, uint64_t n, uint64_t off, bool write)
     uint64_t bs = b->block_size, done = 0, pa;
     if (off >= size_of(b)) return write && n ? -ENOSPC : 0;
     n = MIN(n, size_of(b) - off);
+    if (!write && !(f->flags & 0x4000 /* O_DIRECT */)) {
+        long r = read_kept(b, buf, n, off);
+        if (r) return r > 0 && (uint64_t)r < n && (n = (uint64_t)blk_rw(f, buf + (uint64_t)r, n - (uint64_t)r, off + (uint64_t)r, false), (long)n > 0) ? r + (long)n : r;
+    }
     if (!(pa = page_alloc(ORDER))) return -ENOMEM;
     char *t = P2V(pa);
     long r = 0;

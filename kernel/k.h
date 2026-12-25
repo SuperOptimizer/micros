@@ -570,6 +570,8 @@ typedef struct Blk {
     int (*flush)(struct Blk *b); /* what has been written stays written if the power goes */
     int (*trim)(struct Blk *b, const BlkRun *r, uint32_t n); /* what is in these runs of blocks, BLK_RUNS at most, is wanted by nobody, and what is read there
                                     from now on may be anything. 0; -1: the disk would not; -2: it has not answered, and may do it yet. null: it knows nothing of this */
+    atomic_ulong writes; /* (part.c, of a whole disk) so many times something of it may have changed; */
+    _Atomic uint32_t nmounted; /* and so many of its volumes are mounted */
     uint32_t ahead; /* what BLKRASET said, or 0: it changes nothing */
     uint32_t trim_unit; /* what it can forget is so many blocks at a time (a power of two), from a multiple of that on; less has no effect */
     void *dev;
