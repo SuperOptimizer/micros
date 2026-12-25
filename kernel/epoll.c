@@ -21,7 +21,11 @@ typedef struct Epoll {
     Watch *first, **last;
     const File *self;
 } Epoll;
-typedef struct [[gnu::packed]] {
+#ifdef __aarch64__
+typedef struct {
+#else
+typedef struct [[gnu::packed]] { /* only there */
+#endif
     uint32_t events;
     uint64_t data;
 } Event;

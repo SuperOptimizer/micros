@@ -28,12 +28,20 @@ typedef struct Thread Thread;
 typedef struct Trace Trace;
 typedef struct Proc Proc;
 /* what an interrupt, an exception or a system call leaves on the stack (entry.S) */
+#ifdef __aarch64__
+#include "arm64/frame.h"
+#include "arm64/arch.h"
+#define ELF_MACHINE 183
+#define ELF_NAME "aarch64"
+#else
+#define ELF_MACHINE 62
+#define ELF_NAME "x86_64"
 typedef struct {
     uint64_t rax, rbx, rcx, rdx, rsi, rdi, rbp, r8, r9, r10, r11, r12, r13, r14, r15;
     uint64_t vec, err, rip, cs, rflags, rsp, ss;
 } Frame;
-
 #include "x86.h"
+#endif
 
 /* Spinlocks turn interrupts off, so nothing that holds one is ever preempted or interrupted. */
 typedef struct {
@@ -149,7 +157,11 @@ static_assert(offsetof(Cpu, kstack) == 8 && offsetof(Cpu, user_rsp) == 16 && off
 static inline Thread *this_thread(void) /* in one load: between two of them a process's thread may move to another processor */
 {
     Thread *t;
+#ifdef __aarch64__
+    __asm__ volatile("mrs %0, sp_el0" : "=r"(t)); /* (entry.S puts it there) */
+#else
     __asm__ volatile("movq %%gs:32, %0" : "=r"(t));
+#endif
     return t;
 }
 extern Cpu *cpus[MAX_CPUS];
@@ -172,6 +184,11 @@ extern uint32_t cpu_features;
 typedef void (*IrqFn)(Frame *f, void *arg);
 void trap_init(void);
 void trap_load(void); /* this processor's IDT register */
+void trap_common_init(void);
+void trap(Frame *f);
+void exception(Frame *f); /* nobody's: a panic, with all there is to say */
+void syscall(Frame *f);
+bool gic_take(Frame *f); /* arm64: which interrupt it is; false: none */
 void irq_set(int vec, IrqFn fn, void *arg);
 int irq_alloc(IrqFn fn, void *arg); /* a free vector with this handler, or -1; the lock on what arg is must not be held across irq_free */
 void irq_free(int vec);              /* its handler runs nowhere any more, on return */
@@ -211,6 +228,13 @@ uint64_t pmm_top(void); /* all of it is below */
 #define PTE_SWAP (1ull << 58)      /* with PTE_PROMISE: what is there is in a slot (swap.c), whose number is where an address would be */
 #define PTE_NX   (1ull << 63)
 #define PTE_ADDR 0x000ffffffffff000ull
+/* An entry is as above wherever it is reckoned with; in the tables it is as the processor wants it, which only here is the same. */
+#ifndef __aarch64__
+#define PTE_RD(e)    (*(e))
+#define PTE_WR(e, v) ((void)(*(e) = (v)))
+#else
+#include "arm64/pte.h"
+#endif
 #define PTE_WC   PTE_PWT           /* PAT entry 1, write-combining (cpu.c) */
 #define PTE_UC   PTE_PCD           /* uncached: device registers */
 void vm_init(void);
@@ -334,6 +358,7 @@ void ioapic_route(uint8_t isa_irq, int vec, uint32_t apic_id);
 
 /* time.c */
 void time_init(void);
+void time_rate(void); /* tsc_hz is known */
 uint64_t now_ns(void); /* monotonic, since boot (0 until time_init) */
 uint64_t ns_to_tsc(uint64_t ns); /* the counter's value at that time */
 uint64_t wall_ns(void); /* since 1970, by the machine's clock; since boot, if that says nothing */
@@ -345,6 +370,7 @@ void udelay(uint64_t us);
 extern uint64_t tsc_hz, tsc_boot;
 
 /* smp.c */
+void smp_start(void); /* arm64: all the others, each into ap_main */
 void smp_init(void);
 void smp_call(void (*fn)(void *), void *arg); /* fn on every other running processor, in interrupt context; returns when
                                                  all are done. Not with a spinlock held: its other takers could not answer. */

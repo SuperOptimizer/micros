@@ -107,6 +107,11 @@ static void test_images(void)
 
     /* the same in a program with 6 MiB of them, large pages: a small part made writable, then all */
     extern const char tiny[], tiny_end[];
+#ifdef __aarch64__
+    enum { MACHINE = 183 };
+#else
+    enum { MACHINE = 62 };
+#endif
     struct {
         unsigned char ident[16];
         uint16_t type, machine;
@@ -117,7 +122,7 @@ static void test_images(void)
         uint32_t ptype, pflags;
         uint64_t offset, vaddr, paddr, filesz, memsz, align;
         char code[4096 - 120];
-    } e = {"\177ELF\2\1\1", 2, 62, 1, 0x400078, 64, 0, 0, 64, 56, 1, {0}, 1, 5, 0, 0x400000, 0x400000, 6 << 20, 6 << 20, 4096, ""};
+    } e = {"\177ELF\2\1\1", 2, MACHINE, 1, 0x400078, 64, 0, 0, 64, 56, 1, {0}, 1, 5, 0, 0x400000, 0x400000, 6 << 20, 6 << 20, 4096, ""};
     memcpy(e.code, tiny, (size_t)(tiny_end - tiny));
     CHECK((fd = open("/tmp/tiny", O_WRONLY | O_CREAT | O_TRUNC, 0755)) >= 0 && write(fd, &e, sizeof e) == sizeof e && !ftruncate(fd, 6 << 20) && !close(fd));
     for (int i = 0; i < 3; i++) {
@@ -126,6 +131,17 @@ static void test_images(void)
     }
     CHECK(!unlink("/tmp/tiny"));
 }
+#ifdef __aarch64__
+__asm__(".pushsection .rodata\n.balign 4\n.globl tiny, tiny_end\n" /* (local ones share an entry of the GOT with GNU's linker) */
+        "tiny:   mov x8, #226\n mov x0, #0x1000\n movk x0, #0x60, lsl #16\n mov x1, #0x1000\n mov x2, #3\n svc #0\n" /* the same */
+        "        cbnz w0, 1f\n mov x9, #0x1000\n movk x9, #0x60, lsl #16\n ldr w10, [x9]\n add w10, w10, #77\n str w10, [x9]\n"
+        "        mov x8, #226\n mov x0, #0x400000\n mov x1, #0x600000\n mov x2, #7\n svc #0\n"
+        "        cbnz w0, 1f\n mov x11, #0x800000\n ldr w10, [x11]\n add w10, w10, #1\n str w10, [x11]\n"
+        "        ldr w0, [x9]\n add w0, w0, w10\n ldr w10, [x9, #0x1000]\n add w0, w0, w10\n ldur w10, [x9, #-4]\n add w0, w0, w10\n"
+        "        mov x8, #94\n svc #0\n"
+        "1:      udf #0\n"
+        "tiny_end: .popsection");
+#else
 __asm__(".pushsection .rodata\n"
         "tiny:   mov $10, %eax\n mov $0x601000, %edi\n mov $0x1000, %esi\n mov $3, %edx\n syscall\n" /* mprotect(a page, READ | WRITE) */
         "        test %eax, %eax\n jnz 1f\n addl $77, (%rdi)\n"
@@ -135,6 +151,7 @@ __asm__(".pushsection .rodata\n"
         "        mov $231, %eax\n syscall\n" /* exit_group(the sum) */
         "1:      ud2\n"
         "tiny_end: .popsection");
+#endif
 
 /* What the tests exec: checks what it was given and says so with its exit status. */
 static int child(int argc, char **argv)

@@ -394,13 +394,13 @@ static int put_in(const char *file, const char *s)
     if (f >= 0) close(f);
     return errno = e, n == (int)strlen(s) ? 0 : -1;
 }
-static int clocks(void)
+static void clocks(void)
 {
     enum { NEWTIME = 0x80 };
     char was[64], now[64], later[64], text[256] = "";
     const double m = at(1, 0), b = at(7, 0), real = at(0, 0);
     ssize_t n = readlink("/proc/self/ns/time", was, sizeof was);
-    if (n < 0) return 0; /* (a kernel without them) */
+    if (n < 0) return; /* (a kernel without them) */
     MUST(!un(getuid() ? 0x10000000 | NEWTIME : NEWTIME));
     CHECK(readlink("/proc/self/ns/time", now, sizeof now) == n && !memcmp(was, now, (size_t)n));
     CHECK(readlink("/proc/self/ns/time_for_children", later, sizeof later) == n && memcmp(was, later, (size_t)n));
@@ -434,7 +434,6 @@ static int clocks(void)
         _exit(failed);
     }
     CHECK(waitpid(p, &st, 0) == p && !st);
-    return failed;
 }
 
 int main(int argc, char **argv)

@@ -251,8 +251,16 @@ static void clocks(void)
     char line[128] = "";
     if (f) (void)!fgets(line, sizeof line, f), fclose(f);
     if (!strstr(line, "micros")) return; /* (how Linux's looks is its own business) */
-    int (*tell)(long, long *) = (int (*)(long, long *))beside("__vdso_clock_gettime"), (*day)(long *, int *) = (int (*)(long *, int *))beside("__vdso_gettimeofday");
-    long (*secs)(long *) = (long (*)(long *))beside("__vdso_time");
+#ifdef __aarch64__ /* the names there; and it has no time() */
+#define VDSO(name) beside("__kernel_" name)
+#else
+#define VDSO(name) beside("__vdso_" name)
+#endif
+    int (*tell)(long, long *) = (int (*)(long, long *))VDSO("clock_gettime"), (*day)(long *, int *) = (int (*)(long *, int *))VDSO("gettimeofday");
+    long (*secs)(long *) = (long (*)(long *))VDSO("time");
+#ifdef __aarch64__
+    if (!secs) secs = (long (*)(long *))time;
+#endif
     CHECK(tell && day && secs);
     if (!tell || !day || !secs) return;
     static const long which[] = {0, 1, 4, 5, 6, 7, 11, 2, 3};

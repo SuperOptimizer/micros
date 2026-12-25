@@ -353,12 +353,11 @@ Thread *thread_create(void (*fn)(void *), void *arg, const char *name, int cpu, 
     Thread *t = kzalloc(sizeof *t);
     if (!t) return nullptr;
     if (p) {
-        /* All zeroes restores as every register in its initial state; MXCSR alone is always taken from the image. */
         if (!(t->xsave = kzalloc(xsave_size))) {
             kfree(t);
             return nullptr;
         }
-        *(uint32_t *)((char *)t->xsave + 24) = 0x1f80;
+        fp_fresh(t->xsave);
         t->proc = p;
     }
     if (cpu < 0) /* the next processor round */
@@ -368,10 +367,16 @@ Thread *thread_create(void (*fn)(void *), void *arg, const char *name, int cpu, 
     strlcpy(t->name, name, sizeof t->name);
     t->stack = stack_get();
     t->uf = (Frame *)(void *)((char *)t->stack + STACK_SIZE) - 1;
+#ifdef __aarch64__ /* the frame at the top is kept free: a program is entered through it. x29, x30, x19 and nine more */
+    uint64_t *sp = (uint64_t *)t->uf - 12;
+    memset(sp, 0, 12 * 8);
+    sp[1] = (uint64_t)thread_entry, sp[2] = (uint64_t)t;
+#else
     /* A stack as ctx_switch leaves one: six saved registers (r12 = t), then where to "return" to. */
     uint64_t *sp = (uint64_t *)((char *)t->stack + STACK_SIZE) - 9;
     memset(sp, 0, 9 * 8);
     sp[3] = (uint64_t)t, sp[6] = (uint64_t)thread_entry;
+#endif
     t->sp = (uint64_t)sp;
     return t;
 }
@@ -667,6 +672,9 @@ void sched_init_cpu(Cpu *c)
     t->cpu = c, t->on_cpu = true;
     ksnprintf(t->name, sizeof t->name, "idle%u", c->id);
     c->cur = c->idle = t;
+#ifdef __aarch64__
+    SYSREG_WR("sp_el0", t); /* this_thread() */
+#endif
 }
 void sched_init(void)
 {

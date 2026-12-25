@@ -6,7 +6,16 @@
 enum { STRICT, FILTER, AVAILABLE };
 enum { TSYNC = 1, LOG = 2, SPEC_ALLOW = 4, TSYNC_ESRCH = 16, KNOWN = TSYNC | LOG | SPEC_ALLOW | TSYNC_ESRCH };
 enum : uint32_t { KILL_PROCESS = 0x80000000, KILL_THREAD = 0, TRAP = 0x30000, ERRNO = 0x50000, USER_NOTIF = 0x7fc00000, TRACE = 0x7ff00000, LOGGED = 0x7ffc0000, ALLOW = 0x7fff0000 };
-enum { X86_64 = (int)0xc000003e, ALL_OPS = 32768, SIGSYS = 31, SIGKILL = 9 };
+#ifdef __aarch64__
+enum { MACHINE = (int)0xc00000b7 };
+#define NUMBER(f) ((int32_t)(f)->x[8]) /* AArch64's own, which is what the programs know */
+#define KEPT(f)   ((long)(f)->x[0])
+#else
+enum { MACHINE = (int)0xc000003e };
+#define NUMBER(f) ((int32_t)(f)->rax)
+#define KEPT(f)   ((long)(int32_t)(f)->rax)
+#endif
+enum { ALL_OPS = 32768, SIGSYS = 31, SIGKILL = 9 };
 struct Rules {
     atomic_int refs;
     bool strict;
@@ -34,11 +43,12 @@ uint32_t rules_count(const Rules *r) { return r ? r->count : 0; }
 bool rules_stop(Frame *f, long *r)
 {
     Thread *t = this_thread();
-    const Call c = {(int32_t)f->rax, (uint32_t)X86_64, f->rip, {f->rdi, f->rsi, f->rdx, f->r10, f->r8, f->r9}};
+    const Call c = {NUMBER(f), (uint32_t)MACHINE, f->rip, {f->rdi, f->rsi, f->rdx, f->r10, f->r8, f->r9}};
     uint32_t what = ALLOW;
     for (const Rules *u = t->rules; u; u = u->before) {
         if (u->strict) {
-            if (c.nr != 0 && c.nr != 1 && c.nr != 15 && c.nr != 60) proc_exit(SIGKILL);
+            const int32_t nr = (int32_t)f->rax;
+            if (nr != 0 && nr != 1 && nr != 15 && nr != 60) proc_exit(SIGKILL);
             continue;
         }
         uint32_t v = bpf_run(u->filter, &(Seen){.p = (const uint8_t *)&c, .len = sizeof c, .native = true});
@@ -53,8 +63,8 @@ bool rules_stop(Frame *f, long *r)
         return *r = -ENOSYS, true;
     case USER_NOTIF: return *r = -ENOSYS, true;
     case TRAP:
-        *r = c.nr; /* the handler finds the registers as they were, and says in them what the call returns */
-        if (!sig_fault_with(SIGSYS, (SigInfo){.code = 1, .pid = c.nr, .uid = X86_64, .val = c.at, .err = data})) proc_exit(SIGSYS);
+        *r = KEPT(f); /* the handler finds the registers as they were, and says in them what the call returns */
+        if (!sig_fault_with(SIGSYS, (SigInfo){.code = 1, .pid = c.nr, .uid = MACHINE, .val = c.at, .err = data})) proc_exit(SIGSYS);
         return true;
     case KILL_THREAD: thread_die(SIGSYS);
     default: proc_exit(SIGSYS);

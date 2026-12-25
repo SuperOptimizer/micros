@@ -1,5 +1,6 @@
 #include "k.h"
 
+#ifndef __aarch64__ /* (arm64/entry.S) */
 /* rep movs/stos: microcoded fast paths on every processor we run on (ERMS, FSRM), and nothing for the compiler to turn
    back into a call to the function it is compiling. The long ones by the word, which costs a processor nothing and is
    eight times as fast in an emulator that does what the instruction says one step at a time (QEMU). */
@@ -34,6 +35,7 @@ void *memmove(void *d, const void *s, size_t n)
     __asm__ volatile("std; rep movsb; cld" : "+D"(e), "+S"(f), "+c"(n) : : "memory");
     return d;
 }
+#endif
 int memcmp(const void *a, const void *b, size_t n)
 {
     const unsigned char *x = a, *y = b;

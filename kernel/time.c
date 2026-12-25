@@ -4,6 +4,7 @@
 
 uint64_t tsc_hz, tsc_boot;
 static uint64_t ns_per_tick, ticks_per_ns; /* 32.32 fixed point */
+uint64_t wall_base;
 
 static uint64_t ratio32(uint64_t a, uint64_t b) /* a / b in 32.32 fixed point, by long division: no 128-bit divide */
 {
@@ -15,6 +16,7 @@ static uint64_t ratio32(uint64_t a, uint64_t b) /* a / b in 32.32 fixed point, b
     return q;
 }
 
+#ifndef __aarch64__
 /* A measurement gives up after this many ticks: a counter firmware describes but that does not count must not hang
    the boot. Even at 8 GHz it is two seconds; each measurement wants 20 ms. */
 #define GIVE_UP (1ull << 34)
@@ -64,7 +66,6 @@ static uint64_t measure_pit(void)
 }
 
 /* The date, from the clock that runs on the board's battery: taken once, as UTC. A machine without one answers all ones. */
-uint64_t wall_base;
 static uint8_t cmos(uint8_t i)
 {
     outb(0x70, i);
@@ -125,11 +126,13 @@ void time_init(void)
         tsc_hz = (uint64_t)(r[0] & 0xffff) * 1000000, how = "the processor's nominal frequency";
     }
     if (!tsc_hz) panic("no way to learn the TSC's rate%s", only ? " (clock= names a way this machine does not have)" : "");
-    ns_per_tick = ratio32(1000000000, tsc_hz), ticks_per_ns = ratio32(tsc_hz, 1000000000);
+    time_rate();
     kprintf("time: TSC %lu.%03lu MHz (%s)%s\n", tsc_hz / 1000000, tsc_hz / 1000 % 1000, how,
             cpu_features & CPU_INVTSC ? "" : ", not marked invariant");
     date_init();
 }
+#endif
+void time_rate(void) { ns_per_tick = ratio32(1000000000, tsc_hz), ticks_per_ns = ratio32(tsc_hz, 1000000000); }
 
 uint64_t now_ns(void) { return (uint64_t)((unsigned __int128)(rdtsc() - tsc_boot) * ns_per_tick >> 32); }
 uint64_t wall_ns(void) { return wall_base + now_ns(); }

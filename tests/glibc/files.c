@@ -17,6 +17,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifdef __aarch64__
+#define FEATURES !strncmp((char *)buf, "Features\t", 9) && strstr((char *)buf, " asimd ") && strstr((char *)buf, " atomics ")
+#else
+#define FEATURES !strncmp((char *)buf, "flags\t", 6) && strstr((char *)buf, " fpu ") && strstr((char *)buf, " avx2 ")
+#endif
 static int failed;
 #define CHECK(x) \
     do { \
@@ -63,7 +68,7 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "exe")) return failed != 0; /* ourselves again, by another name (below) */
     FILE *pf = fopen("/proc/cpuinfo", "r");
     long cpus = 0, flags = 0, kb = 0, left = 0;
-    while (pf && fgets((char *)buf, sizeof buf, pf)) cpus += !strncmp((char *)buf, "processor\t: ", 12), flags += !strncmp((char *)buf, "flags\t", 6) && strstr((char *)buf, " fpu ") && strstr((char *)buf, " avx2 ");
+    while (pf && fgets((char *)buf, sizeof buf, pf)) cpus += !strncmp((char *)buf, "processor\t: ", 12), flags += FEATURES;
     CHECK(pf && !fclose(pf) && cpus == sysconf(_SC_NPROCESSORS_ONLN) && flags == cpus);
     CHECK((pf = fopen("/proc/meminfo", "r")) && fscanf(pf, "MemTotal: %ld kB MemFree: %ld kB", &kb, &left) == 2 && left > 0 && kb > left && !fclose(pf));
     CHECK(open("/proc/cpuinfo", O_WRONLY | O_TRUNC) == -1 && errno == EINVAL);

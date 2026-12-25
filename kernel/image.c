@@ -101,6 +101,7 @@ static bool fill(uint64_t root, Node *n, const Phdr *p, uint64_t va, uint64_t fl
     for (uint64_t done = 0, c; done < p->filesz; done += c) { /* straight from the file into the pages it will run from */
         c = MIN(p->filesz - done, PAGE - ((va + done) & (PAGE - 1)));
         if (node_read(n, P2V(uvm_resolve(root, va + done)), c, p->offset + done) != (long)c) return false;
+        if (!(flags & PTE_NX)) code_sync(P2V(uvm_resolve(root, va + done)), c);
     }
     return true;
 }
@@ -153,7 +154,7 @@ static bool load(Space *s, Place at, const char *path, int which, Loaded *l)
     Phdr ph[32];
     if (atomic_load(&n->mapped)) image_stale(n); /* (nobody tells of what is written to it) */
     uint64_t changes = atomic_load(&n->changes); /* before anything is read */
-    if (node_read(n, &eh, sizeof eh, 0) != sizeof eh || memcmp(eh.ident, "\177ELF\2\1", 6) || eh.machine != 62 || (eh.type != 2 && eh.type != 3) ||
+    if (node_read(n, &eh, sizeof eh, 0) != sizeof eh || memcmp(eh.ident, "\177ELF\2\1", 6) || eh.machine != ELF_MACHINE || (eh.type != 2 && eh.type != 3) ||
         eh.phentsize != sizeof(Phdr) || eh.phnum > countof(ph) || node_read(n, ph, eh.phnum * sizeof *ph, eh.phoff) != (long)(eh.phnum * sizeof *ph))
         return false;
     if (which && eh.type != 3) return false;

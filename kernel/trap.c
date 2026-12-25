@@ -1,6 +1,7 @@
 /* Exceptions and interrupts: the IDT, and the C side of entry.S's isr_common. */
 #include "k.h"
 
+#ifndef __aarch64__
 extern char isr_stubs[], isr_debug[];
 typedef struct [[gnu::packed]] {
     uint16_t off0, sel;
@@ -13,6 +14,7 @@ typedef struct [[gnu::packed]] {
     uint64_t base;
 } Dtr;
 static Gate idt[256]; /* one for all processors */
+#endif
 static struct {
     IrqFn fn;
     void *arg;
@@ -24,6 +26,8 @@ static void halt_ipi(Frame *, void *)
     for (;;) cpu_halt();
 }
 
+void trap_common_init(void) { irq_set(VEC_HALT, halt_ipi, nullptr); }
+#ifndef __aarch64__
 void trap_init(void)
 {
     for (int i = 0; i < 256; i++) {
@@ -34,13 +38,14 @@ void trap_init(void)
     idt[1] = (Gate){(uint16_t)db, 0x08, 4, 0x8e, (uint16_t)(db >> 16), (uint32_t)(db >> 32), 0};
     idt[3].attr = 0xee; /* a program may have its own breakpoints */
     idt[2].ist = 1, idt[8].ist = 2, idt[18].ist = 3; /* cpu.c's stacks */
-    irq_set(VEC_HALT, halt_ipi, nullptr);
+    trap_common_init();
 }
 void trap_load(void)
 {
     Dtr d = {sizeof idt - 1, (uint64_t)idt};
     __asm__ volatile("lidt %0" : : "m"(d));
 }
+#endif
 
 void irq_set(int vec, IrqFn fn, void *arg)
 {
@@ -67,13 +72,14 @@ void irq_free(int vec)
     smp_call(gone_by, nullptr); /* every other has left what it was handling when it answers this */
 }
 
+#ifndef __aarch64__
 static const char *const names[32] = {
     "divide error", "debug", "NMI", "breakpoint", "overflow", "bound range", "invalid opcode", "device not available",
     "double fault", "", "invalid TSS", "segment not present", "stack fault", "general protection", "page fault", "",
     "x87 floating point", "alignment check", "machine check", "SIMD floating point", "virtualization", "control protection",
 };
 
-static void exception(Frame *f)
+void exception(Frame *f)
 {
     panic_enter();
     kprintf("\npanic: %s (vector %lu, error %lx) at %lx on cpu%u", names[f->vec] ? names[f->vec] : "", f->vec, f->err, f->rip,
@@ -97,6 +103,8 @@ static void exception(Frame *f)
     backtrace(f->rbp);
     panic_exit();
 }
+
+#endif
 
 /* An interrupt or a fault that came out of a process ends here, about to go back in: the place where the thread sees
    to what has come up for it meanwhile, a signal or the end of its process. */
