@@ -116,6 +116,7 @@ Screen *screen_new(void);  /* or null */
 void screen_write(Screen *s, const char *t, size_t n); /* as a terminal of the kind `linux` */
 size_t screen_said(Screen *s, char *t, size_t n);      /* its answers, if that asked something */
 bool screen_arrows(const Screen *s);                   /* the arrows are to be sent as an editor asked for */
+void screen_draws(Screen *s, bool on);                /* a program draws on the glass while it is seen: its letters are not painted */
 void screen_show(Screen *s);                           /* this one is seen from now on; null: the console's */
 size_t klog_read(size_t off, char *buf, size_t n); /* the console's output since boot, from off: how much was copied */
 size_t klog_since(uint64_t *pos, char *buf, size_t n); /* ... for a reader that follows it: *pos moves on */

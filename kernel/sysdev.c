@@ -568,7 +568,7 @@ static void sys_small(const char *name, uint64_t rdev)
         device("/devices/platform/gpu/drm/renderD128", "drm", rdev, false, "DEVTYPE=drm_minor\nDEVMODE=0666\n");
         return;
     }
-    const char *sub = major == 1 ? "mem" : major == 4 || major == 5 ? "tty" : "misc";
+    const char *sub = major == 1 ? "mem" : major == 4 || major == 5 ? "tty" : rdev == FB_RDEV ? "graphics" : "misc";
     ksnprintf(path, sizeof path, major == 4 && rdev >= TTYS0 ? "/devices/platform/serial8250/%s/%s" : "/devices/virtual/%s/%s", sub, name);
     Node *d = device(path, sub, rdev, false, "%s", major == 1 && strcmp(name, "kmsg") ? "DEVMODE=0666\n" : !strcmp(name, "tty") || !strcmp(name, "ptmx") ? "DEVMODE=0666\n" : "");
     if (rdev == 0x501) text(d, "active", uart_present() ? fbcon_rows() ? "tty0 ttyS0\n" : "ttyS0\n" : fbcon_rows() ? "tty0\n" : "\n");
@@ -576,5 +576,6 @@ static void sys_small(const char *name, uint64_t rdev)
         Node *n = put(d, "active", S_IFREG | 0444);
         if (n) n->made = SYS_VT, n->size = PAGE;
     }
+    if (rdev == FB_RDEV) text(d, "name", "firmware\n"), text(d, "bits_per_pixel", "32\n"), textf(d, "stride", "%u\n", boot->fb_pitch), textf(d, "virtual_size", "%u,%u\n", boot->fb_width, boot->fb_height);
     if (rdev == TTYS0) textf(d, "type", "4\n");
 }

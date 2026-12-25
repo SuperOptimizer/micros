@@ -803,6 +803,7 @@ static const struct {
     const FileOps *ops;
 } devs[] = {{"null", 0x103, &null_ops},     {"zero", 0x105, &zero_ops}, {"full", 0x107, &full_ops}, {"random", 0x108, &random_ops}, {"urandom", 0x109, &random_ops}, {"kmsg", 0x10b, &kmsg_ops},
             {"tty", 0x500, &tty_ops},       {"console", 0x501, &tty_ops}, {"ptmx", 0x502, &ptm_ops}, {"ttyS0", TTYS0, &tty_ops},  {"vfio/vfio", VFIO_RDEV, &vfio_ops}, {"mapper/control", DM_RDEV, &dm_ops}, {"loop-control", LOOP_RDEV, &loop_ops}, {"net/tun", TUN_RDEV, &tun_ops},
+            {"fb0", FB_RDEV, &fb_ops},
 #ifdef __aarch64__
             {"dri/renderD128", RENDER_RDEV, &render_ops},
 #endif
@@ -2726,12 +2727,13 @@ Node *proc_make(void)
     t->proc = p;
     return n;
 }
-static bool apart(uint64_t rdev) { return rdev == VFIO_RDEV || rdev == DM_RDEV || rdev == TUN_RDEV || rdev == RENDER_RDEV || (rdev == TTYS0 && !uart_present()); } /* it is made by itself, or not there */
+static bool apart(uint64_t rdev) { return rdev == VFIO_RDEV || rdev == DM_RDEV || rdev == TUN_RDEV || rdev == RENDER_RDEV || rdev == FB_RDEV || (rdev == TTYS0 && !uart_present()); } /* it is made by itself, or not there */
 static void dev_each(void (*f)(const char *name, uint64_t rdev))
 {
     for (unsigned i = 0; i < countof(devs); i++)
         if (!apart(devs[i].rdev)) f(devs[i].name, devs[i].rdev);
     if (render_there()) f("dri/renderD128", RENDER_RDEV);
+    if (fb_there()) f("fb0", FB_RDEV);
     char name[8];
     for (int i = 0; fbcon_rows() && i <= TTYS; i++) ksnprintf(name, sizeof name, "tty%d", i), f(name, 0x400 | (uint64_t)i);
 }
@@ -2780,6 +2782,7 @@ void fs_init(void)
     for (unsigned i = 0; i < countof(devs); i++)
         if (!apart(devs[i].rdev)) make(dev, devs[i].name, S_IFCHR | (devs[i].ops == &kmsg_ops ? 0644 : devs[i].ops == &loop_ops ? 0660 : 0666))->rdev = devs[i].rdev;
     make(make(dev, "mapper", S_IFDIR | 0755), "control", S_IFCHR | 0600)->rdev = DM_RDEV, make(make(dev, "net", S_IFDIR | 0755), "tun", S_IFCHR | 0666)->rdev = TUN_RDEV;
+    if (fb_there()) make(dev, "fb0", S_IFCHR | 0660)->rdev = FB_RDEV;
     if (render_there()) make(make(dev, "dri", S_IFDIR | 0755), "renderD128", S_IFCHR | 0666)->rdev = RENDER_RDEV;
     dev_each(screen_node);
     if (blks) parts_find();
