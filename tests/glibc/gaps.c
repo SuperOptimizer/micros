@@ -21,7 +21,8 @@
 #include <unistd.h>
 
 static int failed;
-#define CHECK(x) ((x) ? (void)0 : (void)(printf("gaps: FAILED %s (line %d, errno %d)\n", #x, __LINE__, errno), failed++))
+static volatile int line; /* the last check that began */
+#define CHECK(x) ((line = __LINE__, (x)) ? (void)0 : (void)(printf("gaps: FAILED %s (line %d, errno %d)\n", #x, __LINE__, errno), failed++))
 #define FAILS(x, e) CHECK((errno = 0, (x) == -1 && errno == (e)))
 static const char *dir = "/tmp";
 static char at[256];
@@ -407,6 +408,11 @@ static void swaps(const char *where)
     dir = was;
 }
 
+static void stuck(int sig)
+{
+    (void)sig;
+    printf("gaps: STUCK since the check at line %d\n", line), fflush(stdout), _exit(3);
+}
 int main(int argc, char **argv)
 {
     char line[128] = "";
@@ -415,7 +421,7 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "bars")) return bars();
     if (argc > 1 && argv[1][0] == '/') dir = argv[1];
     if (f) (void)!fgets(line, sizeof line, f), fclose(f);
-    me = (int)getpid(), alarm(60), signal(SIGPIPE, SIG_IGN);
+    me = (int)getpid(), signal(SIGALRM, stuck), alarm(60), signal(SIGPIPE, SIG_IGN);
     cores(strstr(line, "micros") != NULL), leases(), told(), aio(), socks(), busy(), grows(), peak(), holes(dir), little();
     if (!access("/test", W_OK) && getpid() != 1) holes("/test"), marked("/test"), swaps("/test"); /* a volume, where there is one */
     if (!getuid()) rights(), ring(), unnamed(), marked(dir), swaps(dir);
