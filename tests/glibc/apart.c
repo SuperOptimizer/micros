@@ -385,7 +385,7 @@ static void as_other(void)
 static double at(int clock, int raw)
 {
     struct timespec t = {0};
-    if (raw ? (int)syscall(SYS_clock_gettime, clock, &t) : clock_gettime(clock, &t)) return -1;
+    if (raw ? (int)syscall(228 /* clock_gettime */, clock, &t) : clock_gettime(clock, &t)) return -1;
     return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
 }
 static int put_in(const char *file, const char *s)
