@@ -802,7 +802,7 @@ static const struct {
     uint16_t rdev; /* major << 8 | minor, Linux's numbers */
     const FileOps *ops;
 } devs[] = {{"null", 0x103, &null_ops},     {"zero", 0x105, &zero_ops}, {"full", 0x107, &full_ops}, {"random", 0x108, &random_ops}, {"urandom", 0x109, &random_ops}, {"kmsg", 0x10b, &kmsg_ops},
-            {"tty", 0x500, &tty_ops},       {"console", 0x501, &tty_ops}, {"ptmx", 0x502, &ptm_ops}, {"ttyS0", TTYS0, &tty_ops},  {"vfio/vfio", VFIO_RDEV, &vfio_ops}, {"mapper/control", DM_RDEV, &dm_ops}, {"loop-control", LOOP_RDEV, &loop_ops}};
+            {"tty", 0x500, &tty_ops},       {"console", 0x501, &tty_ops}, {"ptmx", 0x502, &ptm_ops}, {"ttyS0", TTYS0, &tty_ops},  {"vfio/vfio", VFIO_RDEV, &vfio_ops}, {"mapper/control", DM_RDEV, &dm_ops}, {"loop-control", LOOP_RDEV, &loop_ops}, {"net/tun", TUN_RDEV, &tun_ops}};
 
 /* mmap with MAP_SHARED: the file's own pages at va, where there is nothing yet, all of them from now on; there is nothing behind its
    end. Only a file in memory has such pages. What fails leaves some, for the caller to take away. */
@@ -2717,7 +2717,7 @@ Node *proc_make(void)
 static void dev_each(void (*f)(const char *name, uint64_t rdev))
 {
     for (unsigned i = 0; i < countof(devs); i++)
-        if (devs[i].rdev != VFIO_RDEV && devs[i].rdev != DM_RDEV && (devs[i].rdev != TTYS0 || uart_present())) f(devs[i].name, devs[i].rdev);
+        if (devs[i].rdev != VFIO_RDEV && devs[i].rdev != DM_RDEV && devs[i].rdev != TUN_RDEV && (devs[i].rdev != TTYS0 || uart_present())) f(devs[i].name, devs[i].rdev);
     char name[8];
     for (int i = 0; fbcon_rows() && i <= TTYS; i++) ksnprintf(name, sizeof name, "tty%d", i), f(name, 0x400 | (uint64_t)i);
 }
@@ -2764,8 +2764,8 @@ void fs_init(void)
     super_only("nsfs", 0555);
     cgroup_init();
     for (unsigned i = 0; i < countof(devs); i++)
-        if (devs[i].rdev != VFIO_RDEV && devs[i].rdev != DM_RDEV && (devs[i].rdev != TTYS0 || uart_present())) make(dev, devs[i].name, S_IFCHR | (devs[i].ops == &kmsg_ops ? 0644 : devs[i].ops == &loop_ops ? 0660 : 0666))->rdev = devs[i].rdev;
-    make(make(dev, "mapper", S_IFDIR | 0755), "control", S_IFCHR | 0600)->rdev = DM_RDEV;
+        if (devs[i].rdev != VFIO_RDEV && devs[i].rdev != DM_RDEV && devs[i].rdev != TUN_RDEV && (devs[i].rdev != TTYS0 || uart_present())) make(dev, devs[i].name, S_IFCHR | (devs[i].ops == &kmsg_ops ? 0644 : devs[i].ops == &loop_ops ? 0660 : 0666))->rdev = devs[i].rdev;
+    make(make(dev, "mapper", S_IFDIR | 0755), "control", S_IFCHR | 0600)->rdev = DM_RDEV, make(make(dev, "net", S_IFDIR | 0755), "tun", S_IFCHR | 0666)->rdev = TUN_RDEV;
     dev_each(screen_node);
     if (blks) parts_find();
     parts_each(disk_node, nullptr);

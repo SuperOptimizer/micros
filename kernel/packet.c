@@ -578,7 +578,7 @@ static long call(File *f, uint64_t nr, const uint64_t a[6])
         memset(&to, 0, sizeof to);
         if (s->kind == FRAMES) {
             to.link = (Link){.family = AF_PACKET, .proto = swap16(s->proto), .card = s->card};
-            if (s->card && net_if(s->card, &i)) to.link.kind = i.loop ? 772 : 1, to.link.halen = 6, memcpy(to.link.mac, i.mac, 6);
+            if (s->card && net_if(s->card, &i)) to.link.kind = net_if_type(&i), to.link.halen = 6, memcpy(to.link.mac, i.mac, 6);
         } else to.inet.ip = ip_any(s->ip) && !ip_any(s->to) ? net_src(s->to) : s->ip;
         return addr_out(s, a[1], a[2], &to, s->kind == ECHO ? s->id : 0);
     case 52: /* getpeername */

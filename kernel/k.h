@@ -365,6 +365,7 @@ uint64_t wall_ns(void); /* since 1970, by the machine's clock; since boot, if th
 extern uint64_t wall_base; /* when the machine started, by that clock */
 void wall_set(uint64_t base);
 void time_tell(uint64_t *page);
+void time_more(uint64_t *page, int64_t mono, int64_t boot), time_less(uint64_t *page); /* another such, for whom those clocks are ahead by so much; and it goes */
 void udelay(uint64_t us);
 extern uint64_t tsc_hz, tsc_boot;
 
@@ -720,6 +721,8 @@ typedef struct Nic {
     struct NetNs *net;   /* the network it is in (nses.c); null: in none any more */
     struct Nic *peer;    /* the other end, of one that is made of nothing (veth.c) */
     const char *made;    /* what that is called; null: a card that one can touch */
+    void (*gone)(struct Nic *n); /* or null: it is no more */
+    bool bare;           /* what goes by it has no head of Ethernet's, though it is given one here: nobody has an address there (tun.c) */
     bool was_up;         /* what has been told of its link */
     _Atomic uint64_t older; /* igmp.c: until then its network's routers ask as they did once */
     int ask_left;        /* ndp.c: how often a router is still to be asked for, and when next */
@@ -777,6 +780,7 @@ bool net_from(int *index, NetIf *i); /* the same, or, if there is none, the next
 void net_stir(void);
 int net_named(const char *name);
 uint32_t net_if_flags(const NetIf *i);
+uint16_t net_if_type(const NetIf *i);
 bool net_addr(int i, NetAddr *a);
 bool net_route(int i, NetRoute *r);
 long net_addr_set(const NetAddr *a, uint32_t how); /* how: netlink's words, CREATE 0x400, EXCL 0x200, REPLACE 0x100. A thread; so are the rest */
@@ -824,10 +828,12 @@ long net_if_away(Nic *n); /* a thread: it is no more, nor is its peer */
 void arp_forget(const Nic *n);
 long veth_new(const char *kind, const char *name, NetNs *there, const char *other, uint32_t mtu); /* veth.c: a card made of nothing, or a pair */
 void veth_free(Nic *n);
+Nic *veth_card(const char *kind); /* one of nobody's, to make something of; null: no memory */
 int net_queue(Nic *to, const Piece *p, int np); /* net.c: a frame for a card, that a thread brings in as an interrupt would */
 int net_knob6(int card /* or K6_ALL, K6_DEFAULT */, int which); /* /proc/sys/net/ipv6 */
 long net_knob6_set(int card, int which, int to);
 void net_ifs_init(void);
+void sys_net(const NetIf *i, bool gone), sys_net_text(const char *card, const char *name, const char *t);
 void sys_net_named(int index, const char *was); /* sysdev.c: a card has another name */
 long net_ioctl(uint64_t cmd, uint64_t arg);
 /* netlink.c: who listens is told */
@@ -1127,7 +1133,7 @@ typedef struct { /* supplementary groups, in order; never changed */
     uint32_t n, id[];
 } Groups;
 /* nses.c: namespaces. Each begins with an Ns */
-enum { NS_MNT, NS_UTS, NS_IPC, NS_USER, NS_PID, NS_NET, NS_CGROUP, NS_KINDS, NS_KIDS = NS_KINDS /* not a kind: the one its children get */ };
+enum { NS_MNT, NS_UTS, NS_IPC, NS_USER, NS_PID, NS_NET, NS_CGROUP, NS_TIME, NS_KINDS, NS_KIDS = NS_KINDS, NS_LATER /* not kinds: the numbers and the time that its children get */ };
 typedef struct Ns {
     atomic_int refs;
     uint8_t kind;
@@ -1172,6 +1178,14 @@ typedef struct {
     NetNs net;
 } NetSpace;
 long ns_fd(Ns *s /* the reference is taken */); /* nses.c: a number for it, in the running process */
+typedef struct TimeNs { /* the clocks that count from boot, except that there they are ahead of it, or behind */
+    Ns ns;
+    int64_t mono, boot; /* by so many ns */
+    atomic_bool used;   /* there is a process in it: they stay as they are */
+    uint64_t root;      /* its clock's page, as programs are to have it (vdso.c); 0: as everybody has it */
+} TimeNs;
+extern TimeNs time0;
+int64_t clock_ahead(uint64_t clock); /* that, for the running thread */
 typedef struct Nses { /* what a thread sees; many have the same */
     atomic_int refs;
     Uts *uts;
@@ -1179,6 +1193,7 @@ typedef struct Nses { /* what a thread sees; many have the same */
     CgNs *cg;
     IpcNs *ipc;
     NetSpace *net;
+    TimeNs *time, *later; /* later: from its next program on, and its children's */
 } Nses;
 extern NetSpace netspace0;
 #define net0 (netspace0.net) /* the machine's own: where its cards are to begin with */
@@ -1452,7 +1467,11 @@ typedef struct {
 } Loaded;
 void vdso_init(void);
 bool stack_grow(Space *s, uint64_t va);
-bool vdso_map(Space *s); /* false: no memory */
+bool vdso_map(Space *s, const TimeNs *t, bool again /* it has one already */); /* false: no memory */
+void vdso_gone(uint64_t root);
+uint64_t vdso_new(int64_t mono, int64_t boot); /* one with that; 0: no memory */
+long nses_ready(Nses *s); /* that nothing is wanting for that */
+long nses_now(Nses **s, Space *space /* that has the clock's page of before; or null */); /* what was for later is so now */
 uint64_t area_below(const Space *s, uint64_t va, uint64_t most, uint32_t *prot); /* where the area starts that is to grow down to va; or 0 */
 bool image_runs(Node *n);
 bool image_load(Space *s, Place at, const char *path, Loaded *l);       /* the program; false: it is none, or there is no memory */

@@ -21,6 +21,7 @@
 #include <sys/syscall.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static int failed;
@@ -380,6 +381,62 @@ static void as_other(void)
     execl("/proc/self/exe", "apart", "self", (char *)0); /* (until then Linux keeps its own /proc/self from it) */
     _exit(8);
 }
+/* The clocks that count from boot, ahead or behind. */
+static double at(int clock, int raw)
+{
+    struct timespec t = {0};
+    if (raw ? (int)syscall(228 /* clock_gettime */, clock, &t) : clock_gettime(clock, &t)) return -1;
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+static int put_in(const char *file, const char *s)
+{
+    const int f = open(file, O_WRONLY), n = f < 0 ? -1 : (int)write(f, s, strlen(s)), e = errno;
+    if (f >= 0) close(f);
+    return errno = e, n == (int)strlen(s) ? 0 : -1;
+}
+static int clocks(void)
+{
+    enum { NEWTIME = 0x80 };
+    char was[64], now[64], later[64], text[256] = "";
+    const double m = at(1, 0), b = at(7, 0), real = at(0, 0);
+    ssize_t n = readlink("/proc/self/ns/time", was, sizeof was);
+    if (n < 0) return 0; /* (a kernel without them) */
+    MUST(!un(getuid() ? 0x10000000 | NEWTIME : NEWTIME));
+    CHECK(readlink("/proc/self/ns/time", now, sizeof now) == n && !memcmp(was, now, (size_t)n));
+    CHECK(readlink("/proc/self/ns/time_for_children", later, sizeof later) == n && memcmp(was, later, (size_t)n));
+    CHECK(put_in("/proc/self/timens_offsets", "nonsense 1 1") == -1 && errno == EINVAL);
+    CHECK(put_in("/proc/self/timens_offsets", "monotonic -99999999 0") == -1 && errno == ERANGE);
+    CHECK(!put_in("/proc/self/timens_offsets", "monotonic 100000 500000000\nboottime 7000000 0\n"));
+    const int f = open("/proc/self/timens_offsets", O_RDONLY);
+    long s[2] = {0}, ns[2] = {1, 1};
+    CHECK(f >= 0 && read(f, text, 255) > 0 && sscanf(text, "monotonic %ld %ld boottime %ld %ld", s, ns, s + 1, ns + 1) == 4 && s[0] == 100000 && ns[0] == 500000000 && s[1] == 7000000 && !ns[1]);
+    close(f);
+    CHECK(at(1, 0) - m < 1000); /* not for him who asked */
+    int st, p = fork();
+    if (!p) {
+        failed = 0;
+        for (int raw = 0; raw < 2; raw++) {
+            CHECK(at(1, raw) - m >= 100000 && at(1, raw) - m < 101000 && at(4, raw) - m > 99000 && at(7, raw) - b >= 7000000 && at(7, raw) - b < 7001000);
+            CHECK(at(0, raw) - real < 1000);
+        }
+        struct timespec t, z = {0};
+        const double before = at(1, 1);
+        clock_gettime(1, &t), t.tv_sec += t.tv_nsec >= 950000000, t.tv_nsec = (t.tv_nsec + 50000000) % 1000000000;
+        CHECK(!syscall(230 /* clock_nanosleep */, 1, 1 /* until then */, &t, NULL) && at(1, 1) - before >= 0.049 && at(1, 1) - before < 30);
+        CHECK(!syscall(230, 1, 1, &z, NULL));
+        double up = 0;
+        FILE *u = fopen("/proc/uptime", "r");
+        CHECK(u && fscanf(u, "%lf", &up) == 1 && up - b >= 6999999 && up - b < 7001000);
+        CHECK(put_in("/proc/self/timens_offsets", "monotonic 5 0") == -1 && errno == EACCES); /* somebody lives by it */
+        const int c = fork();
+        if (!c) _exit(at(1, 0) - m < 100000);
+        CHECK(waitpid(c, &st, 0) == c && !st);
+        _exit(failed);
+    }
+    CHECK(waitpid(p, &st, 0) == p && !st);
+    return failed;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "self") && getuid())
@@ -391,6 +448,7 @@ int main(int argc, char **argv)
     CHECK(child(names) == 0);
     CHECK(child(groups) == 0);
     CHECK(child(threads) == 0);
+    CHECK(child(clocks) == 0);
     CHECK(child(third) == 0);
     whole();
     CHECK(child(map_of_many) == 0);

@@ -548,7 +548,7 @@ static long sys_sleep(uint64_t req, uint64_t rem, bool absolute, uint64_t base)
     uint64_t t[2];
     if (copy_in(t, req, 16)) return -EFAULT;
     if (t[1] >= 1000000000 || t[0] >> 33) return -EINVAL;
-    uint64_t ns = t[0] * 1000000000 + t[1], now = now_ns(), until = absolute ? (ns > base ? ns - base : 0) : call_due(now + ns);
+    uint64_t ns = t[0] * 1000000000 + t[1], now = now_ns(), until = absolute ? ((int64_t)(ns - base) > 0 ? ns - base : 0) : call_due(now + ns);
     if (until <= now || thread_sleep_until(until, ATT_SIG | ATT_KILL) == TIMEDOUT) return 0;
     now = now_ns(); /* a signal: how long was left is told, and the call is not made again if a handler ran */
     if (!absolute) this_thread()->due = until;
@@ -675,7 +675,7 @@ static long sys_sysinfo(uint64_t buf)
         uint16_t procs, pad;
         uint64_t totalhigh, freehigh;
         uint32_t unit;
-    } s = {.uptime = now_ns() / 1000000000, .totalram = pmm_total_bytes(), .freeram = pmm_free_bytes(), .procs = (uint16_t)MIN(proc_pids(this_thread()->proc->pids, nullptr, 0), 65535),   .unit = 1, .totalswap = swap_bytes(false), .freeswap = swap_bytes(true)};
+    } s = {.uptime = (now_ns() + (uint64_t)clock_ahead(7)) / 1000000000, .totalram = pmm_total_bytes(), .freeram = pmm_free_bytes(), .procs = (uint16_t)MIN(proc_pids(this_thread()->proc->pids, nullptr, 0), 65535),   .unit = 1, .totalswap = swap_bytes(false), .freeswap = swap_bytes(true)};
     for (int i = 0; i < 3; i++) s.loads[i] = (uint64_t)load_avg[i] << 5; /* (16 bits after the point) */
     return copy_out(buf, &s, sizeof s);
 }
@@ -940,7 +940,7 @@ static long call(Frame *f) /* the call it was, or -1 if it is not one to be made
     case 140: r = proc_nice(p, (int)a, (int)b, nullptr); break;                /* getpriority */
     case 141: r = proc_nice(p, (int)a, (int)b, &(int){(int)c}); break;         /* setpriority */
     case 186: r = t->nr[p->pids->level]; break;                                               /* gettid */
-    case 56: r = proc_clone(f, &(Clone){.flags = a & 0xffffffff, .stack = b, .ptid = c, .pidfd = c, .ctid = d, .tls = arg[4], .signal = a & 0xff}); break;                     /* clone */
+    case 56: r = proc_clone(f, &(Clone){.flags = a & 0xffffff00, .stack = b, .ptid = c, .pidfd = c, .ctid = d, .tls = arg[4], .signal = a & 0xff}); break;                     /* clone */
     case 57: r = proc_clone(f, &(Clone){.signal = 17}); break;                          /* fork */
     case 58: r = proc_clone(f, &(Clone){.flags = 0x4100, .signal = 17}); break;                     /* vfork */
     case 59: r = proc_exec(f, -100, a, b, c, 0); break;                                 /* execve */
@@ -1000,9 +1000,9 @@ static long call(Frame *f) /* the call it was, or -1 if it is not one to be made
     case 159: r = sys_adjtime(a); break;
     case 305: r = a ? -EINVAL : sys_adjtime(b); break; /* clock_adjtime */
     case 227: r = a ? -EINVAL : sys_settime(b, 1000000000); break; /* clock_settime */
-    case 228: r = (int)a < 0 ? sys_clock(b, (int)a) : a > 11 ? -EINVAL : put_time(b, wall(a) ? wall_ns() : a == 2 || a == 3 ? cpu_ns(t, p, a == 3) : now_ns(), 1); break; /* clock_gettime */
+    case 228: r = (int)a < 0 ? sys_clock(b, (int)a) : a > 11 ? -EINVAL : put_time(b, wall(a) ? wall_ns() : a == 2 || a == 3 ? cpu_ns(t, p, a == 3) : now_ns() + (uint64_t)clock_ahead(a), 1); break; /* clock_gettime */
     case 229: r = (int)a < 0 ? sys_clock(0, (int)a) ? -EINVAL : b ? put_time(b, 1, 1) : 0 : a > 11 ? -EINVAL : b ? put_time(b, 1, 1) : 0; break;         /* clock_getres */
-    case 230: r = a > 11 ? -EINVAL : a == 2 || a == 3 ? -EOPNOTSUPP : sys_sleep(c, d, b & 1, wall(a) ? wall_base : 0); break;            /* clock_nanosleep */
+    case 230: r = a > 11 ? -EINVAL : a == 2 || a == 3 ? -EOPNOTSUPP : sys_sleep(c, d, b & 1, wall(a) ? wall_base : (uint64_t)clock_ahead(a)); break;            /* clock_nanosleep */
     case 322: r = proc_exec(f, (int)a, b, c, d, arg[4]); break;                /* execveat */
     case 273: r = b != 24 ? -EINVAL : (t->robust = a, 0); break;               /* set_robust_list */
     case 274: r = sys_robust((int)a, b, c); break;

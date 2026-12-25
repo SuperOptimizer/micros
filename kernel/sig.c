@@ -481,6 +481,7 @@ typedef struct Alarm {
     uint8_t busy;   /* it counts the time that processors have worked for the process (WORKED), for its program alone (RAN), or for one thread (ALONE), */
     uint64_t until; /* and goes off at that much; `ns` is then when it is looked at next: it cannot be so far before that */
     int whose;      /* ALONE: that thread */
+    uint8_t clock;
     bool file;      /* a timerfd: nobody gets a signal, */
     uint64_t fired; /* and it is read how often it has gone off (alarms) */
     uint32_t came;
@@ -618,7 +619,7 @@ static long timer_create(Proc *p, uint64_t clock, uint64_t uev, uint64_t uid)
     if ((ev.how != NONE && (ev.sig < 1 || ev.sig > 64)) || (ev.how != SIGNAL && ev.how != NONE && ev.how != THREAD && ev.how != THREAD_ID)) return -EINVAL;
     Alarm *a = kzalloc(sizeof *a);
     if (!a) return -EAGAIN;
-    a->p = p, a->busy = clock == 2 ? WORKED : clock == 3 ? ALONE : 0, a->whose = this_thread()->tid, a->sig = ev.how == NONE ? 0 : ev.sig, a->tid = ev.how == THREAD_ID ? pid_real(ev.tid) : 0, a->wall = is_wall(clock);
+    a->p = p, a->busy = clock == 2 ? WORKED : clock == 3 ? ALONE : 0, a->whose = this_thread()->tid, a->sig = ev.how == NONE ? 0 : ev.sig, a->tid = ev.how == THREAD_ID ? pid_real(ev.tid) : 0, a->wall = is_wall(clock), a->clock = (uint8_t)clock;
     uint64_t f = spin_lock(&alarms);
     a->id = p->timers ? p->timers->id + 1 : 0, a->val = uev ? ev.val : (uint64_t)a->id;
     a->more = p->timers, p->timers = a;
@@ -646,9 +647,9 @@ static long timer_call(Proc *p, uint64_t nr, int id, uint64_t flags, uint64_t un
     if (nr == 225) return over;
     if (nr == 226) return kfree(a), 0;
     if (nr == 223) {
-        uint64_t ns = MIN(v[2], 1ull << 32) * 1000000000 + v[3], base = a->wall ? wall_base : 0;
+        uint64_t ns = MIN(v[2], 1ull << 32) * 1000000000 + v[3], base = a->wall ? wall_base : a->busy ? 0 : (uint64_t)clock_ahead(a->clock);
         int n;
-        left = alarm_set(a, !ns ? 0 : flags & 1 ? (ns > base ? MAX(ns - base, 1) : 1) : (a->busy ? worked(a, &n) : now_ns()) + ns, MIN(v[0], 1ull << 32) * 1000000000 + v[1], &every);
+        left = alarm_set(a, !ns ? 0 : flags & 1 ? ((int64_t)(ns - base) > 0 ? ns - base : 1) : (a->busy ? worked(a, &n) : now_ns()) + ns, MIN(v[0], 1ull << 32) * 1000000000 + v[1], &every);
     }
     return uold || nr == 224 ? put_times(uold, every, left) : 0;
 }
@@ -708,7 +709,7 @@ static long tfd_call(Proc *p, uint64_t nr, const uint64_t a[6]) /* timerfd_creat
     if (nr == 283) {
         if ((!is_wall(a[0]) && a[0] != 1 && a[0] != 7 && a[0] != 9) || (a[1] & ~(uint64_t)(O_NONBLOCK | O_CLOEXEC))) return -EINVAL;
         Alarm *t = kzalloc(sizeof *t);
-        if (t) t->file = true, t->wall = is_wall(a[0]);
+        if (t) t->file = true, t->wall = is_wall(a[0]), t->clock = (uint8_t)a[0];
         return fd_make(p, &tfd_ops, t, (uint32_t)a[1]);
     }
     if (nr == 286 && ((a[1] & ~3ull) || copy_in(v, a[2], sizeof v))) return a[1] & ~3ull ? -EINVAL : -EFAULT;
@@ -720,11 +721,11 @@ static long tfd_call(Proc *p, uint64_t nr, const uint64_t a[6]) /* timerfd_creat
     }
     Alarm *t = f->priv;
     if (nr == 286) {
-        uint64_t ns = MIN(v[2], 1ull << 32) * 1000000000 + v[3], base = t->wall ? wall_base : 0, fl = spin_lock(&alarms);
+        uint64_t ns = MIN(v[2], 1ull << 32) * 1000000000 + v[3], base = t->wall ? wall_base : (uint64_t)clock_ahead(t->clock), fl = spin_lock(&alarms);
         t->fired = 0, untell(t);
         if ((a[1] & 3) == 3 && t->wall) t->told = true, t->tell = tellers, tellers = t;
         spin_unlock(&alarms, fl);
-        left = alarm_set(t, !ns ? 0 : a[1] & 1 ? (ns > base ? MAX(ns - base, 1) : 1) : now_ns() + ns, MIN(v[0], 1ull << 32) * 1000000000 + v[1], &every);
+        left = alarm_set(t, !ns ? 0 : a[1] & 1 ? ((int64_t)(ns - base) > 0 ? ns - base : 1) : now_ns() + ns, MIN(v[0], 1ull << 32) * 1000000000 + v[1], &every);
     } else {
         uint64_t fl = spin_lock(&alarms);
         left = alarm_left(t, &every);

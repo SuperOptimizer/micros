@@ -32,6 +32,7 @@ static void say(Nic *n, const uint8_t *mac, Ip src, Ip dst, uint8_t *m, size_t l
 }
 void ndp_ask(Nic *n, Ip src, Ip whose, const uint8_t *mac)
 {
+    if (n->bare) return;
     uint8_t m[32] = {WHO}, to[6] = {0x33, 0x33, 0xff, (uint8_t)(whose >> 16), (uint8_t)(whose >> 8), (uint8_t)whose};
     ip_store(m + 8, ip_bare(whose));
     m[24] = FROM, m[25] = 1, memcpy(m + 26, n->mac, 6);
