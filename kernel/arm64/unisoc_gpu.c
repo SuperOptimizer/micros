@@ -116,9 +116,11 @@ static bool steps(void)
     done = ALL_OF_IT;
     if (!put(WRAP, 0, 1 << 2, 1 << 2)) return false;
     udelay(400);
-    /* Its speed stays the slowest, 26 MHz, number 0, at the first voltage: that is only looked at. */
-    kprintf("gpu: speed %lx, its clock and voltage %lx\n", get(SPEED, 0x794), get(SPEED, 0x154));
-    return !(get(SPEED, 0x794) & 7) && !(get(SPEED, 0x154) & 0x3c7) && volts();
+    /* Its speed stays what it is when the power comes, which is only looked at: number 1, 76.8 MHz, on this chip (0 would be 26 MHz). What a number means is in its entry:
+       which clock, and from bit 6 which voltage; that has to be the first, 0.65 V, which Linux has for up to 384 MHz. */
+    const int64_t speed = get(SPEED, 0x794) & 7, means = get(SPEED, 0x154 + 4 * (uint32_t)speed);
+    kprintf("gpu: speed %lx, its clock and voltage %lx\n", speed, means);
+    return speed <= 1 && means == speed && volts();
 }
 bool gpu_power_on(void)
 {
