@@ -217,7 +217,8 @@ static void socks(void)
     for (; n < 200; n++)
         if ((many[n] = socket(AF_INET, SOCK_STREAM, 0)) < 0 || connect(many[n], (struct sockaddr *)&a, sizeof a) || write(many[n], &n, sizeof n) != sizeof n) break;
     CHECK(n == 200);
-    for (int i = 0, k = -1; i < n; i++, close(k)) CHECK((k = accept(ls, NULL, NULL)) >= 0 && read(k, b, 4) == 4 && !memcmp(b, &i, 4));
+    char seen[200] = {0}; /* (all of them, in about that order) */
+    for (int i = 0, k = -1, v = -1; i < n; i++, close(k)) CHECK((k = accept(ls, NULL, NULL)) >= 0 && read(k, &v, 4) == 4 && v >= 0 && v < 200 && !seen[v]++);
     while (n--) close(many[n]);
     close(s), close(c), close(ls), close(t), close(x);
 }

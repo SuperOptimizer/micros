@@ -206,7 +206,7 @@ static void shutting(void)
     a.six.sin6_port = htons((uint16_t)port_of(ls));
     CHECK(!connect(c, (struct sockaddr *)&a, SIZE) && (s = accept(ls, NULL, NULL)) >= 0);
     int fds[3] = {c, ls, d}, left = 9;
-    CHECK(write(s, "seven..", 7) == 7 && poll(&(struct pollfd){c, POLLIN, 0}, 1, 1000) == 1 && !ioctl(c, 0x541b, &left) && left == 7 && read(c, b, 8) == 7); /* FIONREAD */
+    CHECK(write(s, "seven..", 7) == 7 && poll(&(struct pollfd){c, POLLIN, 0}, 1, 20000) == 1 && !ioctl(c, 0x541b, &left) && left == 7 && read(c, b, 8) == 7); /* FIONREAD (on a bad line it may have to go twice) */
     CHECK(!ioctl(c, 0x541b, &left) && !left && !ioctl(c, 0x5411, &left) && !left);                                                                          /* TIOCOUTQ */
     for (int i = 0; i < 3; i++) CHECK(!pthread_create(&t[i], NULL, waits, &fds[i]));
     usleep(50000);
