@@ -159,6 +159,7 @@ real machine" is how to try, and what it will and will not do to the machine.
   and close-on-exec; pipes, with `splice`, `tee` and `vmsplice` (`kernel/pipe.c`; what goes through them is copied); files without a name until they get one (`O_TMPFILE`), holes and where they are (`fallocate`, `SEEK_HOLE`), leases (`kernel/lease.c`), files by handle on volumes; `/dev/null`, `zero`, `random`, `tty`; poll, select and epoll (level, edge, one-shot, one inside another), eventfd. Mapping a file gives a private copy
   of it, or with `MAP_SHARED` its own pages, to write to as well; `memfd_create` makes a file without a name, which can be sealed. A file on a volume that is mapped shared (`kernel/share.c`) is the disk cache's own
   pages: whoever reads, writes or maps it sees the same at once, and what is written through a mapping goes to the disk like everything else, after some seconds or at `msync` or `fsync`.
+- **squashfs** (`kernel/squash.c`), as snaps and live systems are packed: zlib, xz, LZO, LZ4 and Zstandard (`kernel/unpack.c`), attributes too. `microbuild test :squashtest` has Linux pack a tree in each way, and mounts it, and 200 damaged ones.
 - **Disks made of other disks, or of files.** LVM's volumes (`kernel/dm.c`: Linux's "device mapper", of which there are `linear`, `striped`, `zero` and `error`): Ubuntu's `lvm2` makes, resizes, renames and removes them. Those that are
   there when the machine starts the kernel finds by itself, so that `/` may be on one, as Ubuntu Server's installer has it: `root=/dev/mapper/ubuntu--vg-ubuntu--lv`, or by its label. Not: mirrors, snapshots, thin
   volumes, encryption (LUKS). And files as disks (`/dev/loop*`, `kernel/loop.c`), for `losetup` and `mount -o loop`, with their partitions; what goes there does not go through the cache twice.
@@ -282,7 +283,7 @@ do. The code is about a third larger than clang's; how fast it is has not been m
 though firmware wants one of those: the loader is linked like any other program, and its first bytes are the headers, by hand (`boot/head.S`).
 
 Not there yet: changing the partitions of a disk that has a volume mounted; ext4 with blocks of less than 4 KiB (which `mkfs.ext4` makes on a volume of less than 512 MiB, unless told `-b 4096`);
-`SCHED_DEADLINE`; Landlock; FUSE; squashfs (so no snaps). What is not under a volume's name is gone at reboot.
+`SCHED_DEADLINE`; Landlock; FUSE. What is not under a volume's name is gone at reboot.
 
 ## On a real machine
     microbuild :usb                                         # build/micros.img, 64 MiB
@@ -448,7 +449,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/fs.c          the file tree, descriptors and the file system calls; pipe.c: pipes; initrd.c: the archive it starts as;
                          mount.c: what is mounted where, and for whom; inotify.c: who hears of what happens to files; kmsg.c: what the kernel has said
     kernel/cgroup.c      control groups; tests/glibc/service.c: these, as a service manager uses them; mounts.c: mounts
-    kernel/mfs.c         volumes: the log, free blocks, mounting; ext4.c: Linux's, by the same means; fat.c: FAT; vol.h: what the two share; cache.c: files' contents on them; share.c: these, mapped by programs; swap.c: swap; part.c: disks and partitions, also as files in /dev; dm.c, loop.c: disks made of others, and of files
+    kernel/mfs.c         volumes: the log, free blocks, mounting; ext4.c: Linux's, by the same means; fat.c: FAT; vol.h: what the two share; cache.c: files' contents on them; share.c: these, mapped by programs; swap.c: swap; squash.c, unpack.c: squashfs; part.c: disks and partitions, also as files in /dev; dm.c, loop.c: disks made of others, and of files
     user/gpu.c           which GPU is there; include/vfio.h: how a program opens a device; tests/glibc/vfio.c, tests/vfio.sh: devices to try that on
     user/vol.c           volumes from within, for people; tests/glibc/mount.c: what they are put through
     kernel/locks.c       locks on files

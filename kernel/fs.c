@@ -2139,7 +2139,7 @@ static long sys_statfs(Place at /* n: null, or the references are taken */, uint
     if (v) {
         long free = atomic_load(&v->nfree) - atomic_load(&v->promised), files = free - (long)v->margin;
         uint64_t f = (uint64_t)MAX(free, 0), av = (uint64_t)MAX(files, 0);
-        return copy_out(ubuf, (uint64_t[15]){v->fat ? 0x4d44 : strcmp(v->type, "ext4") ? 0x316c6f76 : 0xef53, PAGE, v->nblocks, f, av, 1 << 30, 1 << 30, v->dev, v->fat ? 6 * NAME_MAX : NAME_MAX /* as Linux says there */, PAGE, how}, 120);
+        return copy_out(ubuf, (uint64_t[15]){v->still ? 0x73717368 : v->fat ? 0x4d44 : strcmp(v->type, "ext4") ? 0x316c6f76 : 0xef53, PAGE, v->nblocks, f, av, 1 << 30, 1 << 30, v->dev, v->fat ? 6 * NAME_MAX : NAME_MAX /* as Linux says there */, PAGE, how}, 120);
     }
     if (magic != 0x01021994) return copy_out(ubuf, (uint64_t[15]){magic, PAGE, [8] = NAME_MAX, PAGE, how}, 120);
     size = size ? size / PAGE : pmm_total_bytes() / PAGE;
@@ -2326,7 +2326,7 @@ static long mount_disk(const char *source, uint64_t usource, Place to, const cha
     place_put(from);
     return err;
 }
-bool mount_volume(const char *type) { return !strcmp(type, "mfs") || !strcmp(type, "ext4") || !strcmp(type, "vfat"); }
+bool mount_volume(const char *type) { return !strcmp(type, "mfs") || !strcmp(type, "ext4") || !strcmp(type, "vfat") || !strcmp(type, "squashfs"); }
 long fs_mount_at(Proc *p, const char *source, Place from, Place to, const char *type, uint32_t flags, const char *opts)
 {
     if (mount_volume(type) && !(flags & 32)) return mount_disk(source, 0, to, type, flags, opts);
