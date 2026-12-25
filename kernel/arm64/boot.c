@@ -140,6 +140,15 @@ static void unisoc(void) /* for unisoc.c */
     if ((n = fdt_find("sprd,qogirn6pro-pwm", -1)) >= 0) fdt_reg(n, 0, &board.pwm, &size);
     if ((n = fdt_find("sprd,qogirn6pro-adi", -1)) >= 0) fdt_reg(n, 0, &board.adi, &size);
     if ((n = fdt_find("sprd,ump9620-wdt", -1)) >= 0) board.chip_dog = fdt_u32(n, "reg", 0);
+    if ((n = fdt_find("sprd,ump96xx-rtc", -1)) >= 0) board.chip_clock = fdt_u32(n, "reg", 0);
+    if ((n = fdt_find("sprd,ump9620-fgu", -1)) >= 0) {
+        board.chip_gauge = fdt_u32(n, "reg", 0), board.gauge_uohm = fdt_u32(n, "sprd,calib-resistance-micro-ohms", 0);
+        board.battery_uah = fdt_u32(fdt_handle(fdt_u32(n, "monitored-battery", 0)), "charge-full-design-microamp-hours", 0);
+    }
+    if ((n = fdt_find("sprd,mali-natt", -1)) >= 0) {
+        fdt_reg(fdt_handle(fdt_u32(n, "gpu_top_state", 0)), 0, &board.power, &size);
+        fdt_reg(fdt_handle(fdt_u32(n, "dcdc_gpu_voltage0", 0)), 0, &board.volts, &size);
+    }
     const int pins = fdt_find("sprd,qogirn6pro-gpio", -1), chip = fdt_find("sprd,ump96xx-eic", -1);
     if (pins >= 0) fdt_reg(pins, 0, &board.pins, &size);
     if (chip >= 0) board.chip_pins = fdt_u32(chip, "reg", 0);

@@ -44,6 +44,7 @@ const void *fdt_prop(int node, const char *name, uint32_t *len)
 }
 uint32_t fdt_u32(int node, const char *name, uint32_t otherwise)
 {
+    if (node < 0) return otherwise;
     uint32_t n;
     const void *p = fdt_prop(node, name, &n);
     return p && n >= 4 ? fdt_be32(p) : otherwise;
@@ -116,6 +117,7 @@ static uint64_t cells(const char *p, uint32_t n)
 }
 bool fdt_reg(int node, uint32_t i, uint64_t *base, uint64_t *size)
 {
+    if (node < 0) return false;
     int bus = parent(node);
     uint32_t na = fdt_u32(bus, "#address-cells", 2), ns = fdt_u32(bus, "#size-cells", 1), n;
     const char *p = fdt_prop(node, "reg", &n);

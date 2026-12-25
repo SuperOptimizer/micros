@@ -1,0 +1,36 @@
+/* A Mali GPU's memory (mali.c): its address spaces, and the objects that are in them. */
+enum { GPU_WRITE = 1, GPU_RUN = 2 };            /* what the GPU may do there, besides reading */
+enum { BO_NOEXEC = 1, BO_HEAP = 2 };            /* as programs say it (panfrost_drm.h): nothing to run is in it; it gets its memory as the GPU asks for it */
+#define GPU_LOW  (32 * MiB)                     /* nothing is below: some of the hardware takes 0 for none */
+#define GPU_HIGH (4096 * MiB - 2 * MiB)         /* nor at the end of 4 GiB, where nothing that is run may end */
+typedef struct {
+    atomic_int refs;
+    uint32_t flags;
+    uint64_t size;
+    uint64_t pages[]; /* where each is; 0: nowhere yet; with BO_BIG: 2 MiB begin there, in one piece */
+} Bo;
+typedef struct Hold { /* an object in a program's hands: a number, and a place in its address space */
+    struct Hold *next; /* by address */
+    uint64_t va;
+    Bo *bo;
+    uint32_t handle;
+} Hold;
+typedef struct { /* one open file's */
+    Mutex lock;
+    uint64_t root; /* its tables */
+    Hold *holds;
+    uint32_t last;
+} GpuFile;
+uint64_t gpu_space_new(void); /* 0: no memory */
+void gpu_space_free(uint64_t root);
+bool gpu_map(uint64_t root, uint64_t va, uint64_t pa, uint64_t len, uint32_t may); /* false: no memory, or something is there; what was mapped of it is for gpu_unmap */
+void gpu_unmap(uint64_t root, uint64_t va, uint64_t len); /* (whoever calls tells the GPU) */
+uint64_t gpu_walk(uint64_t root, uint64_t va, uint32_t *may); /* as the GPU would: where that is, or 0 */
+GpuFile *gpu_file_new(void);
+void gpu_file_free(GpuFile *g);
+long bo_create(GpuFile *g, uint64_t size, uint32_t flags, uint32_t *handle, uint64_t *va);
+long bo_close(GpuFile *g, uint32_t handle);
+Bo *bo_get(GpuFile *g, uint32_t handle, uint64_t *va); /* with a reference, or null */
+void bo_put(Bo *b);
+long bo_grow(GpuFile *g, uint64_t va); /* the GPU has found nothing there: 0, now there is; or it is an error */
+int gpu_test(void); /* how much of that is wrong */

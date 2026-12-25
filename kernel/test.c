@@ -94,6 +94,15 @@ static void test_vm(void)
     kprintf("test: vm ok\n");
 }
 
+#ifdef __aarch64__
+#include "arm64/mali.h"
+static void test_gpu(void)
+{
+    CHECK(!gpu_test());
+    kprintf("test: gpu ok (its tables and objects; no GPU was asked)\n");
+}
+#endif
+
 static void test_time(void)
 {
     uint64_t a = now_ns();
@@ -483,6 +492,9 @@ void run_tests(void)
     test_pmm();
     test_heap();
     test_vm();
+#ifdef __aarch64__
+    test_gpu();
+#endif
     test_time();
     test_sched();
     test_smp();
