@@ -100,28 +100,6 @@ void place_put(Place p)
     if (p.n) node_put(p.n);
     mount_put(p.m);
 }
-void mounts_reap(void)
-{
-    mutex_lock(&reaping);
-    for (;;) {
-        uint64_t f = spin_lock(&dead_lock);
-        Mount *m = dead;
-        if (m) dead = m->next;
-        spin_unlock(&dead_lock, f);
-        if (!m) break;
-        Super *s = m->sb;
-        if (m->root) node_put(m->root);
-        kfree(m);
-        mutex_lock(&tree);
-        bool last = !--s->mounts;
-        mutex_unlock(&tree);
-        if (!last) continue;
-        if (s->vol) vol_close(s->vol), kfree(s->opts), kfree(s);
-        else if (s->gone) kfree(s->opts), kfree(s); /* (vol_unmount sees to the volume) */
-        else super_free(s);
-    }
-    mutex_unlock(&reaping);
-}
 void view_free(View *v) /* (whoever lets go of the last reference may hold anything) */
 {
     uint64_t f = spin_lock(&dead_lock);
@@ -140,15 +118,40 @@ static void forget(View *v)
     mutex_unlock(&tree);
     ns_put(&v->ns.user->ns), kfree(v);
 }
+void mounts_reap(void)
+{
+    mutex_lock(&reaping);
+    for (;;) {
+        uint64_t f = spin_lock(&dead_lock);
+        View *v = forgotten;
+        if (v) forgotten = v->lost;
+        Mount *m = v ? nullptr : dead;
+        if (m) dead = m->next;
+        spin_unlock(&dead_lock, f);
+        if (v) {
+            forget(v);
+            continue;
+        }
+        if (!m) break;
+        Super *s = m->sb;
+        if (m->root) node_put(m->root);
+        kfree(m);
+        mutex_lock(&tree);
+        bool last = !--s->mounts;
+        mutex_unlock(&tree);
+        if (!last) continue;
+        if (s->vol) vol_close(s->vol), kfree(s->opts), kfree(s);
+        else if (s->gone) kfree(s->opts), kfree(s); /* (vol_unmount sees to the volume) */
+        else super_free(s);
+    }
+    mutex_unlock(&reaping);
+}
 static void reaper(void *)
 {
     for (;;) {
         uint64_t f = spin_lock(&dead_lock);
         while (!dead && !forgotten) wq_sleep(&dead_wait, &dead_lock);
-        View *v = forgotten;
-        if (v) forgotten = v->lost;
         spin_unlock(&dead_lock, f);
-        if (v) forget(v);
         mounts_reap();
     }
 }

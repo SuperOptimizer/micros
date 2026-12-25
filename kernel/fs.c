@@ -2026,10 +2026,9 @@ static long sys_attr(Proc *p, uint64_t fd, uint64_t dirfd, uint64_t upath, bool 
     else if (mode) err = TYPE(n) == S_IFLNK ? -EOPNOTSUPP /* a link has none of its own */ : (n->made && !(n->made >= CG_DIR && n->made <= CG_KILL)) || !node_mine(n) ? -EPERM : 0;
     else if (t && !node_mine(n)) err = t[1] != 0x3fffffff || t[3] != 0x3fffffff ? -EPERM : node_may(n, 2);
     const FatOptions *fat = n->vol && n->vol->fat ? &n->vol->says : nullptr;
-    if (fat && mode && !err) { /* there is only "not to be written to", for all alike */
+    if (fat && mode && !err) { /* there is only "not to be written to", for all alike. What cannot be is not done, and that is no error, as on Linux */
         const uint32_t all = 0777 & ~(TYPE(n) == S_IFDIR ? fat->dmask : fat->fmask), is = *mode & all;
-        if ((is & 0555) != (all & 0555) || ((is & 0222) != (all & 0222) && (TYPE(n) == S_IFDIR || is & 0222))) err = fat->quiet ? 0 : -EPERM;
-        else n->mode = (n->mode & S_IFMT) | is;
+        if ((is & 0555) == (all & 0555) && ((is & 0222) == (all & 0222) || (TYPE(n) != S_IFDIR && !(is & 0222)))) n->mode = (n->mode & S_IFMT) | is;
     } else if (fat && own && !err) {
         if ((own[0] != ~0u && own[0] != fat->uid) || (own[1] != ~0u && own[1] != fat->gid)) err = fat->quiet ? 0 : -EPERM;
     } else if (mode && !err) n->mode = (n->mode & S_IFMT) | (*mode & (!(*mode & 02000) || in_group(n->gid) || can_over(n, CAP_FSETID) ? 07777 : 05777)), acl_chmod(n);
@@ -2066,7 +2065,7 @@ static long sys_statfs(Place at /* n: null, or the references are taken */, uint
     if (v) {
         long free = atomic_load(&v->nfree) - atomic_load(&v->promised), files = free - (long)v->margin;
         uint64_t f = (uint64_t)MAX(free, 0), av = (uint64_t)MAX(files, 0);
-        return copy_out(ubuf, (uint64_t[15]){v->fat ? 0x4d44 : strcmp(v->type, "ext4") ? 0x316c6f76 : 0xef53, PAGE, v->nblocks, f, av, 1 << 30, 1 << 30, v->dev, NAME_MAX, PAGE, how}, 120);
+        return copy_out(ubuf, (uint64_t[15]){v->fat ? 0x4d44 : strcmp(v->type, "ext4") ? 0x316c6f76 : 0xef53, PAGE, v->nblocks, f, av, 1 << 30, 1 << 30, v->dev, v->fat ? 6 * NAME_MAX : NAME_MAX /* as Linux says there */, PAGE, how}, 120);
     }
     if (magic != 0x01021994) return copy_out(ubuf, (uint64_t[15]){magic, PAGE, [8] = NAME_MAX, PAGE, how}, 120);
     size = size ? size / PAGE : pmm_total_bytes() / PAGE;

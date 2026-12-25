@@ -335,8 +335,8 @@ long blk_open(File *f)
     Blk *b = part_get(f->node->rdev);
     if (!b) return -ENXIO;
     if ((f->flags & 3) && !part_take(b, false)) {
-        part_put(b);
-        return -EBUSY;
+        mounts_reap(); /* (a volume that the last one to have it has just let go of) */
+        if (!part_take(b, false)) return part_put(b), -EBUSY;
     }
     f->priv = b;
     f->node->size = b->nblocks * b->block_size; /* (mknod did not know) */
