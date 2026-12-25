@@ -58,6 +58,7 @@ struct Node {
     uint8_t seals;           /* against (F_SEAL_) more seals 1, getting shorter 2, longer 4, being written to 8, or from now on 16 (lock) */
     bool overheard;          /* ... or may of the directory that it is in */
     bool unnamed;            /* a pipe or a memory file that never had a name; what that file was to be called is in `link` */
+    struct Room *room;       /* in memory: of whose room its pages take some, or null */
     struct Pipe *pipe;       /* a pipe: what flows through it, while somebody has it open */
     _Atomic(struct Lock *) locks; /* locks.c */
     struct Local *local;     /* a socket with a name: whose it is, while that is open (local.c) */
@@ -170,6 +171,11 @@ void ent_remove(Node *dir, Ent *e);
 char *place_path(Place at, Place root, char *end, long *err); /* (tree) where it is, written so that it ends at `end`, in the PATH_MAX - 1 bytes before it ("" for the root): its start, or null and why */
 
 /* mount.c */
+typedef struct Room { /* a tmpfs's size= */
+    atomic_long used;       /* pages, and one more for the file system itself */
+    _Atomic uint64_t most;  /* or 0: no limit */
+} Room;
+void room_back(Room *r, uint64_t n);
 typedef struct Super { /* a file system */
     int mounts; /* of it (tree) */
     uint16_t dev;
@@ -179,7 +185,8 @@ typedef struct Super { /* a file system */
     Node *root;
     Vol *vol;      /* or null: in memory */
     UserNs *user;  /* or null, for the first: who mounted it */
-    uint64_t size; /* what it was told to hold at most: only said again */
+    uint64_t size; /* what it was told to hold at most, */
+    Room *room;    /* and sees to, or null */
 } Super;
 struct Mount {
     atomic_int refs; /* the view it is in, what is mounted in it, open files, working directories */

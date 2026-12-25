@@ -69,7 +69,7 @@ static void super_free(Super *s)
     mutex_lock(&tree);
     clear(s->root), s->root->nlink = 0;
     mutex_unlock(&tree);
-    node_put(s->root), kfree(s->opts), ns_put(s->user ? &s->user->ns : nullptr), kfree(s);
+    node_put(s->root), room_back(s->room, 1), kfree(s->opts), ns_put(s->user ? &s->user->ns : nullptr), kfree(s);
 }
 
 void super_let(Super *s) /* it is his no more; who has mounted it may have it still */
@@ -545,6 +545,7 @@ static uint32_t option(const char *o, const char *name, uint32_t base, uint32_t 
 }
 static void options(Super *s, const char *o, bool new) /* a file system's in memory */
 {
+    if (new && !strcmp(s->type, "tmpfs")) s->size = pmm_total_bytes() / 2; /* (as on Linux; `size=0` is no limit) */
     char *t = kmalloc(strlen(o) + 1);
     if (t) strlcpy(t, o, strlen(o) + 1), kfree(s->opts), s->opts = t;
     for (; *o; o += *o == ',') {
@@ -563,12 +564,15 @@ static void options(Super *s, const char *o, bool new) /* a file system's in mem
     uint32_t uid = id_in(user_here(), 0, option(t ? t : "", "uid", 10, ~0u)), gid = id_in(user_here(), 1, option(t ? t : "", "gid", 10, ~0u));
     if (new && uid != ~0u) s->root->uid = uid;
     if (new && gid != ~0u) s->root->gid = gid;
+    if (new && !strcmp(s->type, "tmpfs") && (s->root->room = s->room = kzalloc(sizeof *s->room))) atomic_store(&s->room->used, 1);
+    if (s->room) atomic_store(&s->room->most, UP(s->size, PAGE) / PAGE);
 }
 static long remount(Place to, uint32_t flags, const char *opts)
 {
     if (to.n != to.m->root) return -EINVAL;
     Super *s = to.m->sb;
     if (to.m->bound & ~flags) return -EPERM;
+    if (!(flags & MS_BIND) && s->room && opts && !strncmp(opts, "size=", 5) && amount(opts + 5, pmm_total_bytes()) && UP(amount(opts + 5, pmm_total_bytes()), PAGE) / PAGE < (uint64_t)atomic_load(&s->room->used) - 1) return -EINVAL; /* there is more in it */
     if (!(flags & MS_BIND) && !can_in(s->user ? s->user : &user0, CAP_SYS_ADMIN)) return -EPERM;
     if (flags & MS_BIND) return to.m->flags = flags & KEPT, atomic_fetch_add(&to.m->ns->events, 1), 0;
     if (!s->ro && (flags & MS_RDONLY) && s->vol) /* not while somebody may write */
@@ -698,7 +702,7 @@ long mount_do(Proc *p, const char *source, Place from, Place to, const char *typ
         memory |= proc | pts; /* one of its own each time */
         Super *s = memory ? root ? super_new(proc ? "proc" : pts ? "devpts" : *type == 't' ? "tmpfs" : "ramfs", root, *source ? source : type, nullptr) : nullptr : super_of(type);
         if (memory && s && u != &user0) s->user = (UserNs *)ns_ref(&u->ns);
-        if (memory && !proc && !pts && s && opts) options(s, opts, true);
+        if (memory && !proc && !pts && s) options(s, opts ? opts : "", true);
         if (s && !strcmp(s->type, "cgroup2")) part = cgroup_dir(nses()->cg->root);
         if (s && !strcmp(s->type, "cgroup2") && !part) r = -ENOENT; /* (it has been removed) */
         else if (!s) r = proc && !root && !can_in(p->pids->ns.user, CAP_SYS_ADMIN) ? -EPERM : memory ? -ENOMEM : -ENODEV;
@@ -708,7 +712,7 @@ long mount_do(Proc *p, const char *source, Place from, Place to, const char *typ
             if (memory) s->ro = flags & MS_RDONLY;
             Mount *m = mount_new(s, part ? part : s->root, flags & KEPT & ~(memory ? MS_RDONLY : 0u), to.m->ns);
             r = m ? attach(m, to) : -ENOMEM;
-            if (!m && memory) kfree(s->opts), node_put(s->root), ns_put(s->user ? &s->user->ns : nullptr), kfree(s);
+            if (!m && memory) kfree(s->opts), node_put(s->root), room_back(s->room, 1), ns_put(s->user ? &s->user->ns : nullptr), kfree(s);
         }
     }
     mutex_unlock(&tree);

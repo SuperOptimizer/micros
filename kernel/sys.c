@@ -485,6 +485,8 @@ static long madvise(Space *s, uint64_t addr, uint64_t len, uint64_t how)
     len = UP(len, PAGE);
     if (how == DONTFORK || how == DOFORK) return set_forked(s, &s->unforked, addr, addr + len, how == DONTFORK);
     if (how == 16 || how == 17) return set_forked(s, &s->undumped, addr, addr + len, how == 16); /* DONTDUMP, DODUMP */
+    Place f;
+    if (how == WIPEONFORK && area_file(s, addr, &f, &(uint64_t){0}, &(uint64_t){0})) return place_put(f), -EINVAL; /* (only what is a program's own) */
     if (how == WIPEONFORK || how == KEEPONFORK) return set_forked(s, &s->wiped, addr, addr + len, how == WIPEONFORK);
     if (how == POPULATE_READ || how == POPULATE_WRITE) return lock_range(s, addr, len);
     if (how > 25 || (how > 4 && how < 8) || how == 12 || how == 13 /* MERGEABLE and not: nothing looks for equal pages here */) return -EINVAL;
@@ -496,7 +498,6 @@ static long madvise(Space *s, uint64_t addr, uint64_t len, uint64_t how)
         if ((how == DONTNEED && held) || (how == 8 /* FREE: done as DONTNEED, or not at all */ && shared) || (how == 9 /* REMOVE */ && !shared)) return -EINVAL;
     }
     for (uint64_t at = addr, off, end; how == 9 && at < addr + len; at = end) { /* REMOVE: what is there in the file goes */
-        Place f;
         if (!area_file(s, at, &f, &off, &end)) return -EINVAL;
         end = MIN(end, addr + len);
         long r = node_punch(nullptr, f.n, off, off + (end - at));

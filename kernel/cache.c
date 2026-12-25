@@ -942,9 +942,11 @@ long file_fill(Node *n, uint64_t off, uint64_t end, bool over)
 long file_punch(Node *n, uint64_t off, uint64_t end)
 {
     const uint64_t a = blocks(off), b = end >= n->size ? blocks(n->size) : end / PAGE;
-    long r = a > b ? file_fill(n, off, end, true) : off % PAGE ? file_fill(n, off, a * PAGE, true) : 0;
-    if (r || a >= b) return r;
+    if (off >= n->size) return 0;
+    long r = a > b ? file_fill(n, off, MIN(end, n->size), true) : off % PAGE ? file_fill(n, off, MIN(a * PAGE, n->size), true) : 0; /* (it gets no longer) */
+    if (r || a > b) return r;
     if (end < n->size && end % PAGE && (r = file_fill(n, b * PAGE, end, true))) return r;
+    if (a == b) return 0;
     rw_lock(&n->lock, true);
     if (atomic_load(&n->vol->failed)) r = -EIO;
     else {

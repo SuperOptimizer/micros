@@ -123,6 +123,10 @@ static void holes(const char *where) /* FALLOC_FL_PUNCH_HOLE, MADV_REMOVE, FIEMA
         CHECK(m.mapped >= 3 && m.e[0].at == 0 && m.e[m.mapped - 1].at + m.e[m.mapped - 1].len == N * P && m.e[m.mapped - 1].flags & 1 && m.e[0].disk && !(m.e[0].flags & 1));
     else CHECK(errno == EOPNOTSUPP || errno == ENOTTY);
     CHECK(!syscall(285, (long)f, 3L, 0L, 1L << 30) && hole(f, 0, 4) == 0 && pread(f, c, N * P, 0) == N * P && !c[0] && !c[N * P - 1] && !fstat(f, &now) && !now.st_blocks && now.st_size == N * P);
+    CHECK(pwrite(f, b, 3 * P, 0) == 3 * P && !syscall(285, (long)f, 3L, P - 10L, 30L)); /* the end of one block and the beginning of the next */
+    memset(b + P - 10, 0, 30);
+    CHECK(pread(f, c, 3 * P, 0) == 3 * P && !memcmp(b, c, 3 * P));
+    CHECK(!ftruncate(f, 5) && pwrite(f, "short", 5, 0) == 5 && !syscall(285, (long)f, 3L, 2L, 9000L) && pread(f, c, 99, 0) == 5 && !memcmp(c, "sh\0\0", 5));
     CHECK(!close(f) && !unlink(name));
 }
 static void unnamed(void) /* a file without a name, on a file system of its own, gets one */
@@ -137,6 +141,13 @@ static void unnamed(void) /* a file without a name, on a file system of its own,
     CHECK(!linkat(AT_FDCWD, to, d, "named", 0x400) && !faccessat(d, "named", F_OK, 0));
     int w = inotify_init(), e[64] = {0};
     CHECK(inotify_add_watch(w, name, 0xfff) == 1 && !close(f) && !close(d) && read(w, e, sizeof e) >= 16);
+    CHECK(!umount(name) && !mount("none", name, "tmpfs", 0, "size=64k") && (snprintf(to, sizeof to, "%s/f", name), f = open(to, O_RDWR | O_CREAT, 0600)) >= 0); /* and no more than it is to hold */
+    static char b[100000];
+    CHECK(write(f, b, sizeof b) == 65536);
+    FAILS(write(f, b, 1), ENOSPC);
+    CHECK(!ftruncate(f, 4096) && lseek(f, 4096, SEEK_SET) == 4096 && write(f, b, 4096) == 4096);
+    FAILS(mount("none", name, NULL, MS_REMOUNT, "size=4k"), EINVAL);
+    CHECK(!mount("none", name, NULL, MS_REMOUNT, "size=128k") && pwrite(f, b, 100000, 0) == 100000 && !close(f));
     CHECK(!umount(name) && !rmdir(name) && !close(w));
 }
 static void little(void) /* memory by /dev/zero; membarrier has to be asked for */

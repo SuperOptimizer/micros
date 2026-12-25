@@ -44,6 +44,10 @@ Node *node_ref(Node *n)
     atomic_fetch_add(&n->refs, 1);
     return n;
 }
+void room_back(Room *r, uint64_t n)
+{
+    if (r && n && atomic_fetch_sub(&r->used, (long)n) == (long)n) kfree(r); /* (the file system has gone, and this was the last that somebody had of it) */
+}
 void node_put(Node *n)
 {
     if (atomic_fetch_sub(&n->refs, 1) != 1) return;
@@ -56,6 +60,7 @@ void node_put(Node *n)
     else if (n->cg) cgroup_put(n->cg);
     for (uint64_t i = 0; i < n->npages; i++)
         if (n->pages[i]) page_put(n->pages[i]);
+    if (!n->vol) room_back(n->room, n->nmapped);
     kfree(n->pages), kfree(n->link), kfree(n->hash), kfree(n);
 }
 
@@ -158,7 +163,7 @@ static Node *node_in(Node *dir, uint32_t mode /* umask or not is seen to here */
     mode = acl_new(dir, mode, this_thread()->proc->umask, &access, &def);
     Node *n = node_new(mode, dir->vol);
     if (!n) return attr_put(access), attr_put(def), nullptr;
-    n->dev = dir->dev;
+    n->dev = dir->dev, n->room = dir->room;
     if ((access || def) && !acl_give(n, access, def)) return node_put(n), nullptr;
     if ( !(rdev || (dir->mode & 02000))) return n;
     n->rdev = rdev;
@@ -514,7 +519,20 @@ static uint64_t fresh_page(void)
     if (pa) memset(P2V(pa), 0, PAGE);
     return pa;
 }
-static bool own_page(Node *n, uint64_t *at) { return (*at = fresh_page()) && ++n->nmapped; }
+static bool own_page(Node *n, uint64_t *at)
+{
+    Room *r = n->room;
+    const uint64_t most = r ? atomic_load(&r->most) : 0;
+    if (r && (uint64_t)atomic_fetch_add(&r->used, 1) > most && most) return atomic_fetch_sub(&r->used, 1), false;
+    if ((*at = fresh_page())) return ++n->nmapped;
+    if (r) atomic_fetch_sub(&r->used, 1);
+    return false;
+}
+static void lose_page(Node *n, uint64_t *at)
+{
+    page_put(*at), *at = 0, n->nmapped--;
+    room_back(n->room, 1);
+}
 static long own(Node *n) /* the initrd's contents become pages of the file's own */
 {
     if (!n->ro) return 0;
@@ -582,7 +600,7 @@ static long node_truncate(Node *n, uint64_t size)
         err = own(n);
     if (!err) {
         for (uint64_t i = UP(size, PAGE) / PAGE; i < n->npages; i++)
-            if (n->pages[i]) page_put(n->pages[i]), n->pages[i] = 0, n->nmapped--;
+            if (n->pages[i]) lose_page(n, &n->pages[i]);
         if (size % PAGE && size / PAGE < n->npages && n->pages[size / PAGE]) /* what is cut off must not come back if the file grows again */
             memset((char *)P2V(n->pages[size / PAGE]) + size % PAGE, 0, PAGE - size % PAGE);
         n->size = size, n->mtime = wall_ns();
@@ -1769,7 +1787,7 @@ long node_punch(File *, Node *n, uint64_t off, uint64_t end) /* nothing is there
     for (uint64_t at = off, c; !r && at < end && at / PAGE < n->npages; at += c) {
         uint64_t *pg = &n->pages[at / PAGE];
         c = MIN(end - at, PAGE - at % PAGE);
-        if (*pg && c == PAGE && page_alone(*pg)) page_put(*pg), *pg = 0, n->nmapped--;
+        if (*pg && c == PAGE && page_alone(*pg)) lose_page(n, pg);
         else if (*pg) memset((char *)P2V(*pg) + at % PAGE, 0, c); /* (who has it mapped sees that) */
     }
     if (!r) n->mtime = wall_ns();
@@ -2013,6 +2031,7 @@ static long sys_statfs(Place at /* n: null, or the references are taken */, uint
     Vol *v = at.n ? at.n->vol : nullptr;
     uint64_t size, how = 0x20 | (at.m ? (at.m->flags & 15) | (at.m->sb->ro ? 1 : 0) | (at.m->flags & (MOUNT_NOATIME | MOUNT_NODIRATIME)) | (at.m->flags & (MOUNT_NOATIME | MOUNT_STRICTATIME) ? 0 : 0x1000) | (at.m->flags & MOUNT_NOLINKS ? 0x2000 : 0) : 0), left = pmm_free_bytes() / PAGE;
     uint32_t magic = mount_magic(at.m, &size);
+    const uint64_t used = at.m && at.m->sb->room ? (uint64_t)atomic_load(&at.m->sb->room->used) : 0;
     place_put(at);
     if (v) {
         long free = atomic_load(&v->nfree) - atomic_load(&v->promised), files = free - (long)v->margin;
@@ -2021,6 +2040,7 @@ static long sys_statfs(Place at /* n: null, or the references are taken */, uint
     }
     if (magic != 0x01021994) return copy_out(ubuf, (uint64_t[15]){magic, PAGE, [8] = NAME_MAX, PAGE, how}, 120);
     size = size ? size / PAGE : pmm_total_bytes() / PAGE;
+    if (used) left = MIN(left, size - MIN(used - 1, size));
     return copy_out(ubuf, (uint64_t[15]){magic, PAGE, size, MIN(left, size), MIN(left, size), 1 << 20, 1 << 20, 0, NAME_MAX, PAGE, how}, 120);
 }
 
