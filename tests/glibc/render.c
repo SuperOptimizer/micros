@@ -319,6 +319,24 @@ static void wrong(int f) /* jobs that cannot be done: who waits hears of it, and
     CHECK(!ioctl(f, DRM_IOCTL_SYNCOBJ_DESTROY, &(struct drm_syncobj_destroy){.handle = s}));
     gone(f, o);
 }
+static void between(int f) /* objects that come between jobs, each next to the one before: the GPU has read that part of its tables already */
+{
+    enum { N = 100 };
+    Obj o = make(f, 4096, PANFROST_BO_NOEXEC), b[N];
+    int not = 0;
+    for (int i = 0; i < N; i++) {
+        b[i] = make(f, i % 10 == 9 ? 3 << 20 : 4096 * (1 + i % 3), PANFROST_BO_NOEXEC);
+        const uint32_t at = b[i].size / 4 - 16;
+        job(o, 0, b[i].at + 4 * at, 0x1000 + i, 0);
+        CHECK(!submit(f, o.at, (uint32_t[]){o.handle, b[i].handle}, 2, nullptr, 0, 0, 0) && !bo_wait(f, b[i].handle, 5 * SECOND));
+        not += o.p[0] != 1 || (!dry && b[i].p[at] != 0x1000u + (uint32_t)i);
+        if (i % 7 == 6) gone(f, b[i - 3]), b[i - 3].size = 0;
+    }
+    CHECK(!not);
+    for (int i = 0; i < N; i++)
+        if (b[i].size) gone(f, b[i]);
+    gone(f, o);
+}
 static size_t n_of(ssize_t n) { return n > 0 ? (size_t)n : 0; }
 int main(int n, char **a)
 {
@@ -328,7 +346,7 @@ int main(int n, char **a)
     dry = strstr(line, "gpu=dry") != nullptr;
     if (f < 0) return perror("render: /dev/dri/renderD128"), 1;
     if (n > 1 && !strcmp(a[1], "facts")) return facts(f), 0;
-    what_it_is(f), objects(f), jobs(f), waits(f), shared(f), wrong(f);
+    what_it_is(f), objects(f), jobs(f), waits(f), shared(f), wrong(f), between(f);
     pthread_t t[8];
     for (uintptr_t i = 0; i < 8; i++) pthread_create(&t[i], nullptr, apart, (void *)i);
     for (int i = 0; i < 8; i++) pthread_join(t[i], nullptr);

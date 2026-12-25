@@ -107,7 +107,9 @@ static bool fault(GpuFile *g, int n) /* false: what runs there will end */
     R(MMU_CLEAR) = BOTH(n);
     const bool grown = stat == 1u << n && (why & 0xf8) == 0xc0 && !bo_grow(g, where); /* nothing was there, and it is where memory comes when it is asked for */
     mutex_lock(&spaces);
-    bool ok = grown ? space_flush(n, FLUSH_TABLES) : space_set(n, 0);
+    bool ok = grown || space_set(n, 0);
+    for (int k = 0; k < 2 && grown; k++) /* (the other part may know, too, that nothing was there) */
+        if (k == n || shown[k] == g->root) ok &= space_flush(k, FLUSH_TABLES);
     mutex_unlock(&spaces);
     const uint64_t f = spin_lock(&lock);
     if (!ok) broken = true;

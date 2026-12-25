@@ -54,7 +54,7 @@ extern uint32_t gpu_facts[GPU_FACTS]; /* what it is, by the numbers that panfros
 bool gpu_use(void); /* it is on till gpu_unuse; false: there is none, or it does not work */
 void gpu_unuse(void);
 int gpu_run(GpuFile *g, uint64_t at, int part /* 0: pixels, 1: all else */, bool cycles /* are counted */);
-void gpu_forget(uint64_t root, bool all); /* its tables have changed, or are to go */
+void gpu_forget(uint64_t root, bool all); /* its tables have changed (also if there is more than before), or are to go */
 
 /* unisoc_gpu.c */
 bool gpu_power_on(bool fast /* 384 MHz, not what it comes up with */); /* false: it is off */
