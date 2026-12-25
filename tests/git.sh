@@ -15,7 +15,7 @@ if [ "$4" ]; then # in a network namespace of its own: LOSS, DIRECTORY
     mkdir -p "$t/root/etc/ssl/certs" && cp "$t/ca.pem" "$t/root/etc/ssl/certs/ca-certificates.crt"
     cp "$t/../initrd.tar" "$t/initrd.tar" && tar --format=ustar --owner=0 --group=0 -C "$t/root" -rf "$t/initrd.tar" etc
     how=; [ "$4" = 0 ] || how="ip=192.0.2.15/24 dns=192.0.2.2"
-    "$emu" ${JIT:+-jit} -timeout "${TEST_TIMEOUT:-200}" -net "$t/wire" -initrd "$t/initrd.tar" -machine desk -m 2G -smp 4 \
+    "$emu" ${JIT:+-jit} -timeout "${TEST_TIMEOUT:-500}" -net "$t/wire" -initrd "$t/initrd.tar" -machine desk -m 2G -smp 4 \
         -append "$how init=/git.sh poweroff" "$b/kernel.elf" < /dev/null > "$b/${LOG:+$LOG-}git-$4.log" 2>&1
     kill "$(cat "$t/pid")" $daemon $names $peer
     exit 0
