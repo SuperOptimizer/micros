@@ -20,6 +20,7 @@ uint64_t vdso_new(int64_t mono, int64_t boot)
     if (!r) return 0;
     if (uvm_alloc(r, VDSO - PAGE, PAGE, PTE_U | PTE_NX) || uvm_alloc(r, VDSO, PAGE, PTE_U)) return space_free(r), 0;
     memcpy(P2V(uvm_resolve(r, VDSO)), vdso_image, (size_t)(vdso_image_end - vdso_image));
+    code_sync(P2V(uvm_resolve(r, VDSO)), (size_t)(vdso_image_end - vdso_image));
     time_more(P2V(uvm_resolve(r, VDSO - PAGE)), mono, boot);
     return r;
 }

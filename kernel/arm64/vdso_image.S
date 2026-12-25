@@ -66,7 +66,7 @@ s_sigreturn:
     .asciz "__kernel_rt_sigreturn"
 v_strings_end:
 
-    .set DATA, vdso_image - 4096 /* since 1970 to boot, in ns; the counter at boot; ns a tick, with 32 bits after the point */
+    .set DATA, vdso_image - 4096 /* since 1970 to boot, in ns; the counter at boot; ns a tick, with 32 bits after the point; what to add to the time since boot, for clocks 1, 4, 6, and for 7 */
     .balign 16
 v_now:                          /* x9 = ns since boot, x10 = the page; as now_ns in time.c. x11, x12 besides */
     adr x10, DATA
@@ -92,10 +92,13 @@ v_clock_gettime:
     mov x30, x13
     mov w11, #0x821
     tst w8, w11
-    b.eq 1f
     ldr x11, [x10]
-    add x9, x9, x11
-1:  mov x11, #0xca00
+    b.ne 1f
+    tst w8, #0x80
+    ldp x11, x12, [x10, #24]    /* (0, but in a time namespace) */
+    csel x11, x11, x12, eq
+1:  add x9, x9, x11
+    mov x11, #0xca00
     movk x11, #0x3b9a, lsl #16
     udiv x12, x9, x11
     msub x9, x12, x11, x9
