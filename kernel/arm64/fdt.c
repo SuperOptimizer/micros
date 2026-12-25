@@ -70,6 +70,12 @@ static int parent(int node)
     }
     return -1;
 }
+int fdt_handle(uint32_t phandle)
+{
+    for (int o = structs; phandle && o < end; o = next(o))
+        if (at32(o) == BEGIN && fdt_u32(o, "phandle", 0) == phandle) return o;
+    return -1;
+}
 int fdt_find(const char *compatible, int after)
 {
     for (int o = after < 0 ? structs : next(after); o < end; o = next(o)) {

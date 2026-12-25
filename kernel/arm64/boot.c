@@ -132,6 +132,30 @@ static void look(void)
         if (is && reg && !strcmp(is, "cpu") && acpi_ncpu < MAX_CPUS) acpi_apic_ids[acpi_ncpu++] = fdt_be32(reg + len - 4) & 0xffffff;
     }
 }
+static void unisoc(void) /* for unisoc.c */
+{
+    uint64_t size;
+    int n;
+    if ((n = fdt_find("sprd,ums9620-aon-gate", -1)) >= 0 && (n = fdt_handle(fdt_u32(n, "sprd,syscon", 0))) >= 0) fdt_reg(n, 0, &board.gates, &size);
+    if ((n = fdt_find("sprd,qogirn6pro-pwm", -1)) >= 0) fdt_reg(n, 0, &board.pwm, &size);
+    if ((n = fdt_find("sprd,qogirn6pro-adi", -1)) >= 0) fdt_reg(n, 0, &board.adi, &size);
+    if ((n = fdt_find("sprd,ump9620-wdt", -1)) >= 0) board.chip_dog = fdt_u32(n, "reg", 0);
+    const int pins = fdt_find("sprd,qogirn6pro-gpio", -1), chip = fdt_find("sprd,ump96xx-eic", -1);
+    if (pins >= 0) fdt_reg(pins, 0, &board.pins, &size);
+    if (chip >= 0) board.chip_pins = fdt_u32(chip, "reg", 0);
+    static const char *const of[] = {"gpio-keys", "singleadc-joypad"};
+    for (unsigned i = 0; i < countof(of); i++)
+        for (int all = fdt_find(of[i], -1), c = -1; all >= 0 && (c = fdt_child(all, c)) >= 0;) {
+            uint32_t len;
+            const char *g = fdt_prop(c, "gpios", &len), *s = fdt_prop(c, "label", nullptr);
+            if (!g || len < 12 || !s || board.nbuttons == countof(board.button)) continue;
+            const int whose = fdt_handle(fdt_be32(g));
+            if (whose < 0 || (whose != pins && whose != chip) || fdt_be32(g + 4) > (whose == chip ? 15 : 255)) continue;
+            Button *b = &board.button[board.nbuttons++];
+            strlcpy(b->label, strncmp(s, "GPIO ", 5) ? s : s + 5, sizeof b->label);
+            b->pin = (uint8_t)fdt_be32(g + 4), b->chip = whose == chip, b->low = fdt_be32(g + 8) & 1;
+        }
+}
 static uint64_t number(int node, const char *name)
 {
     uint32_t n;
@@ -213,11 +237,11 @@ uint64_t arm_boot(uint64_t dtb, uint64_t at)
     const char *words = fdt_prop(chosen, "bootargs", nullptr);
     const char *android = words;
     while (android && *android && strncmp(android, "androidboot.", 12)) android++;
-    if (android && *android) words = "scale=2 init=/bin/stay restart"; /* that is said to Android, which we are not */
+    if (android && *android) words = "scale=2 turn=90 init=/bin/stay restart"; /* that is said to Android, which we are not */
     if (words) strlcpy(cmdline, words, sizeof cmdline);
     info.initrd = number(chosen, "linux,initrd-start");
     if (info.initrd) info.initrd_size = number(chosen, "linux,initrd-end") - info.initrd;
-    look(), screen_find(), ramlog_find(), memory(dtb);
+    look(), unisoc(), screen_find(), ramlog_find(), memory(dtb);
     if (board.dpu) size_from(fdt_prop(chosen, "bootargs", nullptr));
     if (!info.fb_width) info.fb_width = info.fb_height = 0, info.fb_format = board.dpu ? info.fb_format : FB_NONE;
 

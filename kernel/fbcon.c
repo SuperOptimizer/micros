@@ -67,6 +67,7 @@ static Screen con = {.cells = con_cells, .lines = true};
 static Screen *seen = &con;
 static Spin glass_lock; /* after a terminal's lock, or the console's */
 static uint8_t *fb;
+static bool turned; /* the panel sits a quarter turn to the left: what we draw is turned to the right */
 static uint32_t pitch, scale, cols, rows, colours[16];
 static bool held; /* the pager has the console's screen: what the console says meanwhile is in the log, which the pager shows */
 static bool lost, cursor; /* cursor: it is to be shown */
@@ -119,11 +120,12 @@ static void draw(uint32_t col, uint32_t row, uint32_t cell)
     uint8_t own[8];
     const uint8_t *g = glyph(cell & 0xffff, own);
     uint32_t fg = colours[cell >> FG & 15], bg = colours[cell >> BG & 15];
+    const uint32_t step = turned ? pitch / 4 : 1; /* from a dot to the one right of it */
     for (uint32_t y = 0; y < 8 * scale; y++) {
-        uint32_t *line = (uint32_t *)(fb + (uint64_t)(row * 8 * scale + y) * pitch) + col * 8 * scale;
+        uint32_t *line = turned ? (uint32_t *)(fb + (uint64_t)(col * 8 * scale) * pitch) + boot->fb_width - 1 - (row * 8 * scale + y) : (uint32_t *)(fb + (uint64_t)(row * 8 * scale + y) * pitch) + col * 8 * scale;
         uint8_t bits = g[y / scale];
         if (y >= 7 * scale && (cell & (UNDER | CURSOR))) bits = 0xff;
-        for (uint32_t x = 0; x < 8 * scale; x++) line[x] = bits >> (x / scale) & 1 ? fg : bg;
+        for (uint32_t x = 0; x < 8 * scale; x++) line[x * step] = bits >> (x / scale) & 1 ? fg : bg;
     }
 }
 static void paint(Screen *s) /* what has changed of it, if it is the one to be seen */
@@ -463,8 +465,9 @@ void fbcon_scale(uint32_t s)
     static const uint32_t rgb[16] = {0, 0xc03030, 0x30b030, 0xb08030, 0x4060d8, 0xb040b0, 0x30a8b0, 0xd8d8d8, 0x707070, 0xff6060, 0x60ff60, 0xffff60, 0x80a0ff, 0xff70ff, 0x60ffff, 0xffffff};
     if (boot->fb_format == FB_NONE || !boot->fb_width) return;
     scale = s ? MIN(s, 16) : boot->fb_height >= 2000 ? 3 : boot->fb_height >= 900 ? 2 : 1;
-    cols = MIN(boot->fb_width / (8 * scale), MAX_COLS);
-    rows = MIN(boot->fb_height / (8 * scale), MAX_ROWS);
+    turned = cmdline_get("turn") && !strcmp(cmdline_get("turn"), "90");
+    cols = MIN((turned ? boot->fb_height : boot->fb_width) / (8 * scale), MAX_COLS);
+    rows = MIN((turned ? boot->fb_width : boot->fb_height) / (8 * scale), MAX_ROWS);
     pitch = boot->fb_pitch;
     for (int i = 0; i < 16; i++) colours[i] = boot->fb_format == FB_BGRX ? rgb[i] : (rgb[i] & 0xff00) | rgb[i] >> 16 | (rgb[i] & 0xff) << 16;
     uint8_t *p = (uint8_t *)(FB_BASE + boot->fb_phys % FB_ALIGN);

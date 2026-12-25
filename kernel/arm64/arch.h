@@ -87,10 +87,20 @@ long arm_said(uint64_t nr, const uint64_t a[6], long r);
 /* the system call that was cut short, made again: x0 still has its first argument, as nothing has answered yet */
 static inline void call_again(Frame *f, long) { f->rip -= 4, f->x0_set = true; }
 
-/* the machine, from its device tree (board.c) */
+/* the machine, from its device tree (boot.c) */
+typedef struct {
+    char label[16];
+    uint8_t pin;
+    bool chip; /* the power chip's, not the processor's */
+    bool low;  /* down is 0 */
+} Button;
 typedef struct {
     uint64_t gicd, gicr, gicr_size, uart, rtc, dpu, ramlog;
     uint32_t dpu_was[8]; /* what the boot loader, or a kernel before us, had there */
+    uint64_t gates, pwm, pins, adi; /* unisoc.c */
+    uint32_t chip_pins, chip_dog;   /* in the power chip */
+    int nbuttons;
+    Button button[32];
     uint32_t ramlog_size;
     uint32_t uart_irq, uart_kind;
     bool psci_smc, emulated;
@@ -101,6 +111,7 @@ extern Machine board;
 #define UART_VA 0xfffffd0000000000ull /* where boot.c maps its registers */
 #define DPU_VA    (UART_VA + 0x10000)
 #define RAMLOG_VA (UART_VA + 0x20000)
+void unisoc_init(void), unisoc_start(void); /* the second as a thread */
 void gic_route(uint32_t intid, int vec, uint32_t cpu, bool edge); /* that interrupt comes as vec */
 void gic_unroute(uint32_t intid);
 uint64_t psci(uint64_t fn, uint64_t a, uint64_t b, uint64_t c);

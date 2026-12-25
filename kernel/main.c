@@ -106,7 +106,8 @@ void kmain(BootInfo *bi)
     cpu_init(cpu_alloc(0));
     cmdline_init();
     testing = cmdline_get("test");
-    if (cmdline_get("scale")) fbcon_scale((uint32_t)(cmdline_get("scale")[0] - '0')), kprintf("micros (the lines before this one are in the log)\n");
+    const char *size = cmdline_get("scale");
+    if (size || cmdline_get("turn")) fbcon_scale(size ? (uint32_t)(size[0] - '0') : 0), kprintf("micros (the lines before this one are in the log)\n");
     pmm_init();
     vm_init();
     mem_report();

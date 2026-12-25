@@ -11,6 +11,7 @@ void acpi_init(void)
     kprintf("machine: %s, %d processors\n", board.model, acpi_ncpu);
     if (board.dpu) kprintf("screen: %ux%u at %lx; before us: control %x, layers %x, layer %x of size %x shown %x pitch %x at %x, lines %x\n", boot->fb_width, boot->fb_height, boot->fb_phys, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
     if (board.ramlog) kprintf("log: also at %lx, for after a restart\n", board.ramlog);
+    unisoc_init();
 }
 Sdt *acpi_find(const char *) { return nullptr; }
 Sdt *acpi_nth(int) { return nullptr; }
@@ -107,6 +108,7 @@ void power_init(void)
 {
     const uint64_t v = psci(0x84000000, 0, 0, 0);
     kprintf("power: PSCI %lu.%lu\n", v >> 16 & 0x7fff, v & 0xffff);
+    unisoc_start();
 }
 
 /* ---- the other processors ---- */

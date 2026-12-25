@@ -5,6 +5,7 @@ int fdt_find(const char *compatible, int after /* -1: from the start */);
 int fdt_node(const char *path);
 int fdt_child(int node, int after /* -1: the first */);
 const char *fdt_name(int node);
+int fdt_handle(uint32_t phandle); /* the node that others call that */
 const void *fdt_prop(int node, const char *name, uint32_t *len); /* or null */
 uint32_t fdt_u32(int node, const char *name, uint32_t otherwise);
 bool fdt_reg(int node, uint32_t i, uint64_t *base, uint64_t *size); /* as the processor sees it, through the buses above */
