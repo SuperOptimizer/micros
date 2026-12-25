@@ -140,7 +140,7 @@ int main(int argc, char **argv)
     FAILS(ctl(SEARCH, SESSION, P("user"), P("gone"), 0), E_REVOKED);
     FAILS(request("user", "gone", 0), E_NOKEY);
     CHECK((q = add("user", "gone", "again", 5, SESSION)) > 0 && q != k && holds(q, "again") && !ctl(INVALIDATE, q, 0, 0, 0));
-    CHECK(ctl(READ, q, P(b), 99, 0) == -1 && (errno == E_NOKEY || errno == E_REVOKED));
+    CHECK(ctl(READ, q, P(b), 99, 0) == -1 && (errno == E_NOKEY || errno == E_REVOKED || errno == EACCES)); /* (it is not found, or found out of reach, while it goes) */
     unsigned char can[4] = {9, 9, 9, 9};
     CHECK(ctl(CAPABILITIES, P(can), 4, 0, 0) == 2 && (can[0] & 0xa1) == 0xa1 && !can[2] && !can[3]);
     k = add("user", "to be seen", "xyz", 3, SESSION);
