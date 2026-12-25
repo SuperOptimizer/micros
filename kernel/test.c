@@ -98,11 +98,12 @@ static void test_vm(void)
 #ifdef __aarch64__
 #include "arm64/mali.h"
 #include "arm64/pads.h"
+#include "arm64/heat.h"
 static void test_gpu(void)
 {
     CHECK(!gpu_test());
     CHECK(!gpu_power_test() && !gpu_rests_test());
-    CHECK(!pads_test() && !feed_test());
+    CHECK(!pads_test() && !feed_test() && !heat_test());
     kprintf("test: gpu ok (its tables and objects; no GPU was asked)\n");
 }
 #endif
@@ -146,6 +147,30 @@ static atomic_bool hog_stop;
 static void hog(void *arg)
 {
     while (!atomic_load(&hog_stop)) atomic_fetch_add(&hog_n[(uint64_t)arg], 1);
+}
+
+/* How long a processor really had for us in some time: what is missing between two looks at the clock, it did not. */
+#define BUSY_NS 400000000ul
+static void busy(void *arg)
+{
+    const uint64_t from = now_ns();
+    for (uint64_t last = from, now; last - from < BUSY_NS; last = now)
+        if ((now = now_ns()) - last < 1000000) *(uint64_t *)arg += now - last;
+}
+static uint64_t all_busy(bool *each) /* on all of them; each: none had more than half */
+{
+    static uint64_t had[MAX_CPUS];
+    Thread *t[MAX_CPUS];
+    uint64_t sum = 0;
+    memset(had, 0, sizeof had);
+    for (int i = 0; i < ncpu; i++) t[i] = atomic_load(&cpus[i]->online) ? thread_spawn(busy, &had[i], "busy", i) : nullptr;
+    *each = true;
+    for (int i = 0; i < ncpu; i++) {
+        if (!t[i]) continue;
+        thread_join(t[i]);
+        *each &= had[i] < BUSY_NS / 2, sum += had[i];
+    }
+    return sum;
 }
 
 static Spin pp_lock;
@@ -194,7 +219,16 @@ static void test_sched(void)
     Thread *p0 = thread_spawn(pingpong, (void *)0, "ping", 0), *p1 = thread_spawn(pingpong, (void *)1, "pong", ncpu > 1 ? ncpu - 1 : 0);
     thread_join(p0), thread_join(p1);
     CHECK(pp_rounds == 4000);
-    kprintf("test: sched ok (%d processors, %d threads, hogs %lu/%lu)\n", online, n, atomic_load(&hog_n[0]), atomic_load(&hog_n[1]));
+
+    bool each;
+    cpus_rest(75);
+    const uint64_t resting = all_busy(&each); /* a quarter of the time is left, and less if something else holds us up */
+    CHECK(each && resting);
+    cpus_rest(0);
+    const uint64_t not = all_busy(&each);
+    CHECK(not > resting);
+    kprintf("test: sched ok (%d processors, %d threads, hogs %lu/%lu; %lu%% busy, and %lu%% when they rest for 75)\n", online, n, atomic_load(&hog_n[0]), atomic_load(&hog_n[1]),
+            not * 100 / (BUSY_NS * (uint64_t)online), resting * 100 / (BUSY_NS * (uint64_t)online));
 }
 
 static atomic_uint called;
