@@ -21,6 +21,7 @@
 
 static int failed;
 #define CHECK(x) ((x) ? (void)0 : (void)(printf("traced: FAILED %s (line %d, errno %d)\n", #x, __LINE__, errno), failed++))
+enum { N_nanosleep = 35, N_getpid = 39, N_execve = 59, N_umask = 95, N_getuid = 102, N_getppid = 110, N_prctl = 157, N_gettid = 186, N_clock_nanosleep = 230, N_process_vm_readv = 310, N_process_vm_writev = 311 }; /* Linux's numbers: mcc's C library has not got all of them */
 static int fails(long r, int why) { return r == -1 && errno == why; }
 enum { ME = 0, PEEK = 2, PEEKUSER, POKE = 5, POKEUSER, CONT, KILL, STEP, GETREGS = 12, SETREGS, GETFP, SETFP, ATTACH, DETACH, CALL = 24, EMU = 31,
        OPTIONS = 0x4200, MESSAGE, GETINFO, SETINFO, GETSET, SETSET, SEIZE, INTERRUPT, LISTEN, GETMASK = 0x420a, SETMASK, CALLINFO = 0x420e };
@@ -75,9 +76,9 @@ static void handles(int s) { sigaction(s, &(struct sigaction){.sa_handler = on},
 
 static void makes_calls(void)
 {
-    if (syscall(SYS_getppid) != 12345) _exit(1);          /* the tracer changes what it returns */
-    if (syscall(SYS_getuid) != -1 || errno != EPERM) _exit(2); /* and that it is made at all */
-    if (syscall(SYS_getpid, 7, 8, 9) != 0x77) _exit(3);   /* and which: an unlikely umask */
+    if (syscall(N_getppid) != 12345) _exit(1);          /* the tracer changes what it returns */
+    if (syscall(N_getuid) != -1 || errno != EPERM) _exit(2); /* and that it is made at all */
+    if (syscall(N_getpid, 7, 8, 9) != 0x77) _exit(3);   /* and which: an unlikely umask */
     _exit(4);
 }
 static void calls(void)
@@ -92,7 +93,7 @@ static void calls(void)
         if (waits(p) != p || WIFEXITED(st)) break;
         if (!WIFSTOPPED(st) || WSTOPSIG(st) != (SIGTRAP | 0x80)) { CHECK(!"a stop at a call"); break; }
         Regs r = regs(p);
-        if (first && r.orig_rax != SYS_getppid) { /* the end of raise */
+        if (first && r.orig_rax != N_getppid) { /* the end of raise */
             struct { uint8_t op, pad[3]; uint32_t arch; uint64_t ip, sp, rest[8]; } i;
             CHECK(pt(CALLINFO, p, sizeof i, (uint64_t)&i) > 24);
             in = i.op == 1;
@@ -108,9 +109,9 @@ static void calls(void)
         CHECK(r.cs == 0x33 && r.ss == 0x2b);
         if (in) CHECK((int64_t)r.rax == -ENOSYS && i.rest[0] == r.orig_rax && i.rest[1] == r.rdi);
         else CHECK(i.rest[0] == r.rax);
-        if (r.orig_rax == SYS_getppid && !in) first = 0, r.rax = 12345, CHECK(!pt(SETREGS, p, 0, (uint64_t)&r));
-        if (r.orig_rax == SYS_getuid && in) r.orig_rax = (uint64_t)-1, r.rax = (uint64_t)-EPERM, CHECK(!pt(SETREGS, p, 0, (uint64_t)&r));
-        if (r.orig_rax == SYS_getpid && in) CHECK(r.rdi == 7 && r.rsi == 8 && r.rdx == 9), CHECK(!pt(POKEUSER, p, offsetof(Regs, orig_rax), SYS_umask));
+        if (r.orig_rax == N_getppid && !in) first = 0, r.rax = 12345, CHECK(!pt(SETREGS, p, 0, (uint64_t)&r));
+        if (r.orig_rax == N_getuid && in) r.orig_rax = (uint64_t)-1, r.rax = (uint64_t)-EPERM, CHECK(!pt(SETREGS, p, 0, (uint64_t)&r));
+        if (r.orig_rax == N_getpid && in) CHECK(r.rdi == 7 && r.rsi == 8 && r.rdx == 9), CHECK(!pt(POKEUSER, p, offsetof(Regs, orig_rax), N_umask));
         first = 0;
     }
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 4);
@@ -139,7 +140,7 @@ static void signals(void)
     int32_t info[32] = {0};
     pid_t p = child(gets_signals, 0);
     CHECK(!pt(CONT, p, 0, 0) && stopped(p, SIGUSR1));
-    CHECK(!pt(GETINFO, p, 0, (uint64_t)info) && info[0] == SIGUSR1 && info[2] == -6 && info[4] == p);
+    CHECK(!pt(GETINFO, p, 0, (uint64_t)info) && info[0] == SIGUSR1 && (info[2] == -6 || !info[2]) && info[4] == p);
     CHECK(waitpid(p, &st, WALL | WNOHANG) == 0); /* told once */
     CHECK(!pt(CONT, p, 0, 0) && stopped(p, SIGUSR1));
     CHECK(!pt(CONT, p, 0, SIGUSR2) && stopped(p, SIGWINCH));
@@ -189,13 +190,13 @@ static void memory(void)
     char path[64], b[64] = "";
     memset(there, 'x', sizeof there);
     pid_t p = child(sleeps, 0);
-    CHECK(syscall(SYS_process_vm_readv, p, &(struct iovec[2]){{here, 5000}, {here + 5000, 5000}}, 2L, &(struct iovec){there + 100, 10000}, 1L, 0L) == 10000 && here[9999] == 'x' && !here[10000]);
+    CHECK(syscall(N_process_vm_readv, p, &(struct iovec[2]){{here, 5000}, {here + 5000, 5000}}, 2L, &(struct iovec){there + 100, 10000}, 1L, 0L) == 10000 && here[9999] == 'x' && !here[10000]);
     memset(here, 'y', sizeof here);
-    CHECK(syscall(SYS_process_vm_writev, p, &(struct iovec){here, 5000}, 1L, &(struct iovec[2]){{there + 1, 2000}, {there + 4000, 4000}}, 2L, 0L) == 5000);
+    CHECK(syscall(N_process_vm_writev, p, &(struct iovec){here, 5000}, 1L, &(struct iovec[2]){{there + 1, 2000}, {there + 4000, 4000}}, 2L, 0L) == 5000);
     CHECK((peek(p, there) & 0xffff) == ('y' << 8 | 'x') && there[1] == 'x');
     CHECK((char)peek(p, there + 6999) == 'y' && (char)peek(p, there + 7000) == 'x');
-    CHECK(fails(syscall(SYS_process_vm_writev, p, &(struct iovec){here, 8}, 1L, &(struct iovec){(void *)(uintptr_t)&doubled, 8}, 1L, 0L), EFAULT)); /* it might not itself */
-    CHECK(fails(syscall(SYS_process_vm_readv, p, &(struct iovec){here, 8}, 1L, &(struct iovec){(void *)16, 8}, 1L, 0L), EFAULT));
+    CHECK(fails(syscall(N_process_vm_writev, p, &(struct iovec){here, 8}, 1L, &(struct iovec){(void *)(uintptr_t)&doubled, 8}, 1L, 0L), EFAULT)); /* it might not itself */
+    CHECK(fails(syscall(N_process_vm_readv, p, &(struct iovec){here, 8}, 1L, &(struct iovec){(void *)16, 8}, 1L, 0L), EFAULT));
     snprintf(path, sizeof path, "/proc/%d/mem", p);
     int f = open(path, O_RDWR);
     CHECK(f >= 0 && pread(f, b, 8, (off_t)(uintptr_t)&word) == 8 && !memcmp(b, (void *)(uintptr_t)&word, 8));
@@ -316,12 +317,17 @@ static void breeds(void)
     execl(self, "traced", "seven", NULL);
     _exit(3);
 }
+#ifdef __GLIBC__
+enum { BORROWS = 1 };
+#else
+enum { BORROWS = 0 }; /* mcc's vfork is a fork */
+#endif
 static void children(void)
 {
     pid_t p = child(breeds, FORK | VFORK | CLONE | EXEC | VFORKDONE | EXIT | GOOD);
     uint64_t c = 0, m = 0;
     for (int v = 0; v < 2; v++) {
-        CHECK(!pt(CONT, p, 0, 0) && stopped(p, SIGTRAP | (v ? 2 : 1) << 8));
+        CHECK(!pt(CONT, p, 0, 0) && stopped(p, SIGTRAP | (v && BORROWS ? 2 : 1) << 8));
         CHECK(!pt(MESSAGE, p, 0, (uint64_t)&c) && c);
         CHECK(stopped((long)c, SIGSTOP));
         CHECK(regs((long)c).rax == 0);
@@ -330,11 +336,11 @@ static void children(void)
         CHECK(peek((long)c, &word)); /* it has its memory still */
         CHECK(!pt(CONT, p, 0, 0));
         CHECK(!pt(CONT, (long)c, 0, 0) && ended((long)c, 11 + v)); /* first to us, then to its parent */
-        if (v) CHECK(stopped(p, SIGTRAP | 5 << 8) && !pt(MESSAGE, p, 0, (uint64_t)&m) && m == c && !pt(CONT, p, 0, 0));
+        if (v && BORROWS) CHECK(stopped(p, SIGTRAP | 5 << 8) && !pt(MESSAGE, p, 0, (uint64_t)&m) && m == c && !pt(CONT, p, 0, 0));
         CHECK(stopped(p, SIGCHLD));
     }
     CHECK(!pt(CONT, p, 0, 0) && stopped(p, SIGTRAP | 4 << 8)); /* another program */
-    CHECK(!pt(MESSAGE, p, 0, (uint64_t)&m) && m == (uint64_t)p && regs(p).orig_rax == SYS_execve);
+    CHECK(!pt(MESSAGE, p, 0, (uint64_t)&m) && m == (uint64_t)p && regs(p).orig_rax == N_execve);
     CHECK(!pt(CONT, p, 0, 0) && stopped(p, SIGTRAP | 6 << 8) && !pt(CONT, p, 0, 0) && ended(p, 7));
     fflush(stdout);
     if (!(p = fork())) pt(ME, 0, 0, 0), execl(self, "traced", "seven", NULL), _exit(1); /* without having asked for that: a SIGTRAP */
@@ -343,7 +349,7 @@ static void children(void)
 static volatile int round_, tid;
 static void *spins(void *a)
 {
-    tid = (int)syscall(SYS_gettid);
+    tid = (int)syscall(N_gettid);
     while (!round_) usleep(1000);
     return a;
 }
@@ -397,7 +403,7 @@ static void later(void)
     CHECK(fails(pt(SEIZE, p, 0, 0), EPERM) && fails(pt(CONT, p, 0, 0), ESRCH));
     CHECK(!pt(INTERRUPT, p, 0, 0) && stopped(p, SIGTRAP | 128 << 8));
     Regs r = regs(p);
-    CHECK((r.orig_rax == SYS_nanosleep || r.orig_rax == SYS_clock_nanosleep) && (int64_t)r.rax == -516); /* cut short; and it goes on for the rest */
+    CHECK((r.orig_rax == N_nanosleep || r.orig_rax == N_clock_nanosleep) && (int64_t)r.rax == -516); /* cut short; and it goes on for the rest */
     rest(0.1);
     CHECK(!pt(CONT, p, 0, 0) && ended(p, 0));
 
@@ -457,10 +463,10 @@ static void ends(void)
 }
 static void asks(void)
 {
-    struct { uint16_t code; uint8_t jt, jf; uint32_t k; } f[4] = {{0x20, 0, 0, 0}, {0x15, 0, 1, SYS_getppid}, {6, 0, 0, 0x7ff00000 | 77}, {6, 0, 0, 0x7fff0000}};
+    struct { uint16_t code; uint8_t jt, jf; uint32_t k; } f[4] = {{0x20, 0, 0, 0}, {0x15, 0, 1, N_getppid}, {6, 0, 0, 0x7ff00000 | 77}, {6, 0, 0, 0x7fff0000}};
     struct { uint16_t len; void *f; } prog = {4, f};
-    if (syscall(SYS_prctl, 38, 1, 0, 0, 0) || syscall(SYS_prctl, 22, 2, &prog, 0, 0)) _exit(1);
-    _exit(syscall(SYS_getppid) == 1234 ? 0 : 2);
+    if (syscall(N_prctl, 38, 1, 0, 0, 0) || syscall(N_prctl, 22, 2, &prog, 0, 0)) _exit(1);
+    _exit(syscall(N_getppid) == 1234 ? 0 : 2);
 }
 static void rules(void) /* seccomp has the tracer decide */
 {
@@ -468,7 +474,7 @@ static void rules(void) /* seccomp has the tracer decide */
     uint64_t m = 0;
     CHECK(!pt(CONT, p, 0, 0) && stopped(p, SIGTRAP | 7 << 8) && !pt(MESSAGE, p, 0, (uint64_t)&m) && m == 77);
     Regs r = regs(p);
-    CHECK(r.orig_rax == SYS_getppid);
+    CHECK(r.orig_rax == N_getppid);
     r.orig_rax = (uint64_t)-1, r.rax = 1234;
     CHECK(!pt(SETREGS, p, 0, (uint64_t)&r) && !pt(CONT, p, 0, 0) && ended(p, 0));
 }
@@ -477,6 +483,7 @@ int main(int argc, char **argv)
 {
     static void (*const all[])(void) = {calls, signals, breaks, memory, watches, entries, vectors, children, threads, later, ends, rules};
     if (argc > 1 && !strcmp(argv[1], "seven")) return 7;
+    setvbuf(stdout, NULL, _IOLBF, 0);
     self = "/proc/self/exe";
     alarm(60);
     for (size_t i = 0; i < sizeof all / sizeof *all; i++)

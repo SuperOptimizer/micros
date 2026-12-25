@@ -408,6 +408,7 @@ struct Thread {
     int nr[PID_DEEP];      /* tid, and what it is in the namespaces below, down to its own */
     struct Nses *nses;
     struct NetNs *net; /* the network it is just doing something for, or null (net_enter) */     /* (its own to read; proc->sig) or null: the first ones */
+    uint64_t robust;       /* a list of the locks it holds, in its memory (futex.c); or 0 */
     uint64_t tid_addr;     /* where its end is announced to the others: zeroed, and a futex wake */
     /* signals (proc->sig, but for the three the thread alone touches) */
     SigInfo *sent;                          /* what came with a signal to this thread alone, by its number; null: none has come, or there was no memory */
@@ -1203,7 +1204,7 @@ typedef struct {
 } Clone; /* clone3's */
 long proc_clone(Frame *f, const Clone *a); /* clone(2): fork, vfork, a thread */
 long sys_clone3(Frame *f, uint64_t uargs, uint64_t size);
-long proc_exec(Frame *f, uint64_t path, uint64_t argv, uint64_t envp);
+long proc_exec(Frame *f, int dirfd, uint64_t upath, uint64_t uargv, uint64_t uenvp, uint64_t flags);
 long proc_wait4(Proc *p, long pid, uint64_t status, uint64_t options, uint64_t rusage);
 void proc_times(Proc *p, uint64_t t[4]); /* ns: by the program, by the kernel for it, and both by the children it has waited for */
 long put_rusage(uint64_t to, const uint64_t t[2]); /* as getrusage says it, with nothing else counted */
@@ -1393,6 +1394,7 @@ void cache_left(uint64_t pa); /* cache.c: a page of the cache's is not mapped an
 
 /* futex.c */
 long futex(Thread *t, uint64_t addr, uint64_t op, uint64_t val, uint64_t arg, uint64_t addr2, uint64_t val3);
+void futex_robust(Thread *t); /* the running thread goes, and says so to who waits for a lock it still has */
 void futex_wake(Space *s, uint64_t addr, int n);
 
 void syscall(Frame *f);       /* sys.c; from entry.S */

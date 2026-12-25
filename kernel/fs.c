@@ -1818,25 +1818,39 @@ static long new_owner(Node *n, uint32_t uid, uint32_t gid) /* ~0: as it is */
     return 0;
 }
 /* What only changes a node's attributes: chmod, chown, utimensat. */
-static long sys_attr(Proc *p, uint64_t fd, uint64_t dirfd, uint64_t upath, bool follow, const uint32_t *mode, const uint32_t *own, uint64_t utimes, bool touch)
+static long sys_attr(Proc *p, uint64_t fd, uint64_t dirfd, uint64_t upath, bool follow, const uint32_t *mode, const uint32_t *own, const uint64_t t[4] /* access and modification, or null: they are not to change */)
 {
     long err = 0;
-    uint64_t t[4] = {0, 0x3fffffff, 0, 0x3fffffff}; /* access and modification, each "now" */
     File *f = upath ? nullptr : fd_get(p, fd);
     Place at = upath ? resolve(p, dirfd, upath, follow, nullptr, &err) : f && f->node ? place_ref((Place){f->mount, f->node}) : nowhere;
     Node *n = at.n;
     if (f) file_put(f);
     if (!n) return err ? err : f && !upath ? 0 /* a socket */ : -EBADF;
-    if (touch && utimes && copy_in(t, utimes, sizeof t)) err = -EFAULT;
-    else if ((err = mount_ro(at.m))) {}
+    if ((err = mount_ro(at.m))) {}
     else if (mode) err = TYPE(n) == S_IFLNK ? -EOPNOTSUPP /* a link has none of its own */ : (n->made && !(n->made >= CG_DIR && n->made <= CG_KILL)) || !node_mine(n) ? -EPERM : 0;
-    else if (touch && !node_mine(n)) err = t[1] != 0x3fffffff || t[3] != 0x3fffffff ? -EPERM : node_may(n, 2);
+    else if (t && !node_mine(n)) err = t[1] != 0x3fffffff || t[3] != 0x3fffffff ? -EPERM : node_may(n, 2);
     if (mode && !err) n->mode = (n->mode & S_IFMT) | (*mode & (!(*mode & 02000) || in_group(n->gid) || can_over(n, CAP_FSETID) ? 07777 : 05777)), acl_chmod(n);
     if (own && !err) err = new_owner(n, own[0], own[1]);
-    if (touch && !err && t[3] != 0x3ffffffe /* leave it */) n->mtime = t[3] == 0x3fffffff ? wall_ns() : t[2] * 1000000000 + t[3];
+    if (t && !err && t[3] != 0x3ffffffe /* leave it */) n->mtime = t[3] == 0x3fffffff ? wall_ns() : t[2] * 1000000000 + t[3];
     if (!err) told(n), inotify_did(n, IN_ATTRIB);
     place_put(at);
     return err;
+}
+/* utimensat and those before it: 132 utime (seconds), 235 utimes and 261 futimesat (and microseconds) */
+static long sys_utimes(Proc *p, uint64_t nr, uint64_t dirfd, uint64_t upath, uint64_t utimes, uint64_t flags)
+{
+    uint64_t t[4] = {0, 0x3fffffff, 0, 0x3fffffff}; /* now, if nothing is said */
+    if ((flags & ~(uint64_t)(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) || (!upath && flags)) return -EINVAL;
+    if (utimes && copy_in(t, utimes, nr == 132 ? 16 : 32)) return -EFAULT;
+    if (utimes && nr == 132) t[2] = t[1], t[1] = t[3] = 0;
+    for (int i = 1; utimes && i < 4; i += 2) {
+        if (nr == 280 ? t[i] >= 1000000000 && t[i] != 0x3fffffff && t[i] != 0x3ffffffe : t[i] >= 1000000) return -EINVAL;
+        if (nr != 280) t[i] *= 1000;
+    }
+    if (nr == 280 && t[1] == 0x3ffffffe && t[3] == 0x3ffffffe) return 0;
+    if (upath && (flags & AT_EMPTY_PATH) && is_empty(upath)) upath = 0;
+    if (!upath && (int)dirfd == AT_FDCWD) return -EFAULT;
+    return sys_attr(p, dirfd, dirfd, upath, !(flags & AT_SYMLINK_NOFOLLOW), nullptr, nullptr, t);
 }
 static long sys_statfs(Place at /* n: null, or the references are taken */, uint64_t ubuf)
 {
@@ -2026,6 +2040,29 @@ static long sys_watch(Proc *p, uint64_t fd, uint64_t upath, uint32_t mask) /* in
     return r;
 }
 
+typedef struct {
+    int fd;
+    File *f;
+    bool may;
+} Fetch;
+static void fetch(Proc *q, void *arg) /* q->sig held */
+{
+    Fetch *x = arg;
+    if ((x->may = cred_sees(q))) x->f = fd_get(q, (uint64_t)x->fd);
+}
+static long sys_pidfd_getfd(Proc *p, uint64_t pidfd, int fd, uint64_t flags) /* another's open file */
+{
+    File *f = flags ? nullptr : fd_get(p, pidfd);
+    int pid = f ? pidfd_pid(f) : -1;
+    Fetch x = {.fd = fd, .may = true};
+    if (f) file_put(f);
+    if (flags) return -EINVAL;
+    if (pid < 0) return -EBADF;
+    if (!proc_with(pid, fetch, &x)) return -ESRCH;
+    long r = !x.may ? -EPERM : !x.f ? -EBADF : fd_install(p, x.f, true);
+    if (r < 0 && x.f) file_put(x.f);
+    return r;
+}
 bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
 {
     const uint64_t cwd = (uint64_t)AT_FDCWD;
@@ -2050,8 +2087,8 @@ bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
     case 437: *r = sys_openat2(p, a[0], a[1], a[2], a[3]); break;
     case 452: /* fchmodat2 */
         mode = (uint32_t)a[2];
-        *r = a[3] & ~(uint64_t)(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) ? -EINVAL : (a[3] & AT_EMPTY_PATH) && is_empty(a[1]) ? sys_attr(p, a[0], 0, 0, true, &mode, nullptr, 0, false) :
-             sys_attr(p, 0, a[0], a[1], !(a[3] & AT_SYMLINK_NOFOLLOW), &mode, nullptr, 0, false);
+        *r = a[3] & ~(uint64_t)(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) ? -EINVAL : (a[3] & AT_EMPTY_PATH) && is_empty(a[1]) ? sys_attr(p, a[0], 0, 0, true, &mode, nullptr, nullptr) :
+             sys_attr(p, 0, a[0], a[1], !(a[3] & AT_SYMLINK_NOFOLLOW), &mode, nullptr, nullptr);
         break;
     case 7: *r = sys_poll(p, a[0], a[1], (int)a[2], 0, 0, 0); break;
     case 271: *r = sys_poll(p, a[0], a[1], -1, a[2], a[3], a[4]); break; /* ppoll */
@@ -2114,10 +2151,10 @@ bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
     case 87: *r = sys_unlink(p, cwd, a[0], 0); break;
     case 88: *r = sys_symlink(p, a[0], cwd, a[1]); break;
     case 89: *r = sys_readlink(p, cwd, a[0], a[1], a[2]); break;
-    case 90: mode = (uint32_t)a[1], *r = sys_attr(p, 0, cwd, a[0], true, &mode, nullptr, 0, false); break;        /* chmod */
-    case 91: mode = (uint32_t)a[1], *r = sys_attr(p, a[0], 0, 0, true, &mode, nullptr, 0, false); break;          /* fchmod */
-    case 92: case 94: own[0] = (uint32_t)a[1], own[1] = (uint32_t)a[2], *r = sys_attr(p, 0, cwd, a[0], nr == 92, nullptr, own, 0, false); break; /* chown, lchown */
-    case 93: own[0] = (uint32_t)a[1], own[1] = (uint32_t)a[2], *r = sys_attr(p, a[0], 0, 0, true, nullptr, own, 0, false); break; /* fchown */
+    case 90: mode = (uint32_t)a[1], *r = sys_attr(p, 0, cwd, a[0], true, &mode, nullptr, nullptr); break;        /* chmod */
+    case 91: mode = (uint32_t)a[1], *r = sys_attr(p, a[0], 0, 0, true, &mode, nullptr, nullptr); break;          /* fchmod */
+    case 92: case 94: own[0] = (uint32_t)a[1], own[1] = (uint32_t)a[2], *r = sys_attr(p, 0, cwd, a[0], nr == 92, nullptr, own, nullptr); break; /* chown, lchown */
+    case 93: own[0] = (uint32_t)a[1], own[1] = (uint32_t)a[2], *r = sys_attr(p, a[0], 0, 0, true, nullptr, own, nullptr); break; /* fchown */
     case 73: *r = sys_flock(p, a[0], a[1]); break;
     case 95: *r = p->umask, p->umask = a[0] & 0777; break;
     case 133: *r = sys_mknod(p, cwd, a[0], (uint32_t)a[1], a[2]); break;
@@ -2133,7 +2170,7 @@ bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
     case 259: *r = sys_mknod(p, a[0], a[1], (uint32_t)a[2], a[3]); break;                                      /* mknodat */
     case 260: /* fchownat */
         own[0] = (uint32_t)a[2], own[1] = (uint32_t)a[3];
-        *r = (a[4] & AT_EMPTY_PATH) && is_empty(a[1]) ? sys_attr(p, a[0], 0, 0, true, nullptr, own, 0, false) : sys_attr(p, 0, a[0], a[1], !(a[4] & AT_SYMLINK_NOFOLLOW), nullptr, own, 0, false);
+        *r = (a[4] & AT_EMPTY_PATH) && is_empty(a[1]) ? sys_attr(p, a[0], 0, 0, true, nullptr, own, nullptr) : sys_attr(p, 0, a[0], a[1], !(a[4] & AT_SYMLINK_NOFOLLOW), nullptr, own, nullptr);
         break;
     case 262: *r = sys_stat(p, a[0], a[1], a[2], a[3]); break;                                           /* newfstatat */
     case 263: *r = sys_unlink(p, a[0], a[1], a[2]); break;
@@ -2141,9 +2178,13 @@ bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
     case 265: *r = sys_link(p, a[0], a[1], a[2], a[3], a[4]); break;
     case 266: *r = sys_symlink(p, a[0], a[1], a[2]); break;
     case 267: *r = sys_readlink(p, a[0], a[1], a[2], a[3]); break;
-    case 268: mode = (uint32_t)a[2], *r = sys_attr(p, 0, a[0], a[1], true, &mode, nullptr, 0, false); break;      /* fchmodat */
+    case 268: mode = (uint32_t)a[2], *r = sys_attr(p, 0, a[0], a[1], true, &mode, nullptr, nullptr); break;      /* fchmodat */
     case 269: case 439: *r = sys_access(p, a[0], a[1], a[2], nr == 439 ? a[3] : 0); break;                                     /* faccessat, faccessat2 */
-    case 280: *r = sys_attr(p, a[0], a[0], a[1], !(a[3] & AT_SYMLINK_NOFOLLOW), nullptr, nullptr, a[2], true); break; /* utimensat */
+    case 280: *r = sys_utimes(p, nr, a[0], a[1], a[2], a[3]); break;
+    case 132: case 235: *r = sys_utimes(p, nr, cwd, a[0], a[1], 0); break;
+    case 261: *r = sys_utimes(p, nr, a[0], a[1], a[2], 0); break;
+    case 187: *r = sys_hint(p, nr, a[0], 0), *r = *r == -ESPIPE ? -EINVAL : *r; break; /* readahead */
+    case 438: *r = sys_pidfd_getfd(p, a[0], (int)a[1], a[2]); break;
     case 292: *r = sys_dup(p, a[0], a[1], a[2], true); break;
     case 293: *r = sys_pipe(p, a[0], a[1]); break;
     case 316: *r = sys_rename(p, a[0], a[1], a[2], a[3], a[4]); break;

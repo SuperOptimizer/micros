@@ -266,6 +266,7 @@ void thread_die(int status)
     Thread *t = me();
     Proc *p = t->proc;
     if (t->traced) trace_exit(status);
+    if (t->robust) futex_robust(t);
     if (t->tid_addr) { /* pthread_join waits for this */
         uint32_t zero = 0;
         if (!copy_out(t->tid_addr, &zero, 4)) futex_wake(p->space, t->tid_addr, 1);
@@ -1427,7 +1428,22 @@ static long args_in(Args *a, uint64_t uvec, int *count) /* a vector of strings i
     }
     return 0;
 }
-long proc_exec(Frame *f, uint64_t upath, uint64_t uargv, uint64_t uenvp)
+/* execveat's: what the file is called that is meant, from here. */
+static long exec_name(char *path /* PATH_MAX */, int dirfd, uint64_t flags)
+{
+    enum { CWD = -100, NOFOLLOW = 0x100, EMPTY = 0x1000 };
+    char at[24];
+    if (!*path && !(flags & EMPTY)) return -ENOENT;
+    if (flags & ~(uint64_t)(NOFOLLOW | EMPTY)) return -EINVAL;
+    if (*path == '/' || (dirfd == CWD && *path)) return 0;
+    File *f = fd_get(cur(), (uint64_t)dirfd);
+    if (!f) return -EBADF;
+    file_put(f);
+    size_t n = (size_t)ksnprintf(at, sizeof at, "/proc/self/fd/%d%s", dirfd, *path ? "/" : ""), l = strlen(path) + 1;
+    if (n + l > PATH_MAX) return -ENAMETOOLONG;
+    return memmove(path + n, path, l), memcpy(path, at, n), 0;
+}
+long proc_exec(Frame *f, int dirfd, uint64_t upath, uint64_t uargv, uint64_t uenvp, uint64_t flags)
 {
     Thread *t = me();
     Proc *p = t->proc;
@@ -1437,6 +1453,7 @@ long proc_exec(Frame *f, uint64_t upath, uint64_t uargv, uint64_t uenvp)
     Frame start;
     Cred cred = p->cred;
     long r = path && a.buf ? copy_str(path, upath, PATH_MAX) : -ENOMEM;
+    if (r >= 0) r = exec_name(path, dirfd, flags);
     if (r >= 0) r = args_in(&a, uargv, &a.argc);
     if (!r) r = args_in(&a, uenvp, &a.envc);
     uint64_t fl = spin_lock(&p->sig);
@@ -1458,6 +1475,7 @@ long proc_exec(Frame *f, uint64_t upath, uint64_t uargv, uint64_t uenvp)
         thread_die(0);
     }
     alarm_cancel(p, false);
+    if (t->robust) futex_robust(t);
     char *was = p->exe;
     fl = spin_lock(&p->sig); /* (others look: proc_part) */
     p->execing--;

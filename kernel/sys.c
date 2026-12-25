@@ -560,6 +560,45 @@ static long sys_sysinfo(uint64_t buf)
     } s = {.uptime = now_ns() / 1000000000, .totalram = pmm_total_bytes(), .freeram = pmm_free_bytes(), .procs = (uint16_t)MIN(proc_pids(this_thread()->proc->pids, nullptr, 0), 65535), .unit = 1};
     return copy_out(buf, &s, sizeof s);
 }
+static long sys_robust(int tid, uint64_t uhead, uint64_t ulen)
+{
+    uint64_t v = this_thread()->robust, n = 24;
+    if (tid) {
+        Proc *q;
+        uint64_t f = spin_lock(&procs);
+        Thread *t = thread_of(tid, &q);
+        long r = !t ? -ESRCH : !cred_sees(q) ? -EPERM : 0;
+        if (t) v = t->robust;
+        spin_unlock(&procs, f);
+        if (r) return r;
+    }
+    return copy_out(ulen, &n, 8) || copy_out(uhead, &v, 8) ? -EFAULT : 0;
+}
+static long sys_schedattr(Proc *p, bool set, int tid, uint64_t uattr, uint64_t a, uint64_t b) /* set: a: flags; get: a: size, b: flags */
+{
+    struct {
+        uint32_t size, policy;
+        uint64_t flags;
+        int32_t nice;
+        uint32_t prio;
+        uint64_t times[3];
+    } v = {.size = 48};
+    if (!uattr || tid < 0 || (set ? a : b)) return -EINVAL;
+    if (set) {
+        if (copy_in(&v.size, uattr, 4)) return -EFAULT;
+        if (!v.size) v.size = 48;
+        if (v.size < 48) return copy_out(uattr, &(uint32_t){48}, 4) ? -EFAULT : -E2BIG;
+        if (copy_in(&v, uattr, sizeof v)) return -EFAULT;
+        if (v.policy > 6 || v.policy == 4) return -EINVAL;
+        if (v.policy != 0 && v.policy != 3 && v.policy != 5) return -EPERM; /* there is one way of taking turns */
+        return proc_nice(p, 0, tid, &(int){v.nice});
+    }
+    if (a < 48 || a > PAGE) return -EINVAL;
+    long r = proc_nice(p, 0, tid, nullptr);
+    if (r < 0) return r;
+    v.nice = (int32_t)(20 - r);
+    return copy_out(uattr, &v, sizeof v);
+}
 static long sys_affinity(int tid, uint64_t len, uint64_t umask, bool set)
 {
     uint64_t mask[MAX_CPUS / 64] = {0}, all = UP((uint64_t)ncpu, 64) / 8;
@@ -645,7 +684,7 @@ static void numbers_in(uint64_t nr, uint64_t a[6])
     case 234: case 297: case 312: /* tgkill, rt_tgsigqueueinfo, kcmp: both */
         SET(1, pid_real(m));
         [[fallthrough]];
-    case 121: case 124: case 129: case 142: case 143: case 144: case 145: case 148: case 200: case 203: case 204: case 302: case 310: case 311: case 434: SET(0, pid_real(n));
+    case 121: case 124: case 129: case 142: case 143: case 144: case 145: case 148: case 200: case 203: case 204: case 274: case 314: case 315: case 302: case 310: case 311: case 434: SET(0, pid_real(n));
     }
     #undef SET
 }
@@ -698,7 +737,7 @@ static long call(Frame *f) /* the call it was, or -1 if it is not one to be made
     case 56: r = proc_clone(f, &(Clone){.flags = a & 0xffffffff, .stack = b, .ptid = c, .pidfd = c, .ctid = d, .tls = arg[4], .signal = a & 0xff}); break;                     /* clone */
     case 57: r = proc_clone(f, &(Clone){.signal = 17}); break;                          /* fork */
     case 58: r = proc_clone(f, &(Clone){.flags = 0x4100, .signal = 17}); break;                     /* vfork */
-    case 59: r = proc_exec(f, a, b, c); break;                                 /* execve */
+    case 59: r = proc_exec(f, -100, a, b, c, 0); break;                                 /* execve */
     case 60: thread_die((int)(a & 0xff) << 8);                                 /* exit: this thread */
     case 231: proc_exit((int)(a & 0xff) << 8);                                 /* exit_group: all of them */
     case 61: r = proc_wait4(p, (int)a, b, c, d); break;                        /* wait4 */
@@ -759,7 +798,10 @@ static long call(Frame *f) /* the call it was, or -1 if it is not one to be made
     case 228: r = a > 11 ? -EINVAL : put_time(b, wall(a) ? wall_ns() : a == 2 || a == 3 ? cpu_ns(t, p, a == 3) : now_ns(), 1); break; /* clock_gettime */
     case 229: r = a > 11 ? -EINVAL : b ? put_time(b, 1, 1) : 0; break;         /* clock_getres */
     case 230: r = a > 11 ? -EINVAL : sys_sleep(c, d, b & 1, wall(a) ? wall_base : 0); break;            /* clock_nanosleep */
-    case 273: r = 0; break;                                                    /* set_robust_list */
+    case 322: r = proc_exec(f, (int)a, b, c, d, arg[4]); break;                /* execveat */
+    case 273: r = b != 24 ? -EINVAL : (t->robust = a, 0); break;               /* set_robust_list */
+    case 274: r = sys_robust((int)a, b, c); break;
+    case 314: case 315: r = sys_schedattr(p, nr == 314, (int)a, b, c, d); break;
     case 302: r = a && a != (uint64_t)p->pid ? -ESRCH : sys_rlimit(p, b, c, d); break; /* prlimit64 */
     case 309:                                                                  /* getcpu: where this thread runs, and stays */
         r = (a && copy_out(a, &this_cpu()->id, 4)) || (b && copy_out(b, zero, 4)) ? -EFAULT : 0;

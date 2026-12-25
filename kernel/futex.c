@@ -65,6 +65,36 @@ void futex_wake(Space *s, uint64_t addr, int n)
     wake(k, n, ~0u, 0, k);
     spin_unlock(&lock, f);
 }
+/* set_robust_list: a ring of the locks held, each that far from its place in the ring, and one that is just being taken or given back. */
+static void left(Thread *t, uint64_t at)
+{
+    enum : uint32_t { WAITERS = 1u << 31, DIED = 1u << 30, WHO = DIED - 1 };
+    Space *s = t->proc->space;
+    if ((at & 3) || !ureach(at, 4)) return;
+    mutex_lock(&s->lock); /* the page stays */
+    uint64_t pa = uvm_resolve(s->root, at);
+    _Atomic uint32_t *w = pa ? P2V(pa) : nullptr;
+    uint32_t v = w ? atomic_load(w) : 0;
+    const uint32_t me = (uint32_t)t->nr[t->proc->pids->level];
+    while (w && (v & WHO) == me && !atomic_compare_exchange_weak(w, &v, (v & WAITERS) | DIED)) {}
+    mutex_unlock(&s->lock);
+    if (w && (v & WHO) == me && (v & WAITERS)) futex_wake(s, at, 1);
+}
+void futex_robust(Thread *t)
+{
+    uint64_t head[3], at, next, pending;
+    const uint64_t ring = t->robust;
+    t->robust = 0;
+    if (copy_in(head, ring, sizeof head)) return;
+    pending = head[2] & ~1ull;
+    at = head[0] & ~1ull;
+    for (int i = 0; i < 2048 && at != ring; i++, at = next & ~1ull) {
+        bool more = !copy_in(&next, at, 8);
+        if (at != pending) left(t, at + head[1]);
+        if (!more) break;
+    }
+    if (pending) left(t, pending + head[1]);
+}
 long futex(Thread *t, uint64_t addr, uint64_t op, uint64_t val, uint64_t arg, uint64_t addr2, uint64_t val3)
 {
     enum { WAIT = 0, WAKE = 1, REQUEUE = 3, CMP_REQUEUE = 4, WAIT_BITSET = 9, WAKE_BITSET = 10 };
