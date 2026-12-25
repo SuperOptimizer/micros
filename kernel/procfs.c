@@ -162,7 +162,7 @@ static void meminfo(Text *x)
 {
     uint64_t total = pmm_total_bytes() / KiB, left = pmm_free_bytes() / KiB, cache = cache_bytes() / KiB; /* the cache keeps what it has: it is not available */
     say(x, "MemTotal:       %8lu kB\nMemFree:        %8lu kB\nMemAvailable:   %8lu kB\nBuffers:        %8u kB\nCached:         %8lu kB\nSwapCached:     %8u kB\n", total, left, left, 0, cache, 0);
-    say(x, "SwapTotal:      %8u kB\nSwapFree:       %8u kB\nShmem:          %8u kB\nSReclaimable:   %8u kB\n", 0, 0, 0, 0);
+    say(x, "SwapTotal:      %8lu kB\nSwapFree:       %8lu kB\nShmem:          %8u kB\nSReclaimable:   %8u kB\n", swap_bytes(false) / KiB, swap_bytes(true) / KiB, 0, 0);
 }
 
 /* ---- a process ---- */
@@ -197,7 +197,7 @@ static void map_line(Text *x, uint64_t start, uint64_t end, unsigned prot, bool 
 }
 static void map_more(Text *x, Space *s, uint64_t start, uint64_t end, unsigned prot, bool shared) /* smaps: how much of it there is */
 {
-    uint64_t there = 0, own = 0, locked = 0;
+    uint64_t there = 0, own = 0, locked = 0, away = 0;
     mutex_lock(&s->lock);
     for (uint64_t va = start; (va = uvm_next(s->root, va, end, true)) < end;) {
         UvmRun r = uvm_run(s->root, va);
@@ -205,7 +205,7 @@ static void map_more(Text *x, Space *s, uint64_t start, uint64_t end, unsigned p
         uint64_t n = r.end <= end && va >= start ? r.there : 0;
         if (r.end > end)
             for (uint64_t at = va; at < to; at += PAGE) n += uvm_resolve(s->root, at) != 0;
-        there += n, va = to;
+        there += n, away += r.end <= end ? r.away : 0, va = to;
         if (!(r.flags & (PTE_SHARED | PTE_COMMON | PTE_FILE))) own += n;
     }
     for (const Vma *v = s->locked; v; v = v->next)
@@ -214,7 +214,7 @@ static void map_more(Text *x, Space *s, uint64_t start, uint64_t end, unsigned p
     const uint64_t k = PAGE / KiB, size = (end - start) / KiB;
     say(x, "Size:           %8lu kB\nKernelPageSize: %8lu kB\nMMUPageSize:    %8lu kB\nRss:            %8lu kB\nPss:            %8lu kB\n", size, k, k, there * k, there * k);
     say(x, "Shared_Clean:   %8lu kB\nShared_Dirty:   %8u kB\nPrivate_Clean:  %8u kB\nPrivate_Dirty:  %8lu kB\nReferenced:     %8lu kB\nAnonymous:      %8lu kB\n", (there - own) * k, 0, 0, own * k, there * k, own * k);
-    say(x, "Swap:           %8u kB\nLocked:         %8lu kB\nVmFlags:%s%s%s%s%s\n", 0, MIN(locked / KiB, there * k), prot & 1 ? " rd" : "", prot & 2 ? " wr" : "", prot & 4 ? " ex" : "", shared ? " sh" : "", locked ? " lo" : "");
+    say(x, "Swap:           %8lu kB\nLocked:         %8lu kB\nVmFlags:%s%s%s%s%s\n", away * k, MIN(locked / KiB, there * k), prot & 1 ? " rd" : "", prot & 2 ? " wr" : "", prot & 4 ? " ex" : "", shared ? " sh" : "", locked ? " lo" : "");
 }
 static void map_own(Text *x, Space *s, uint64_t heap /* 0: it was told */, uint64_t top, uint64_t stack /* its page's flags */, bool more) /* the heap, if nothing is above it, and the stack */
 {
@@ -247,16 +247,16 @@ static void maps(Text *x, int pid, bool more)
     if (v) areas_seen(v, n);
     space_put(s);
 }
-static uint64_t count(int pid, uint64_t *there) /* the pages it has mapped, and those that are there */
+static uint64_t count(int pid, uint64_t *there, uint64_t *away) /* the pages it has mapped, those that are there, and those in swap */
 {
     Space *s = proc_part(pid, PART_SPACE);
     uint64_t all = 0;
-    *there = 0;
+    *there = *away = 0;
     if (!s) return 0;
     mutex_lock(&s->lock);
     for (uint64_t va = 0; (va = uvm_next(s->root, va, USER_END, true)) < USER_END;) {
         UvmRun r = uvm_run(s->root, va);
-        all += (r.end - va) / PAGE, *there += r.there, va = r.end;
+        all += (r.end - va) / PAGE, *there += r.there, *away += r.away, va = r.end;
     }
     mutex_unlock(&s->lock);
     space_put(s);
@@ -264,7 +264,7 @@ static uint64_t count(int pid, uint64_t *there) /* the pages it has mapped, and 
 }
 static void pid_stat(Text *x, const ProcInfo *i)
 {
-    uint64_t there, all = count(i->pid, &there);
+    uint64_t there, away, all = count(i->pid, &there, &away);
     say(x, "%d (%s) %c %d %d %d %d %d 4194304 0 0 0 0 %lu %lu %lu %lu %d %d %d 0 %lu %lu %lu ", i->tid, i->name, i->state, i->ppid, i->pgid, i->sid, i->tty, i->fg,
         ticks(i->spent[0]), ticks(i->spent[1]), ticks(i->kids[0]), ticks(i->kids[1]), 20 + i->nice, i->nice, i->nthreads, ticks(i->born), all * PAGE, there);
     say(x, "18446744073709551615 0 0 0 0 0 %lu %lu %lu %lu 0 0 0 17 %u 0 0 0 0 0 0 0 0 0 0 0 0 0\n", i->pending & 0x7fffffff, i->blocked & 0x7fffffff, i->ignored & 0x7fffffff,
@@ -272,7 +272,7 @@ static void pid_stat(Text *x, const ProcInfo *i)
 }
 static void pid_status(Text *x, const ProcInfo *i)
 {
-    uint64_t there, all = count(i->pid, &there) * PAGE / KiB;
+    uint64_t there, away, all = count(i->pid, &there, &away) * PAGE / KiB;
     there = there * PAGE / KiB;
     Space *s = proc_part(i->pid, PART_SPACE);
     const uint64_t locked = s ? space_locked(s) : 0;
@@ -286,7 +286,7 @@ static void pid_status(Text *x, const ProcInfo *i)
     say(x, "\nNSpid:");
     for (int k = 0; k < i->nrs; k++) say(x, "\t%d", i->nr[k]);
     say(x, "\n");
-    if (i->state != 'Z') say(x, "VmPeak:\t%8lu kB\nVmSize:\t%8lu kB\nVmLck:\t%8lu kB\nVmHWM:\t%8lu kB\nVmRSS:\t%8lu kB\nVmSwap:\t%8u kB\n", all, all, locked / KiB, there, there, 0);
+    if (i->state != 'Z') say(x, "VmPeak:\t%8lu kB\nVmSize:\t%8lu kB\nVmLck:\t%8lu kB\nVmHWM:\t%8lu kB\nVmRSS:\t%8lu kB\nVmSwap:\t%8lu kB\n", all, all, locked / KiB, there, there, away * PAGE / KiB);
     say(x, "Threads:\t%d\nSigQ:\t0/0\nSigPnd:\t%016lx\nShdPnd:\t%016lx\nSigBlk:\t%016lx\nSigIgn:\t%016lx\nSigCgt:\t%016lx\n", i->nthreads, i->mine, i->pending, i->blocked, i->ignored, i->caught);
     say(x, "CapInh:\t%016lx\nCapPrm:\t%016lx\nCapEff:\t%016lx\nCapBnd:\t%016lx\nCapAmb:\t%016lx\n", c.inh, c.perm, c.eff, c.bound, c.amb);
     say(x, "NoNewPrivs:\t%d\nSeccomp:\t%d\nSeccomp_filters:\t%d\n", c.no_new, i->rules ? 2 : 0, i->rules);
@@ -353,7 +353,12 @@ char *proc_text(const Node *n, const PidNs *ns, size_t *len) /* the caller's to 
         break;
     }
     case PROC_STAT: stat(&x); break;
-    case PROC_VMSTAT: say(&x, "nr_free_pages %lu\nnr_mapped 0\npgpgin 0\npgpgout 0\npswpin 0\npswpout 0\npgfault 0\npgmajfault 0\n", pmm_free_bytes() / PAGE); break;
+    case PROC_VMSTAT: {
+        uint64_t total, left, in, out;
+        swap_totals(&total, &left, &in, &out);
+        say(&x, "nr_free_pages %lu\nnr_mapped 0\npgpgin 0\npgpgout 0\npswpin %lu\npswpout %lu\npgfault 0\npgmajfault 0\n", pmm_free_bytes() / PAGE, in, out);
+        break;
+    }
     case PROC_UPTIME: uptime(&x); break;
     case PROC_LOADAVG:
         for (int i = 0; i < 3; i++) {
@@ -369,7 +374,12 @@ char *proc_text(const Node *n, const PidNs *ns, size_t *len) /* the caller's to 
     case PROC_UUID: uuid(&x, rand64(), rand64()); break;
     case PROC_HOSTNAME: uts_name(false, name), say(&x, "%s\n", name); break;
     case PROC_DOMAINNAME: uts_name(true, name), say(&x, "%s\n", name); break;
-    case PROC_SWAPS: say(&x, "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"); break; /* there is none */
+    case PROC_SWAPS: {
+        char line[256];
+        say(&x, "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
+        for (int k = 0; swap_says(k, line, sizeof line); k++) say(&x, "%s", line);
+        break;
+    }
     case PROC_KNOB:
         mutex_lock(&knob);
         if (n->link) say(&x, "%s", n->link);
@@ -377,7 +387,7 @@ char *proc_text(const Node *n, const PidNs *ns, size_t *len) /* the caller's to 
         break;
     case NET_KNOB6: say(&x, "%d\n", net_knob6((int)(n->rdev >> 8), (int)(n->rdev & 0xff))); break;
     case PID_STAT: pid_stat(&x, &i); break;
-    case PID_STATM: all = count(i.pid, &there), say(&x, "%lu %lu 0 0 0 %lu 0\n", all, there, all); break;
+    case PID_STATM: all = count(i.pid, &there, &(uint64_t){0}), say(&x, "%lu %lu 0 0 0 %lu 0\n", all, there, all); break;
     case PID_STATUS: pid_status(&x, &i); break;
     case PID_COMM: say(&x, "%s\n", i.name); break;
     case PID_CMDLINE: copied(&x, i.pid, false); break;

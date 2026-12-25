@@ -587,6 +587,14 @@ void mutex_lock(Mutex *m)
     m->held = true;
     spin_unlock(&m->lock, f);
 }
+bool mutex_try(Mutex *m)
+{
+    uint64_t f = spin_lock(&m->lock);
+    const bool ok = !m->held;
+    m->held = true;
+    spin_unlock(&m->lock, f);
+    return ok;
+}
 void mutex_unlock(Mutex *m)
 {
     uint64_t f = spin_lock(&m->lock);
@@ -607,6 +615,14 @@ void rw_lock(RwLock *l, bool write)
         l->held++;
     }
     spin_unlock(&l->lock, f);
+}
+bool rw_try(RwLock *l, bool write)
+{
+    uint64_t f = spin_lock(&l->lock);
+    const bool ok = write ? !l->held : l->held >= 0 && !l->writers;
+    if (ok) l->held = write ? -1 : l->held + 1;
+    spin_unlock(&l->lock, f);
+    return ok;
 }
 void rw_unlock(RwLock *l)
 {

@@ -88,7 +88,7 @@ static uint64_t prot_flags(uint64_t prot) /* PROT_READ 1, WRITE 2, EXEC 4; none:
     return (prot & 7 ? PTE_U : 0) | (prot & 2 ? PTE_W : 0) | (prot & 4 ? 0 : PTE_NX);
 }
 /* More than this cannot be: of what is promised, more than the machine has; of what is there at once, more than is free. */
-static bool too_much(uint64_t len, bool now) { return len > (now ? pmm_free_bytes() : pmm_total_bytes()); }
+static bool too_much(uint64_t len, bool now) { return len > (now ? pmm_free_bytes() : pmm_total_bytes()) + swap_bytes(now); }
 /* Memory where there is nothing: promised, or there at once if others are to have it as well or the process wants all its memory so. */
 static int memory(Space *s, uint64_t addr, uint64_t len, uint64_t flags)
 {
@@ -220,6 +220,7 @@ static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64
         flags &= ~2ull;
     }
     addr = DOWN(addr, PAGE);
+    swap_ready(flags & 0xa000 || (kind == 1 && flags & ANON) ? len : 0); /* LOCKED, POPULATE; and what is shared is there at once */
     return file_mmap(p, addr, len, prot, flags, f, off, nullptr, nullptr);
 }
 long mem_unmap(Space *s, uint64_t addr, uint64_t len)
@@ -504,6 +505,7 @@ static long madvise(Space *s, uint64_t addr, uint64_t len, uint64_t how)
         place_put(f);
         if (r) return r;
     }
+    if (how == 21 /* PAGEOUT */) swap_push(s, addr, addr + len);
     if (how == DONTNEED) { /* zeroes from now on (and a program's code again); but no disk is writing to what is given back */
         mutex_lock(&s->lock);
         rw_lock(&s->lent, true);
@@ -673,7 +675,7 @@ static long sys_sysinfo(uint64_t buf)
         uint16_t procs, pad;
         uint64_t totalhigh, freehigh;
         uint32_t unit;
-    } s = {.uptime = now_ns() / 1000000000, .totalram = pmm_total_bytes(), .freeram = pmm_free_bytes(), .procs = (uint16_t)MIN(proc_pids(this_thread()->proc->pids, nullptr, 0), 65535),   .unit = 1};
+    } s = {.uptime = now_ns() / 1000000000, .totalram = pmm_total_bytes(), .freeram = pmm_free_bytes(), .procs = (uint16_t)MIN(proc_pids(this_thread()->proc->pids, nullptr, 0), 65535),   .unit = 1, .totalswap = swap_bytes(false), .freeswap = swap_bytes(true)};
     for (int i = 0; i < 3; i++) s.loads[i] = (uint64_t)load_avg[i] << 5; /* (16 bits after the point) */
     return copy_out(buf, &s, sizeof s);
 }

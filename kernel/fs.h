@@ -78,6 +78,7 @@ struct Node {
     _Atomic uint32_t over;   /* cache.c: programs' memory is being written straight over some of it: nothing of it that is not in the cache may come there */
     struct Share *shares;    /* share.c: who has it mapped (lock) */
     uint32_t nwriting;       /* and of them, how many may write to it */
+    bool swapped;            /* swap.c has it: nobody writes to it, or makes it shorter */
     bool odd;                /* some of its blocks are FAT_ODD's */
     bool scribbled;          /* somebody could once: there may be anything in its last page after its end */
     uint32_t dirty, ndirty;  /* cache.c: its pages that the disk does not have yet */
@@ -95,6 +96,8 @@ long sigio_mine(File *f, int fd); /* it is told to the running process, if nobod
 void sigio_tell(File *f, int code); /* ... now, with that code */
 /* lease.c */
 typedef struct Lease Lease;
+long fs_open_for(Place at /* the references are taken */, File **f); /* fs.c: a file or a disk, for swap.c */
+long swap_on(Place at, char *name, uint64_t flags), swap_off(const Node *n);
 long lease_get(File *f), lease_set(File *f, int fd, uint64_t type);
 void lease_gone(File *f);
 long lease_break(Node *n, bool write, bool wait);

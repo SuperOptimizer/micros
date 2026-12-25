@@ -531,7 +531,8 @@ static long grow(Node *n, uint64_t npages) /* room in the page list */
 }
 static uint64_t fresh_page(void)
 {
-    uint64_t pa = pmm_free_bytes() < RESERVE ? 0 : page_alloc_for(0, true);
+    swap_stir();
+    uint64_t pa = pmm_free_bytes() < RESERVE && !(swap_more() && pmm_free_bytes() >= RESERVE) ? 0 : page_alloc_for(0, true);
     if (pa) memset(P2V(pa), 0, PAGE);
     return pa;
 }
@@ -569,6 +570,7 @@ static long node_rw(Node *n, uint64_t buf, uint64_t len, uint64_t off, bool writ
     if (TYPE(n) != S_IFREG) return -EINVAL;
     if (n->vol && !write) return file_read(n, buf, len, off, user);
     if (write && n->marks & MARK_FIXED) return -EPERM;
+    if (write && n->swapped) return -ETXTBSY;
     if (n->vol) {
         err = file_write(n, buf, len, off, user);
         image_stale(n);
@@ -603,6 +605,7 @@ static long node_truncate(Node *n, uint64_t size)
     if (TYPE(n) == S_IFREG && n->made && (n->mode & 0222)) return 0; /* what is written there takes the place of what was, in any case */
     if (TYPE(n) != S_IFREG || n->made) return TYPE(n) == S_IFDIR ? -EISDIR : -EINVAL;
     if (n->marks & (MARK_FIXED | MARK_LONGER)) return -EPERM;
+    if (n->swapped) return -ETXTBSY;
     if (size > (n->vol && n->vol->fat ? 0xffffffff : FILE_MAX)) return -EFBIG;
     if (n->vol && n->vol->fat && size > n->size) { /* it has no holes: that much is written */
         long r = file_fill(n, n->size, size, false);
@@ -679,6 +682,7 @@ static long reg_write(File *f, uint64_t buf, uint64_t n, uint64_t off)
     long no = within(off, &n);
     if (!no && f->node->seals) no = sealed(f->node, off + n);
     if (no) return no;
+    if (f->node->swapped) return -ETXTBSY;
     if ((f->node->mode & 06000) || f->node->attrs) ids_off(f->node);
     long r = direct ? file_direct_write(f->node, buf, n, off) : node_rw(f->node, buf, n, off, true, true);
     if (direct) image_stale(f->node);
@@ -705,13 +709,14 @@ static long made_write(File *f, uint64_t buf, uint64_t n, uint64_t)
     return r ? r : (long)n;
 }
 /* Where in the machine's memory a program's pages are, a number for each: what a driver in a program has to tell its device. They stay there until
-   they are unmapped: nothing here moves memory about. */
+   they are unmapped, once a process has asked that of itself: nothing here moves memory about, but for swap, and that leaves it alone from then on. */
 static long pagemap_read(File *f, uint64_t buf, uint64_t n, uint64_t off)
 {
     if ((off | n) & 7) return -EINVAL;
     Space *s = proc_part(f->node->pid, PART_SPACE);
     if (!s) return 0;
     uint64_t done = 0, va = off / 8 * PAGE, v[64];
+    if (this_thread()->proc->space == s) s->pinned = true;
     bool bad = false;
     while (!bad && done < n && va < USER_END && off / 8 < USER_END / PAGE) {
         uint64_t k = 0;
@@ -1068,6 +1073,31 @@ static long open_place(Proc *p, Place at /* the references are taken */, uint64_
     if (!r && ops != &path_ops) inotify_did(n, IN_OPEN);
     if (r || (r = fd_put(p->files, f, 0, -1, flags & O_CLOEXEC)) < 0) file_put(f);
     return r;
+}
+long fs_open_for(Place at, File **f)
+{
+    const bool disk = TYPE(at.n) == S_IFBLK;
+    *f = nullptr;
+    if ((!disk && TYPE(at.n) != S_IFREG) || at.n->made) return place_put(at), -EINVAL;
+    if (!(*f = file_new(disk ? &blk_ops : &reg_ops, 2, at.n))) return place_put(at), -ENOMEM;
+    (*f)->mount = at.m;
+    if (!disk) return atomic_fetch_add(&at.n->writers, 1), 0;
+    long r = blk_open(*f);
+    if (r) file_put(*f), *f = nullptr;
+    return r;
+}
+static long sys_swap(Proc *p, uint64_t upath, uint64_t flags, bool on)
+{
+    char *name = nullptr;
+    long err;
+    if (!can(CAP_SYS_ADMIN)) return -EPERM;
+    Place at = resolve(p, (uint64_t)AT_FDCWD, upath, true, nullptr, &err);
+    if (!at.n) return err;
+    if (!on) return err = swap_off(at.n), place_put(at), err;
+    mutex_lock(&tree);
+    name = said_of(at, &err);
+    mutex_unlock(&tree);
+    return name ? swap_on(at, name, flags) : (place_put(at), err);
 }
 /* The directory a new name goes into and that name, or, if there is such a file, the file; through whatever links the path ends in. */
 static long open_new(Proc *p, uint64_t dirfd, char *path /* PATH_MAX */, uint64_t flags, uint32_t mode, Place *got, bool *new)
@@ -1910,6 +1940,7 @@ static long sys_fallocate(Proc *p, uint64_t fd, uint64_t mode, uint64_t off, uin
     const bool over = mode & (PUNCH | ZERO);
     if (!r && n->vol && n->vol->fat) r = over ? -EOPNOTSUPP : end > 0xffffffff ? -EFBIG : (off = MIN(off, n->size), 0); /* (no holes) */
     if (!r && (n->marks & MARK_FIXED || (n->marks & MARK_LONGER && over))) r = -EPERM;
+    if (!r && n->swapped) r = -ETXTBSY;
     if (!r && (n->seals & 24) && over) r = -EPERM;
     if (!r && (n->seals & 4) && !(mode & KEEP) && end > n->size) r = -EPERM;
     if (!r && !(mode & KEEP) && end > n->size && !(r = within(off, &len)) && off + len < end) r = -EFBIG;
@@ -2478,6 +2509,8 @@ bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
     case 162: fs_sync(), *r = 0; break; /* sync */
     case 165: *r = sys_mount(p, a[0], a[1], a[2], a[3], a[4]); break;
     case 166: *r = sys_umount(p, a[0], a[1]); break;
+    case 167: *r = sys_swap(p, a[0], a[1], true); break;
+    case 168: *r = sys_swap(p, a[0], 0, false); break;
     case 306: /* syncfs: the others with it */
         if ((f = fd_get(p, a[0]))) file_put(f), fs_sync();
         *r = f ? 0 : -EBADF;

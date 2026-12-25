@@ -159,6 +159,9 @@ real machine" is how to try, and what it will and will not do to the machine.
   and close-on-exec; pipes, with `splice`, `tee` and `vmsplice` (`kernel/pipe.c`; what goes through them is copied); files without a name until they get one (`O_TMPFILE`), holes and where they are (`fallocate`, `SEEK_HOLE`), leases (`kernel/lease.c`), files by handle on volumes; `/dev/null`, `zero`, `random`, `tty`; poll, select and epoll (level, edge, one-shot, one inside another), eventfd. Mapping a file gives a private copy
   of it, or with `MAP_SHARED` its own pages, to write to as well; `memfd_create` makes a file without a name, which can be sealed. A file on a volume that is mapped shared (`kernel/share.c`) is the disk cache's own
   pages: whoever reads, writes or maps it sees the same at once, and what is written through a mapping goes to the disk like everything else, after some seconds or at `msync` or `fsync`.
+- **Swap** (`kernel/swap.c`): `swapon` and `swapoff`, on a partition or a file on a volume, with priorities. When memory gets short, what a process has for itself and has not used for a while goes there; not what it shares, nor
+  what is in `tmpfs`. `madvise(MADV_PAGEOUT)` sends it at once. When there is no more of either, the process that has most ends, as `oom_score_adj` has it, and the kernel's log says so.
+- **What `chattr` and `lsattr` are about:** files that nobody may change (`+i`) or only add to (`+a`), without access times (`+A`) or not to be dumped (`+d`), on ext4 and on our own volumes.
 - **`io_uring`** (`kernel/uring.c`): files, sockets, times, requests that hang together, giving up. Not: buffers that the ring chooses, `splice`, several answers to one `accept` or `recv`. It is there for programs
   that ask for it: with one request at a time a plain call is as fast, and for many on a fast disk threads with plain calls are faster still.
 - **Sockets within the machine** (`AF_UNIX`, `kernel/local.c`): streams, packets (`SOCK_SEQPACKET`) and datagrams, by a name in the tree or in none (Linux's "abstract" ones), or as a `socketpair`;
@@ -274,8 +277,8 @@ On Linux `MCC=../microc/build/stage0/mcc microbuild` uses mcc for the kernel and
 do. The code is about a third larger than clang's; how fast it is has not been measured. No linker for Windows executables is needed,
 though firmware wants one of those: the loader is linked like any other program, and its first bytes are the headers, by hand (`boot/head.S`).
 
-Not there yet: changing the partitions of a disk that has a volume mounted; swap; ext4 with blocks of less than 4 KiB (which `mkfs.ext4` makes on a volume of less than 512 MiB, unless told `-b 4096`);
-`chattr`'s flags; time namespaces; `SCHED_DEADLINE`; Landlock. What is not under a volume's name is gone at reboot.
+Not there yet: changing the partitions of a disk that has a volume mounted; ext4 with blocks of less than 4 KiB (which `mkfs.ext4` makes on a volume of less than 512 MiB, unless told `-b 4096`);
+time namespaces; `SCHED_DEADLINE`; Landlock. What is not under a volume's name is gone at reboot.
 
 ## On a real machine
     microbuild :usb                                         # build/micros.img, 64 MiB
@@ -441,7 +444,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/fs.c          the file tree, descriptors and the file system calls; pipe.c: pipes; initrd.c: the archive it starts as;
                          mount.c: what is mounted where, and for whom; inotify.c: who hears of what happens to files; kmsg.c: what the kernel has said
     kernel/cgroup.c      control groups; tests/glibc/service.c: these, as a service manager uses them; mounts.c: mounts
-    kernel/mfs.c         volumes: the log, free blocks, mounting; ext4.c: Linux's, by the same means; fat.c: FAT; vol.h: what the two share; cache.c: files' contents on them; share.c: these, mapped by programs; part.c: disks and partitions, also as files in /dev
+    kernel/mfs.c         volumes: the log, free blocks, mounting; ext4.c: Linux's, by the same means; fat.c: FAT; vol.h: what the two share; cache.c: files' contents on them; share.c: these, mapped by programs; swap.c: swap; part.c: disks and partitions, also as files in /dev
     user/gpu.c           which GPU is there; include/vfio.h: how a program opens a device; tests/glibc/vfio.c, tests/vfio.sh: devices to try that on
     user/vol.c           volumes from within, for people; tests/glibc/mount.c: what they are put through
     kernel/locks.c       locks on files

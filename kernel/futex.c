@@ -70,15 +70,19 @@ static void left(Thread *t, uint64_t at)
 {
     enum : uint32_t { WAITERS = 1u << 31, DIED = 1u << 30, WHO = DIED - 1 };
     Space *s = t->proc->space;
-    if ((at & 3) || !ureach(at, 4)) return;
-    mutex_lock(&s->lock); /* the page stays */
-    uint64_t pa = uvm_resolve(s->root, at);
-    _Atomic uint32_t *w = pa ? P2V(pa) : nullptr;
-    uint32_t v = w ? atomic_load(w) : 0;
+    uint64_t pa = 0;
+    if (at & 3) return;
+    while (!pa) {
+        if (!ureach(at, 4)) return;
+        mutex_lock(&s->lock); /* the page stays */
+        if (!(pa = uvm_resolve(s->root, at))) mutex_unlock(&s->lock); /* (it has just gone to swap) */
+    }
+    _Atomic uint32_t *w = P2V(pa);
+    uint32_t v = atomic_load(w);
     const uint32_t me = (uint32_t)t->nr[t->proc->pids->level];
-    while (w && (v & WHO) == me && !atomic_compare_exchange_weak(w, &v, (v & WAITERS) | DIED)) {}
+    while ((v & WHO) == me && !atomic_compare_exchange_weak(w, &v, (v & WAITERS) | DIED)) {}
     mutex_unlock(&s->lock);
-    if (w && (v & WHO) == me && (v & WAITERS)) futex_wake(s, at, 1);
+    if ((v & WHO) == me && (v & WAITERS)) futex_wake(s, at, 1);
 }
 void futex_robust(Thread *t)
 {

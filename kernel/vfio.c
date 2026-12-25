@@ -430,7 +430,7 @@ static long device_file(Dev *d, uint64_t uname)
     mutex_lock(&lock);
     r = !d->box || !d->box->ready ? -EINVAL : d->users && d->space != p->space ? -EBUSY : d->users ? 0 : start(d);
     if (!r) {
-        if (!d->users++) d->space = p->space, atomic_fetch_add(&inuse, 1);
+        if (!d->users++) d->space = p->space, p->space->pinned = true, atomic_fetch_add(&inuse, 1);
         f->priv = d;
     }
     mutex_unlock(&lock);

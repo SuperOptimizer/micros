@@ -196,6 +196,7 @@ uint64_t pmm_top(void); /* all of it is below */
 #define PTE_U    0x4ull
 #define PTE_PWT  0x8ull
 #define PTE_PCD  0x10ull
+#define PTE_A    0x20ull /* the processor's: it has been used */
 #define PTE_PS   0x80ull
 #define PTE_G    0x100ull
 #define PTE_SHARED 0x200ull        /* a process's page that is not its own: an image's (image.c), never written, never freed with the process */
@@ -207,6 +208,7 @@ uint64_t pmm_top(void); /* all of it is below */
 #define PTE_COW  (1ull << 55)      /* and that this one may write to: then it gets a copy, or the page itself if nobody else has it any more */
 #define PTE_NEW  (1ull << 56)      /* with PTE_COW: that copy, while a processor may still read the old page: not to be written to yet */
 #define PTE_FILE (1ull << 57)      /* a page of a file on a volume, as the cache has it (share.c): the promise of one, or one that may be written to only once the file knows (PTE_COW), or one that may be */
+#define PTE_SWAP (1ull << 58)      /* with PTE_PROMISE: what is there is in a slot (swap.c), whose number is where an address would be */
 #define PTE_NX   (1ull << 63)
 #define PTE_ADDR 0x000ffffffffff000ull
 #define PTE_WC   PTE_PWT           /* PAT entry 1, write-combining (cpu.c) */
@@ -253,8 +255,18 @@ int uvm_share(uint64_t to, uint64_t from); /* an image's pages, mapped in `to` a
 struct Vma;
 int uvm_copy(uint64_t to, uint64_t from, const struct Vma *but); /* everything in the caller's space `from`, but for those ranges, again in the empty `to`; 0 or -1 */
 typedef struct {
-    uint64_t end, flags, there; /* where it ends, uvm_flags of all of it, how many of its pages have memory */
+    uint64_t end, flags, there, away; /* where it ends, uvm_flags of all of it, how many of its pages have memory, and how many are in swap */
 } UvmRun;
+/* swap.c */
+uint32_t uvm_evict(uint64_t root, uint64_t *hand, uint64_t end, bool now, const struct Vma *but, uint32_t n, uint64_t *va, uint64_t *pa, uint64_t *slot); /* up to n pages that have not been used for a while are its no more: its entries say slots. From *hand on, which is 0 once all has been looked at, up to end; now: also if they have been used just now */
+bool uvm_back(uint64_t root, uint64_t va, uint64_t slot, uint64_t pa); /* that page is there again, if the entry still says that slot */
+uint32_t uvm_away(uint64_t root, uint64_t va, uint64_t *slot, uint32_t n); /* the slots, following each other, of up to n pages from va on: held */
+uint64_t uvm_away_next(uint64_t root, uint64_t va, uint64_t area); /* the next page that is there; or USER_END */
+uint64_t swap_slot(void), swap_bytes(bool left);
+bool swap_tight(void), swap_hold(uint64_t slot), swap_more(void), swap_says(int i, char *line, size_t cap);
+void swap_drop(uint64_t slot), swap_stir(void), swap_ready(uint64_t bytes), swap_totals(uint64_t *total, uint64_t *left, uint64_t *in, uint64_t *out);
+uint32_t swap_out(uint32_t want);
+int swap_in(uint64_t root, uint64_t va);
 UvmRun uvm_run(uint64_t root, uint64_t va); /* what is mapped from va on that may be used for the same */
 uint64_t uvm_next(uint64_t root, uint64_t va, uint64_t end, bool there); /* the first address from va on that has a page, or that has none; or end */
 extern uint64_t xsave_features;           /* the register sets a thread's saved state holds (XCR0) */
@@ -472,8 +484,10 @@ void thread_rank(Thread *t, int policy, int prio); /* its process's lock held */
 void thread_may(Thread *t, uint64_t mask[MAX_CPUS / 64]);         /* on which it does */
 void thread_as(Thread *new, Thread *t);                           /* on the same as t; not started yet */
 void thread_drop(Thread *t); /* one that thread_create made and nobody started */
+bool mutex_try(Mutex *m);
 void mutex_lock(Mutex *m);
 void mutex_unlock(Mutex *m);
+bool rw_try(RwLock *l, bool write);
 void rw_lock(RwLock *l, bool write);
 void rw_unlock(RwLock *l);
 void rw_again(RwLock *l); /* whoever holds it as a reader holds it once more, for somebody else to let go of */
@@ -1052,7 +1066,7 @@ typedef struct Space_ { /* an address space and what is where in it: shared by a
     Vma *vmas;          /* the ranges mmap gave out, highest first, neighbours merged */
     Vma *undumped;      /* those that are not to be in a core file (MADV_DONTDUMP) */
     Vma *unforked;      /* the ranges, of all that is mapped, that a child is not to have (MADV_DONTFORK), in the same order */
-    Vma *locked;        /* and those that mlock has been asked for: nothing is ever taken from a process anyway */
+    Vma *locked;        /* and those that mlock has been asked for: nothing of them goes to swap */
     Vma *wiped;         /* and those that a child has without their contents (MADV_WIPEONFORK) */
     struct Aio *aios;   /* aio.c */
     struct ShmAt *shms; /* where System V's shared memory is (ipc.c) */
@@ -1061,6 +1075,9 @@ typedef struct Space_ { /* an address space and what is where in it: shared by a
     RwLock lent;        /* held for reading while a disk writes straight into its pages or reads from them: none is given back meanwhile (after `lock`, and after a file's) */
     bool upfront; /* memory is there when it is mapped (mlockall) */
     bool looks;   /* some of it is PTE_LOOK, or was */
+    bool pinned;  /* somebody knows where its pages are: none goes to swap */
+    uint64_t hand; /* (lock) as far as swap.c has looked at it */
+    struct Space_ *later;
     struct Share *shares; /* the files on volumes that it has mapped shared (share.c) */
 } Space;
 typedef struct { /* what a process does about a signal: sigaction(2)'s structure, as the kernel gets it */
@@ -1267,6 +1284,7 @@ long proc_exec(Frame *f, int dirfd, uint64_t upath, uint64_t uargv, uint64_t uen
 long proc_clock(int clock, uint64_t *ns);
 long proc_wait4(Proc *p, long pid, uint64_t status, uint64_t options, uint64_t rusage);
 void proc_times(Proc *p, uint64_t t[4]); /* ns: by the program, by the kernel for it, and both by the children it has waited for */
+void swap_push(Space *s, uint64_t va, uint64_t end); /* what is there goes at once, as far as it can (madvise's PAGEOUT) */
 uint64_t space_there(const Space *s); /* bytes of it that are in memory */
 long put_rusage(uint64_t to, const uint64_t t[2], uint64_t peak); /* as getrusage says it, with nothing else counted */
 long proc_pgid(Proc *p, int pid, int set);
@@ -1326,6 +1344,7 @@ int pid_find(const PidNs *ns, int n);                           /* the process o
 int pid_real(int n), group_real(int n);                         /* the caller's names; -1. What is not above 0 stays */
 int pid_said(int pid), group_said(int pgid);                    /* and back; 0. (Or a session) */
 struct Ns *proc_ns(int pid, int tid, int kind);                 /* with a reference; or null */
+Space *proc_space_after(int *pid);                              /* that of the next process by number, with a reference; or null */
 bool proc_limits(int pid, uint64_t v[16][2]);
 long proc_adj(int pid, int v);
 long proc_rename(int pid, int tid, const char *name);
@@ -1361,6 +1380,7 @@ uint32_t cgroup_charge(uint32_t pages, bool file); /* an account's number, 0: no
 void cgroup_uncharge(uint32_t account, uint32_t pages);
 bool cgroup_tight(void); /* a thread was refused memory: somebody of its group ends for that. True: it may try again; false: it is itself the one */
 void cgroup_squeeze(void); /* a thread about to return to its program, whose group has more than it should: it waits */
+bool memory_out(void); /* who has most ends, as there is no memory left: may the caller try again? */
 bool cgroup_has(Proc *p, const Cgroup *g, bool deep); /* is it in that, or, deep, in one below? */
 Place proc_cwd(Proc *p);      /* its working directory, with references */
 bool proc_place(int pid, bool root, Place *at); /* or another's, or its root */

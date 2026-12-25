@@ -344,6 +344,69 @@ static void rights(void) /* what root may */
     FAILS(open(name, O_WRONLY), EROFS);
     CHECK(!close(m) && !close(f) && !syscall(166, at, 0L) && stat(name, &s) < 0 && !rmdir(at));
 }
+/* A file to swap to: pages go there and come back, each to whoever had it. */
+static long swapped(void)
+{
+    char line[256];
+    long kib = 0;
+    FILE *f = fopen("/proc/self/status", "r");
+    while (f && fgets(line, sizeof line, f)) sscanf(line, "VmSwap: %ld", &kib);
+    return f ? fclose(f), kib : 0;
+}
+/* swapon and swapoff: 167 and 168 */
+static void swaps(const char *where)
+{
+    enum { PAGES = 512, ROOM = 1024, OUT = 21 /* MADV_PAGEOUT */ };
+    const char *const was = dir;
+    char name[256], page[4096] = "";
+    dir = where, strcpy(name, in("swap"));
+    int f = open(name, O_RDWR | O_CREAT | O_TRUNC, 0600), st;
+    CHECK(f >= 0 && !ftruncate(f, ROOM * 4096));
+    unsigned head[2] = {1, ROOM - 1};
+    memcpy(page + 1024, head, 8), memcpy(page + 4086, "SWAPSPACE2", 10);
+    CHECK(pwrite(f, page, 4096, 0) == 4096);
+    const long r = syscall(167, name, 0);
+    CHECK(r == -1);
+    if (errno == EINVAL) { /* (it has holes; else we may not, or not on this file system) */
+        for (int i = 0; i < ROOM; i++) CHECK(write(f, memset(page, 7, 4096), 4096) == 4096);
+        memset(page, 0, sizeof page), CHECK(pwrite(f, page, 4096, 0) == 4096);
+        FAILS(syscall(167, name, 0), EINVAL); /* it is not one */
+        memcpy(page + 1024, head, 8), memcpy(page + 4086, "SWAPSPACE2", 10);
+        CHECK(pwrite(f, page, 4096, 0) == 4096 && !fsync(f));
+        if (syscall(167, name, 0x8000 | 9 /* more than the others */)) CHECK(errno == EINVAL || errno == EPERM);
+        else {
+            FAILS(syscall(167, name, 0), EBUSY);
+            FAILS(write(f, "x", 1), ETXTBSY);
+            FAILS(ftruncate(f, 0), ETXTBSY);
+            int *m = mmap(NULL, PAGES * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), bad = 0;
+            for (int i = 0; i < PAGES; i++) m[i * 1024] = i + 1, m[i * 1024 + 1023] = ~i;
+            for (int round = 0; round < 3; round++) {
+                CHECK(!madvise(m, PAGES * 4096, OUT) && swapped() >= PAGES * 4 / 2);
+                pid_t p = fork();
+                if (!p) { /* it has them too, and what it writes there is its own */
+                    for (int i = PAGES; i--;) bad += m[i * 1024] != i + 1 || m[i * 1024 + 1023] != ~i, m[i * 1024] = 0;
+                    madvise(m, PAGES * 4096, OUT);
+                    for (int i = 0; i < PAGES; i++) bad += m[i * 1024] != 0 || m[i * 1024 + 1023] != ~i;
+                    _exit(bad != 0);
+                }
+                if (round) madvise(m, PAGES * 4096, OUT);
+                CHECK(!mprotect(m + 4096, 4096 * 4, PROT_READ) && !mprotect(m + 4096, 4096 * 4, PROT_READ | PROT_WRITE));
+                CHECK(write(open("/dev/null", O_WRONLY | O_CLOEXEC), m, 4096) == 4096); /* (and the kernel, for a call) */
+                for (int i = round == 2 ? PAGES : 0; i < PAGES; i++) bad += m[i * 1024] != i + 1 || m[i * 1024 + 1023] != ~i;
+                CHECK(waitpid(p, &st, 0) == p && !st && !bad);
+            }
+            CHECK(!munmap(m, 64 * 4096));
+            CHECK(!syscall(168, name)); /* what is there comes back */
+            CHECK(swapped() == 0);
+            for (int i = 64; i < PAGES; i++) bad += m[i * 1024] != i + 1 || m[i * 1024 + 1023] != ~i;
+            CHECK(!bad && !munmap(m + 64 * 1024, (PAGES - 64) * 4096));
+            FAILS(syscall(168, name), EINVAL);
+        }
+    }
+    CHECK(!close(f) && !unlink(name));
+    dir = was;
+}
+
 int main(int argc, char **argv)
 {
     char line[128] = "";
@@ -354,8 +417,8 @@ int main(int argc, char **argv)
     if (f) (void)!fgets(line, sizeof line, f), fclose(f);
     me = (int)getpid(), alarm(60), signal(SIGPIPE, SIG_IGN);
     cores(strstr(line, "micros") != NULL), leases(), told(), aio(), socks(), busy(), grows(), peak(), holes(dir), little();
-    if (!access("/test", W_OK) && getpid() != 1) holes("/test"), marked("/test"); /* a volume, where there is one */
-    if (!getuid()) rights(), ring(), unnamed(), marked(dir);
+    if (!access("/test", W_OK) && getpid() != 1) holes("/test"), marked("/test"), swaps("/test"); /* a volume, where there is one */
+    if (!getuid()) rights(), ring(), unnamed(), marked(dir), swaps(dir);
     if (!failed) printf("gaps: ok\n");
     return failed != 0;
 }

@@ -192,6 +192,7 @@ static Space *space_clone(Space *from) /* the caller's own, copied: fork */
     for (const Vma *v = from->unforked; ok && v; v = v->next) ok = vma_remove(&s->vmas, v->start, v->end);
     if (ok) { /* no disk is writing to what is to be left to both: who writes to that gets another page */
         rw_lock(&from->lent, true);
+        swap_ready(0); /* (if there is little left: a fork takes some for its tables, and cannot wait half way) */
         ok = !uvm_copy(s->root, from->root, from->unforked);
         rw_unlock(&from->lent);
     }
@@ -577,6 +578,20 @@ void *proc_part(int pid, int which)
     spin_unlock(&procs, f);
     return r;
 }
+Space *proc_space_after(int *pid) /* that of the next process by number, with a reference; null: there is none */
+{
+    for (int at = *pid;;) {
+        int next = 0;
+        uint64_t f = spin_lock(&procs);
+        for (Proc *p = all; p; p = p->next)
+            if (p->pid > at && (!next || p->pid < next) && !p->exited && p->nthreads) next = p->pid;
+        spin_unlock(&procs, f);
+        if (!next) return nullptr;
+        Space *s = proc_part(next, PART_SPACE);
+        *pid = at = next;
+        if (s) return s;
+    }
+}
 Ns *proc_ns(int pid, int tid, int kind)
 {
     Ns *r = nullptr;
@@ -723,7 +738,7 @@ int proc_heaviest(const Cgroup *g, uint64_t all_pages)
         n = 0;
         uint64_t f = spin_lock(&procs);
         for (Proc *p = all; p; p = p->next)
-            if (!p->exited && p->nthreads && !p->exiting && p->adj > -1000 && cgroup_has(p, g, true) && n++ < cap) v[n - 1] = p->pid;
+            if (!p->exited && p->nthreads && !p->exiting && p->adj > -1000 && (g || p->pid != 1) && cgroup_has(p, g, true) && n++ < cap) v[n - 1] = p->pid;
         spin_unlock(&procs, f);
     } while (n > cap);
     for (size_t i = 0; i < n; i++) {
@@ -735,7 +750,7 @@ int proc_heaviest(const Cgroup *g, uint64_t all_pages)
         if (!s) continue;
         for (uint64_t va = 0; (va = uvm_next(s->root, va, USER_END, true)) < USER_END;) {
             UvmRun r = uvm_run(s->root, va);
-            if (!(r.flags & PTE_FILE)) there += r.there;
+            if (!(r.flags & PTE_FILE)) there += r.there + (g ? 0 : r.away);
             va = r.end;
         }
         space_put(s);
@@ -1130,7 +1145,8 @@ long proc_kill_with(Proc *from, long pid, int tid, int sig, const SigInfo *with)
 
 static int touch(Space *s, uint64_t va, uint64_t want, bool run) /* uvm_touch, and SHARE_BUS */
 {
-    int r = uvm_touch(s->root, va, want, run);
+    int r;
+    while ((r = uvm_touch(s->root, va, want, run)) == -1 && rdflags() & 0x200 && swap_more()) {}
     return r == TOUCH_FILE ? share_touch(s, va, want & PTE_W) : r;
 }
 static bool reach(uint64_t at, uint64_t n, uint64_t want)
@@ -1158,12 +1174,14 @@ bool proc_trap(Frame *f)
             there = touch(s, addr, f->err & 2 ? PTE_W : 0, f->err & 16);
             Thread *t = me();
             while (there == -1 && t->tight && (f->rflags & 0x200) && cgroup_tight()) there = touch(s, addr, f->err & 2 ? PTE_W : 0, f->err & 16);
+            for (int i = 0; there == -1 && !t->tight && (f->rflags & 0x200) && i < 100 && !p->exiting && !(atomic_load(&t->attention) & ATT_KILL) && memory_out(); i++) there = touch(s, addr, f->err & 2 ? PTE_W : 0, f->err & 16);
             if (!there && !(f->err & 1) && (f->rflags & 0x200) && s->areas && !uvm_flags(s->root, addr) && stack_grow(s, addr)) there = touch(s, addr, f->err & 2 ? PTE_W : 0, f->err & 16);
             t->tight = false;
             if (t->squeezed && (f->cs & 3)) cgroup_squeeze();
             irq_off();
             if (there > 0) return true;
-            if (there == -1 && (f->rflags & 0x200)) { /* (a copy with a lock held just fails) */
+            if (there == -1 && (f->cs & 3) && (atomic_load(&t->attention) & ATT_KILL)) return true; /* it ends anyway */
+            if (there == -1 && (f->rflags & 0x200) && !p->exiting) { /* (a copy with a lock held just fails) */
                 kprintf("proc %d (%s): out of memory at %lx: killed\n", p->pid, p->name, addr);
                 SigInfo info = {.code = 0x80};
                 sig_send(p, 0, 9, &info);
@@ -1209,6 +1227,12 @@ typedef struct {
     uint64_t len, cap;
     int argc, envc;
 } Args;
+static long args_grow(Args *a) /* (mostly there is little, and so much in one piece is not always there) */
+{
+    char *more = a->cap < ARG_MAX ? kmalloc(2 * a->cap) : nullptr;
+    if (!more) return a->cap < ARG_MAX ? -ENOMEM : -E2BIG;
+    return memcpy(more, a->buf, a->len), kfree(a->buf), a->buf = more, a->cap *= 2, 0;
+}
 
 /* What a program finds on its stack: argc, argv, envp, the auxiliary vector, and above them the strings they point to.
    Returns the stack pointer, or 0. */
@@ -1263,7 +1287,8 @@ static long shebang(char *line, char *path, Args *a)
     while (*arg == ' ' || *arg == '\t') arg++;
     if (!*in) return -ENOEXEC;
     size_t il = strlen(in) + 1, al = *arg ? strlen(arg) + 1 : 0, pl = strlen(path) + 1, old = a->argc ? strlen(a->buf) + 1 : 0;
-    if (a->len - old + il + al + pl > a->cap) return -E2BIG;
+    for (long r; a->len - old + il + al + pl > a->cap;)
+        if ((r = args_grow(a))) return r;
     memmove(a->buf + il + al + pl, a->buf + old, a->len - old);
     memcpy(a->buf, in, il), memcpy(a->buf + il, arg, al), memcpy(a->buf + il + al, path, pl);
     a->len += il + al + pl - old, a->argc += 1 + (al != 0) + !old;
@@ -1552,8 +1577,10 @@ static long args_in(Args *a, uint64_t uvec, int *count) /* a vector of strings i
     for (uint64_t ptr; uvec; uvec += 8, (*count)++) {
         if (copy_in(&ptr, uvec, 8)) return -EFAULT;
         if (!ptr) break;
-        long l = copy_str(a->buf + a->len, ptr, a->cap - a->len);
-        if (l < 0) return l == -ENAMETOOLONG ? -E2BIG : l;
+        long l;
+        while ((l = copy_str(a->buf + a->len, ptr, a->cap - a->len)) == -ENAMETOOLONG)
+            if ((l = args_grow(a))) return l;
+        if (l < 0) return l;
         a->len += (uint64_t)l + 1;
     }
     return 0;
@@ -1578,7 +1605,7 @@ long proc_exec(Frame *f, int dirfd, uint64_t upath, uint64_t uargv, uint64_t uen
     Thread *t = me();
     Proc *p = t->proc;
     char *path = kmalloc(PATH_MAX), name[16], *exe = nullptr;
-    Args a = {.buf = kmalloc(ARG_MAX), .cap = ARG_MAX};
+    Args a = {.buf = kmalloc(64 * KiB), .cap = 64 * KiB};
     Space *s = nullptr, *old = p->space;
     Frame start;
     Cred cred = p->cred;
@@ -1587,6 +1614,7 @@ long proc_exec(Frame *f, int dirfd, uint64_t upath, uint64_t uargv, uint64_t uen
     if (r >= 0) r = args_in(&a, uargv, &a.argc);
     if (!r && !a.argc) a.buf[a.len++] = 0, a.argc = 1; /* (a program counts on having a name) */
     if (!r) r = args_in(&a, uenvp, &a.envc);
+    swap_ready(4 * MiB);
     uint64_t fl = spin_lock(&p->sig);
     p->execing++; /* nobody begins to trace it now */
     spin_unlock(&p->sig, fl);

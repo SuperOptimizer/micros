@@ -382,6 +382,25 @@ bool cgroup_tight(void)
     cgroup_put(g);
     return again;
 }
+bool memory_out(void) /* there is no more at all, for a page that the caller touched: the heaviest process ends for it. False: that is the caller himself, or nobody can */
+{
+    static Mutex one; /* at a time: else each that waits here ends another */
+    const uint64_t pages = pmm_total_bytes() / PAGE;
+    bool again = true;
+    while (!mutex_try(&one)) /* (it may be the caller who is to end) */
+        if (thread_sleep_until(now_ns() + 1000000, ATT_KILL) == INTERRUPTED) return false;
+    for (int i = 0; again && i < 500 && pmm_free_bytes() < RESERVE + 64 * PAGE && proc_going(nullptr); i++) again = thread_sleep_until(now_ns() + 1000000, ATT_KILL) != INTERRUPTED;
+    if (again && pmm_free_bytes() < RESERVE + 64 * PAGE) {
+        const int pid = proc_heaviest(nullptr, pages + swap_bytes(false) / PAGE);
+        again = pid && pid != this_thread()->proc->pid;
+        if (pmm_free_bytes() >= RESERVE + 64 * PAGE) return mutex_unlock(&one), true; /* (looking took a while) */
+        if (pid) kprintf("proc %d: out of memory, and it has most: killed (%lu KiB left, and %lu of swap)\n", pid, pmm_free_bytes() / KiB, swap_bytes(true) / KiB);
+        if (again) proc_kill(nullptr, pid, 0, 9);
+        for (int i = 0; again && i < 2000 && pmm_free_bytes() < RESERVE + 64 * PAGE && proc_there(pid); i++) again = thread_sleep_until(now_ns() + 1000000, ATT_KILL) != INTERRUPTED;
+    }
+    mutex_unlock(&one);
+    return again;
+}
 void cgroup_squeeze(void)
 {
     Thread *t = this_thread();
