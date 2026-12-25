@@ -174,7 +174,9 @@ static void options(void)
     clock_gettime(CLOCK_MONOTONIC, &from);
     CHECK(recv(d, big, 9, 0) < 0 && errno == EAGAIN && since(&from) >= 90 && since(&from) < 3000);
     long put = write(c, big, sizeof big), more = put; /* the buffers are small: it does not all go */
-    CHECK(put > 0 && put < (long)sizeof big && write(c, big, sizeof big) < 0 && errno == EAGAIN);
+    CHECK(put > 0 && put < (long)sizeof big);
+    for (int tries = 0; tries < 50 && (put = write(c, big, sizeof big)) > 0; tries++) more += put; /* (what the line lost may arrive only now, and then there is room for more) */
+    CHECK(put < 0 && errno == EAGAIN);
     wait.tv_usec = 0;
     CHECK(!setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait)); /* for as long as it takes: the line may lose some */
     for (long n; more > 0 && (n = read(s, big, sizeof big)) > 0;) more -= n;
