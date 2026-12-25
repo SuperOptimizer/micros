@@ -61,9 +61,15 @@ static void backwards(uint8_t (*d)[16], const uint8_t (*w)[16], uint32_t rounds)
 }
 bool crypt_can(void)
 {
+#ifdef __aarch64__
+    uint64_t v;
+    __asm__("mrs %0, id_aa64isar0_el1" : "=r"(v));
+    return v >> 4 & 15;
+#else
     uint32_t r[4];
     cpuid(1, 0, r);
     return r[2] >> 25 & 1;
+#endif
 }
 void crypt_free(Crypt *c)
 {
