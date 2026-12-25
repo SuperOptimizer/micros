@@ -104,7 +104,7 @@ real machine" is how to try, and what it will and will not do to the machine.
   a process, a group or one thread; SIGCHLD, SIGPIPE, faults a handler can catch; calls cut short with `EINTR` or made
   again (`SA_RESTART`), with what is left of their time; `alarm` and all interval timers, also by processor time used; real-time signals wait in line; `SIGIO` (`kernel/sigio.c`).
   A program that a signal ends leaves a core file, where `ulimit -c` allows it (`kernel/core.c`; `core_pattern` as on Linux, but for one that names a program).
-- **Files on disks:** volumes in our own format (`include/mfs.h`), found on any GPT partition, or disk without
+- **Files on disks:** volumes in our own format (`include/mfs.h`), found on any partition (of a GPT or of an older table), or disk without
   partitions, by their own mark, and put at `/LABEL`; no other partition is touched, and finding one writes nothing
   (`mount=off` leaves them alone too). They hold what the tree in memory does, and every call works on them alike.
   After a power cut a volume is as it was at some moment, never in between: nothing to repair, no check to run. What
@@ -126,6 +126,9 @@ real machine" is how to try, and what it will and will not do to the machine.
   64 bit, `flex_bg`, `meta_bg`, `orphan_file`; files with the old indirect blocks. A disk with something else (`bigalloc`, `inline_data`, encryption, quotas, `casefold`,
   fast commits), and one without extents (ext2, ext3), is left alone, and the kernel says why. An indexed directory loses its index when it changes (`e2fsck -D` makes
   one); attributes of files with names are kept, but not shown.
+- **FAT** (`kernel/fat.c`), 12, 16 and 32, with long names: `mount -t vfat`, as for `/boot/efi`, which Ubuntu mounts at every start, and for USB sticks; never without being asked. `uid=`, `gid=`, `umask=`, `fmask=`,
+  `dmask=` and `quiet` are as on Linux, names are UTF-8, and "a" is "A". `fsync` and `sync` can be relied on, and after a power cut the most that is left wrong is clusters that are nobody's, or a file that was being renamed with
+  both its names. Not here: exFAT, and names of more than 255 bytes.
 - **Volumes from within:** every disk and partition is a file in `/dev` (`/dev/nvme0n1p4`; `/proc/partitions` lists them), read and
   written as on Linux, any bytes at any place. `mount` and `umount` are Linux's calls: a volume goes to `/LABEL`, or in place of
   any directory, and `/proc/mounts` says which are where. One that somebody has a file of open, or is in, stays (`EBUSY`); when it
@@ -144,7 +147,7 @@ real machine" is how to try, and what it will and will not do to the machine.
   No partition is moved or altered by adding or removing another, whoever made it; a power cut leaves the table from before or the one after. While a volume
   on a disk is mounted, or somebody has a partition of it open, its table stays as it is. A program that writes a table itself tells the kernel as on
   Linux (`BLKRRPART`).
-- **Mounts as on Linux:** beside volumes, `tmpfs` (`size=` is shown, not held to), `proc`, `sysfs`, `devtmpfs`, `devpts` and `cgroup2`; a directory in a second place
+- **Mounts as on Linux:** beside volumes, `tmpfs` (which holds no more than its `size=`), `proc`, `sysfs`, `devtmpfs`, `devpts` and `cgroup2`; a directory in a second place
   (`MS_BIND`, with what is mounted below it or not), one moved, read-only or without devices, programs or setuid; what is mounted at one place showing up at others
   (shared, slave, private), `umount` of what is still in use (`MNT_DETACH`), `pivot_root`; also in steps, by open files (`fsopen`, `fsmount`, `open_tree`, `move_mount`, `mount_setattr`; `kernel/mountfd.c`). A process may have mounts of its own (`unshare`, `clone` and `setns` with
   `CLONE_NEWNS`). `root=nvme0n1p2`, or `root=LABEL=name`, on the command line makes a volume `/`, and `init=` says which program on it is first.
@@ -271,8 +274,8 @@ On Linux `MCC=../microc/build/stage0/mcc microbuild` uses mcc for the kernel and
 do. The code is about a third larger than clang's; how fast it is has not been measured. No linker for Windows executables is needed,
 though firmware wants one of those: the loader is linked like any other program, and its first bytes are the headers, by hand (`boot/head.S`).
 
-Not there yet: changing the partitions
-of a disk that has a volume mounted. What is not under a volume's name is gone at reboot.
+Not there yet: changing the partitions of a disk that has a volume mounted; swap; ext4 with blocks of less than 4 KiB (which `mkfs.ext4` makes on a volume of less than 512 MiB, unless told `-b 4096`);
+`chattr`'s flags; time namespaces; `SCHED_DEADLINE`; Landlock. What is not under a volume's name is gone at reboot.
 
 ## On a real machine
     microbuild :usb                                         # build/micros.img, 64 MiB
@@ -389,7 +392,7 @@ record the disk is put together as it could have been left, with any part of wha
 which shares no code with the kernel, must find there exactly what the finished steps left. (A kernel with any one of
 its flushes taken out, or that gives freed blocks out too early, or trims them before the change that frees them is on the disk
 or while they are being given out again, fails it.) That believes a drive that says it has flushed, and that
-a drive's sectors are old or new. `:crashtest4` does the same to an ext4, where `e2fsck` has to recover the journal and find
+a drive's sectors are old or new. `:crashtestfat` does the same to a FAT, of another kind each time, whose files lie about as others may have left them; `:crashtest4` to an ext4, where `e2fsck` has to recover the journal and find
 nothing else (its first block is taken to be written whole, as Linux takes it). Of trims only QEMU's drive and microemu's have seen any (a volume's image is then as small as what is in it), so whether
 they make a real one any faster, or for a moment slower, is not known. Damage to a volume's log is noticed by checksum, and the volume is then left alone, except that a
 bad block at the log's very end cannot be told from a power cut; one of the two super blocks can be lost. Files' data has
@@ -438,7 +441,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/fs.c          the file tree, descriptors and the file system calls; pipe.c: pipes; initrd.c: the archive it starts as;
                          mount.c: what is mounted where, and for whom; inotify.c: who hears of what happens to files; kmsg.c: what the kernel has said
     kernel/cgroup.c      control groups; tests/glibc/service.c: these, as a service manager uses them; mounts.c: mounts
-    kernel/mfs.c         volumes: the log, free blocks, mounting; ext4.c: Linux's, by the same means; vol.h: what the two share; cache.c: files' contents on them; share.c: these, mapped by programs; part.c: disks and partitions, also as files in /dev
+    kernel/mfs.c         volumes: the log, free blocks, mounting; ext4.c: Linux's, by the same means; fat.c: FAT; vol.h: what the two share; cache.c: files' contents on them; share.c: these, mapped by programs; part.c: disks and partitions, also as files in /dev
     user/gpu.c           which GPU is there; include/vfio.h: how a program opens a device; tests/glibc/vfio.c, tests/vfio.sh: devices to try that on
     user/vol.c           volumes from within, for people; tests/glibc/mount.c: what they are put through
     kernel/locks.c       locks on files
@@ -446,7 +449,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/uring.c       io_uring; aio.c: libaio's calls, each done at once
     kernel/epoll.c       epoll and eventfd; tty.c: the terminal
     kernel/test.c        the self tests; tests/run.sh runs them; tools/mkdisk.py makes their disk
-    tools/mfs.py         volumes from Linux; tests/crash.py: the power cuts (tests/glibc/crash.c is what is interrupted); tests/ext4.sh, ext4.py, ext4attrs.py: ext4, by Linux's tools
+    tools/mfs.py         volumes from Linux; tests/crash.py: the power cuts (tests/glibc/crash.c is what is interrupted); tests/ext4.sh, ext4.py, ext4attrs.py: ext4, by Linux's tools; vfat.py: FAT, by a reader of our own (and `fsck.fat`, where there is one)
     tests/linux.sh       TCP against Linux's: linux.py the Linux end, tests/glibc/peer.c the program here
     tests/tools/         mcc, microbuild and git on micros and on Linux: run.sh, and work.sh, what they are to do
     tests/git.sh         git on micros and its servers on Linux: names.py has DHCP, DNS and git over HTTPS
