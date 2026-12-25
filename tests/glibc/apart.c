@@ -422,8 +422,8 @@ static int clocks(void)
         struct timespec t, z = {0};
         const double before = at(1, 1);
         clock_gettime(1, &t), t.tv_sec += t.tv_nsec >= 950000000, t.tv_nsec = (t.tv_nsec + 50000000) % 1000000000;
-        CHECK(!clock_nanosleep(1, TIMER_ABSTIME, &t, NULL) && at(1, 1) - before >= 0.049 && at(1, 1) - before < 30);
-        CHECK(!clock_nanosleep(1, TIMER_ABSTIME, &z, NULL));
+        CHECK(!syscall(230 /* clock_nanosleep */, 1, 1 /* until then */, &t, NULL) && at(1, 1) - before >= 0.049 && at(1, 1) - before < 30);
+        CHECK(!syscall(230, 1, 1, &z, NULL));
         double up = 0;
         FILE *u = fopen("/proc/uptime", "r");
         CHECK(u && fscanf(u, "%lf", &up) == 1 && up - b >= 6999999 && up - b < 7001000);
