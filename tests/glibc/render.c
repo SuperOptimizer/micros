@@ -2,6 +2,9 @@
    jobs do nothing but be over; with a GPU they are "write value" jobs, and what they wrote is looked at.
      render [all]    everything
      render facts    what it says of itself */
+#ifndef __aarch64__
+int main(void) { return 0; } /* (there is no such device, and mcc's library and older ones have not what this needs) */
+#else
 #include <drm/drm.h>
 #include <drm/panfrost_drm.h>
 #include <errno.h>
@@ -336,3 +339,4 @@ int main(int n, char **a)
     printf("render: %s%s\n", bad ? "FAILED" : "ok", dry ? " (no GPU behind it)" : "");
     return bad != 0;
 }
+#endif
