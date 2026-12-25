@@ -11,6 +11,31 @@ static uint64_t mix(uint64_t x)
     return x ^ x >> 31;
 }
 
+#ifdef __aarch64__ /* all 32 of them, whole, and the rounding mode */
+int main(int argc, char **argv)
+{
+    uint64_t seed = argc > 1 ? (uint64_t)argv[1][0] : 1, in[64], out[64], mode = (seed & 3) << 22, got;
+    for (int i = 0; i < 64; i++) in[i] = mix(seed << 8 | (uint64_t)i);
+#define ALL(op, at) op " q0, q1, [" at "]\n" op " q2, q3, [" at ", #32]\n" op " q4, q5, [" at ", #64]\n" op " q6, q7, [" at ", #96]\n" \
+    op " q8, q9, [" at ", #128]\n" op " q10, q11, [" at ", #160]\n" op " q12, q13, [" at ", #192]\n" op " q14, q15, [" at ", #224]\n" \
+    op " q16, q17, [" at ", #256]\n" op " q18, q19, [" at ", #288]\n" op " q20, q21, [" at ", #320]\n" op " q22, q23, [" at ", #352]\n" \
+    op " q24, q25, [" at ", #384]\n" op " q26, q27, [" at ", #416]\n" op " q28, q29, [" at ", #448]\n" op " q30, q31, [" at ", #480]\n"
+    __asm__ volatile("msr fpcr, %[mode]\n" ALL("ldp", "%[in]")
+                     "mov w9, #300\n"
+                     "1: mov x8, #124\n" /* sched_yield */
+                     "svc #0\n"
+                     "mov w10, #0x8000\n lsl w10, w10, #2\n"
+                     "2: subs w10, w10, #1\n b.ne 2b\n"
+                     "subs w9, w9, #1\n b.ne 1b\n" ALL("stp", "%[out]")
+                     "mrs %[got], fpcr\n msr fpcr, xzr\n"
+                     : [got] "=&r"(got) : [in] "r"(in), [out] "r"(out), [mode] "r"(mode)
+                     : "x0", "x8", "x9", "x10", "cc", "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+                       "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
+    for (int i = 0; i < 64; i++) CHECK(out[i] == in[i]);
+    CHECK(got == mode);
+    return 0;
+}
+#else
 #ifdef SELF /* its assembler has no AVX: the lower halves, then */
 #define MOV  "movdqu"
 #define REG  "xmm"
@@ -60,3 +85,4 @@ int main(int argc, char **argv)
     CHECK(y == x && (got & 0xffc0) == mxcsr);
     return 0;
 }
+#endif

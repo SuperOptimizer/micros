@@ -188,6 +188,9 @@ void sig_exec(Proc *p, Thread *t)
 
 /* ---- a handler's call and its return ---- */
 
+#ifdef __aarch64__
+#include "arm64/sigframe.h"
+#else
 typedef struct {
     uint64_t r8, r9, r10, r11, r12, r13, r14, r15, rdi, rsi, rbp, rbx, rdx, rax, rcx, rsp, rip, rflags;
     uint16_t cs, gs, fs, ss;
@@ -218,10 +221,11 @@ void fp_sanitize(uint8_t *x)
 static void fp_reset(Thread *t) /* as a new program finds them */
 {
     uint64_t f = irq_save();
-    memset(t->xsave, 0, xsave_size), *(uint32_t *)((char *)t->xsave + 24) = 0x1f80;
+    memset(t->xsave, 0, xsave_size), fp_fresh(t->xsave);
     xrstor(t->xsave), this_cpu()->fpu = t;
     irq_restore(f);
 }
+#endif
 void sig_info_out(int32_t v[32], int sig, const SigInfo *info)
 {
     memset(v, 0, 128);
@@ -248,6 +252,68 @@ void sig_mask_set(Thread *t, uint64_t mask)
     else set_mask(t->proc, t, mask);
     spin_unlock(&t->proc->sig, f);
 }
+#ifdef __aarch64__
+/* The thread's registers onto its stack, and the thread into the handler. False: there was no stack to put them on. */
+static bool frame_push(Thread *t, Frame *f, int sig, const SigInfo *info, const SigAct *act)
+{
+    Proc *p = t->proc;
+    const bool fault = (FAULTS & BIT(sig)) && info->code > 0;
+    uint64_t sp = f->rsp, fl;
+    if ((act->flags & SA_ONSTACK) && t->alt_size && !on_altstack(t, sp)) sp = t->alt_sp + t->alt_size;
+    const uint64_t at = DOWN(sp - sizeof(SigFrame), 16);
+    SigFrame *s = kzalloc(sizeof *s); /* (too much for our stack) */
+    if (!s) return false;
+    fl = spin_lock(&p->sig);
+    const uint64_t mask = t->restore_mask ? t->sigsaved : t->sigmask;
+    spin_unlock(&p->sig, fl);
+    if (!f->x0_set) f->x[0] = f->rax, f->x0_set = true; /* what the call has said is the program's now */
+    sig_info_out(s->info, sig, info);
+    s->ss_sp = t->alt_sp, s->ss_flags = !t->alt_size ? 2 : on_altstack(t, f->rsp) ? 1 : 0, s->ss_size = t->alt_size, s->mask = mask;
+    s->mc.fault = fault ? info->val : 0, memcpy(s->mc.x, f->x, sizeof s->mc.x), s->mc.sp = f->rsp, s->mc.pc = f->rip, s->mc.pstate = f->pstate;
+    fl = irq_save();
+    xsave(t->xsave);
+    s->mc.fp.magic = 0x46508001, s->mc.fp.size = 528, memcpy(s->mc.fp.v, t->xsave, 512), memcpy(&s->mc.fp.fpsr, (char *)t->xsave + 512, 8);
+    irq_restore(fl);
+    s->record[0] = f->x[29], s->record[1] = f->x[30];
+    const bool ok = act->handler < USER_END && !copy_out(at, s, sizeof *s);
+    kfree(s);
+    if (!ok) return false;
+    fl = spin_lock(&p->sig);
+    t->restore_mask = false;
+    set_mask(p, t, mask | act->mask | (act->flags & SA_NODEFER ? 0 : BIT(sig)));
+    spin_unlock(&p->sig, fl);
+    f->x[0] = (uint64_t)sig, f->x[1] = at + offsetof(SigFrame, info), f->x[2] = at + offsetof(SigFrame, flags);
+    f->x[29] = at + offsetof(SigFrame, record), f->x[30] = act->flags & SA_RESTORER ? act->restorer : VDSO + (uint64_t)(vdso_sigreturn - vdso_image);
+    f->rsp = at, f->rip = act->handler, f->pstate = 0;
+    fp_reset(t);
+    return true;
+}
+static long sig_return(Thread *t, Frame *f)
+{
+    Proc *p = t->proc;
+    SigFrame *s = kmalloc(sizeof *s);
+    if (!s || (f->rsp & 15) || copy_in(s, f->rsp, sizeof *s) || s->mc.pc >= USER_END) {
+        kfree(s);
+        kprintf("proc %d (%s): no signal frame to return through at %lx: killed, signal %d\n", p->pid, p->name, f->rsp, SIGSEGV);
+        proc_exit(SIGSEGV);
+    }
+    uint64_t fl;
+    if (s->mc.fp.magic == 0x46508001) {
+        fl = irq_save();
+        memcpy(t->xsave, s->mc.fp.v, 512), memcpy((char *)t->xsave + 512, &s->mc.fp.fpsr, 8);
+        xrstor(t->xsave), this_cpu()->fpu = t;
+        irq_restore(fl);
+    }
+    memcpy(f->x, s->mc.x, sizeof f->x);
+    f->rsp = s->mc.sp, f->rip = s->mc.pc, f->pstate = s->mc.pstate & 0xf0000000, f->x0_set = true;
+    fl = spin_lock(&p->sig);
+    t->restore_mask = false;
+    set_mask(p, t, s->mask);
+    spin_unlock(&p->sig, fl);
+    kfree(s);
+    return 0;
+}
+#else
 /* The thread's registers onto its stack, and the thread into the handler. False: there was no stack to put them on. */
 static bool frame_push(Thread *t, Frame *f, int sig, const SigInfo *info, const SigAct *act)
 {
@@ -311,6 +377,8 @@ static long sig_return(Thread *t, Frame *f)
     spin_unlock(&p->sig, fl);
     return 0;
 }
+
+#endif
 
 bool cut_short(const Frame *f) { return (long)f->rax == -ERESTART || (long)f->rax == -ENOHAND || (long)f->rax == -EREST; }
 void sig_deliver(Frame *f, long nr)
@@ -380,7 +448,7 @@ void sig_deliver(Frame *f, long nr)
         t->due = 0;
         if (nr >= 0 && cut_short(f)) { /* the call the signal cut short: again after the handler, or failed */
             if ((act.flags & SA_RESTART) && (long)f->rax == -ERESTART)
-                f->rax = (uint64_t)nr, f->rip -= 2;
+                call_again(f, nr);
             else
                 f->rax = (uint64_t)-EINTR;
         }
@@ -396,7 +464,7 @@ void sig_deliver(Frame *f, long nr)
         }
         if (t->traced) trace_handler();
     }
-    if (nr >= 0 && cut_short(f)) f->rax = (uint64_t)nr, f->rip -= 2; /* nothing ran: the call as if never interrupted */
+    if (nr >= 0 && cut_short(f)) call_again(f, nr); /* nothing ran: the call as if never interrupted */
 }
 
 /* ---- alarms and timers ---- */

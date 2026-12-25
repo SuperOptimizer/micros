@@ -98,6 +98,27 @@ CR_RW(2)
 CR_RW(3)
 CR_RW(4)
 
+static inline void tlb_all(void) /* the kernel's too */
+{
+    uint64_t cr4 = rdcr4();
+    wrcr4(cr4 & ~(1ull << 7));
+    wrcr4(cr4);
+}
+static inline void tlb_user(void) { wrcr3(rdcr3()); }
+static inline bool large_1g(void) /* there are pages of 1 GiB */
+{
+    uint32_t r[4];
+    cpuid(0x80000001, 0, r);
+    return r[3] >> 26 & 1;
+}
+/* A new program's registers, in an area of zeroes: that is each one's initial state, but MXCSR is always taken from here. */
+static inline void fp_fresh(void *area) { *(uint32_t *)((char *)area + 24) = 0x1f80; }
+static inline void code_sync(const void *, uint64_t) {}
+/* the system call that was cut short, made again */
+static inline void call_again(Frame *f, long nr) { f->rax = (uint64_t)nr, f->rip -= 2; }
+/* out of QEMU, by its isa-debug-exit device: with 2 * code + 1 */
+static inline void emu_leave(int code) { outl(0xf4, (uint32_t)code); }
+
 static inline void invlpg(uint64_t va) { __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory"); }
 static inline void cpu_relax(void) { __asm__ volatile("pause"); }
 static inline void cpu_halt(void) { __asm__ volatile("hlt"); }

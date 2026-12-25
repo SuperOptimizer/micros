@@ -76,15 +76,23 @@ int main(int argc, char **argv)
     unsigned long r0[2] = {0}, r1[2] = {0};
     CHECK(sys(SYS_getrandom, r0, 16, 0) == 16 && sys(SYS_getrandom, r1, 16, 0) == 16 && r0[0] != r1[0] && r0[1] != r1[1]);
 
+#ifdef __aarch64__
+    unsigned long tls = 0x1234, v;
+    __asm__ volatile("msr tpidr_el0, %1\n mov x8, #124\n svc #0\n mrs %0, tpidr_el0" : "=r"(v) : "r"(tls) : "x0", "x8", "memory");
+    CHECK(v == 0x1234);
+#define MACHINE "aarch64"
+#else
+#define MACHINE "x86_64"
     static unsigned long tls[4] = {0, 0x1234};
     unsigned long fs = 0, v;
     CHECK(!sys(SYS_arch_prctl, 0x1002, tls) && !sys(SYS_arch_prctl, 0x1003, &fs) && fs == (unsigned long)tls);
     __asm__("mov %%fs:8, %0" : "=r"(v));
     CHECK(v == 0x1234);
     CHECK(sys(SYS_arch_prctl, 0x1002, 0xffff800000000000) < 0); /* a base in the kernel's half */
+#endif
 
     char un[390];
-    CHECK(!sys(SYS_uname, un) && !strcmp(un, "Linux") && !strcmp(un + 4 * 65, "x86_64"));
+    CHECK(!sys(SYS_uname, un) && !strcmp(un, "Linux") && !strcmp(un + 4 * 65, MACHINE));
     CHECK(deep(3) == 19);
     print("sys: ok\n");
     return 42;

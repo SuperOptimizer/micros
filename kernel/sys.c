@@ -567,7 +567,7 @@ static long sys_getrandom(uint64_t buf, uint64_t n, uint64_t flags)
 }
 static long sys_uname(uint64_t buf)
 {
-    char names[6][65] = {"Linux" /* whose system calls these are */, "", "6.6.0-micros", "micros", "x86_64", ""};
+    char names[6][65] = {"Linux" /* whose system calls these are */, "", "6.6.0-micros", "micros", ELF_NAME, ""};
     uts_name(false, names[1]), uts_name(true, names[5]);
     if ((this_thread()->proc->persona & 0xff) == 8) strlcpy(names[4], "i686", 65); /* LINUX32: only the name is another */
     return copy_out(buf, names, sizeof names);
@@ -903,6 +903,9 @@ static long call(Frame *f) /* the call it was, or -1 if it is not one to be made
         return -1;
     }
     uint64_t nr = f->rax, arg[6] = {f->rdi, f->rsi, f->rdx, f->r10, f->r8, f->r9}; /* (as whoever traces it has left them) */
+#ifdef __aarch64__
+    arm_call(nr, arg);
+#endif
     if (p->pids->level) numbers_in(nr, arg);
     const uint64_t a = arg[0], b = arg[1], c = arg[2], d = arg[3], zero[18] = {0};
     switch (nr) {
@@ -1024,6 +1027,9 @@ static long call(Frame *f) /* the call it was, or -1 if it is not one to be made
     }
     if (r == -EINTR && (nr == 7 || nr == 35 || nr == 202 || nr == 230)) r = -EREST; /* poll, sleeps and futexes; select, pause and their like: a stop does not end them */
     if (r == -EINTR && (nr == 23 || nr == 34 || nr == 130 || nr == 270 || nr == 271)) r = -ENOHAND;
+#ifdef __aarch64__
+    r = arm_said(nr, arg, r);
+#endif
     f->rax = (uint64_t)r;
     return (long)nr;
 }

@@ -12,7 +12,13 @@ static Proc *all;
 static Proc *dead; /* ended and nobody's to wait for: the reaper's */
 static Thread *dead_threads; /* threads that ended before their process: the reaper's too, linked by pnext */
 static WaitQ dead_wait;
+#ifdef __aarch64__
+extern char ucopy_end[], ucopy_fixup[];
+#define IN_UCOPY(pc) ((pc) >= (uint64_t)ucopy && (pc) < (uint64_t)ucopy_end)
+#else
 extern char ucopy_faultq[], ucopy_fault[], ucopy_fixup[];
+#define IN_UCOPY(pc) ((pc) == (uint64_t)ucopy_fault || (pc) == (uint64_t)ucopy_faultq)
+#endif
 
 static Proc *of(int pid) /* procs held */
 {
@@ -1168,7 +1174,7 @@ bool proc_trap(Frame *f)
     int there = 0;
     if (f->vec == 14 && p) {
         Space *s = p->space;
-        bool copying = !(f->cs & 3) && (f->rip == (uint64_t)ucopy_fault || f->rip == (uint64_t)ucopy_faultq); /* the kernel, for it */
+        bool copying = !(f->cs & 3) && IN_UCOPY(f->rip); /* the kernel, for it */
         if ((!(f->err & 1) || (f->err & 0xb) == 3) && addr < USER_END && ((f->cs & 3) || copying)) { /* nothing there, or not to be written to: is something promised, or a fork's? */
             if (f->rflags & 0x200) irq_on(); /* (off if the kernel copies with a lock held) */
             there = touch(s, addr, f->err & 2 ? PTE_W : 0, f->err & 16);
@@ -1214,7 +1220,11 @@ bool proc_trap(Frame *f)
     if (f->rip < USER_MIN) { /* it went where no program is: what it came from may be on its stack still */
         uint64_t w[8] = {0};
         copy_in(w, f->rsp - 16, sizeof w);
+#ifndef __aarch64__
         kprintf(" from? sp %lx, before it %lx %lx, on it %lx %lx %lx %lx %lx %lx; ax %lx bx %lx cx %lx dx %lx si %lx di %lx bp %lx r11 %lx\n", f->rsp, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], f->rax, f->rbx, f->rcx, f->rdx, f->rsi, f->rdi, f->rbp, f->r11);
+#else
+        kprintf(" from? lr %lx sp %lx, on it %lx %lx %lx %lx\n", f->x[30], f->rsp, w[2], w[3], w[4], w[5]);
+#endif
     }
     irq_on();
     proc_exit(core_dump(-1, sig, &(SigInfo){.code = code, .val = addr}) ? sig | 0x80 : sig);
@@ -1241,7 +1251,10 @@ static uint64_t stack_build(Space *s, const char *path, const Args *a, const Loa
     uint32_t id[4], id7[4];
     cpuid(1, 0, id);
     cpuid(7, 0, id7);
-    uint64_t plen = strlen(path) + 1, strings = UP(a->len + plen + 7 + 16, 16), rnd[2] = {rand64(), rand64()};
+#ifdef __aarch64__
+    id[3] = arm_hwcap();
+#endif
+    uint64_t plen = strlen(path) + 1, strings = UP(a->len + plen + sizeof ELF_NAME + 16, 16), rnd[2] = {rand64(), rand64()};
     uint64_t aux[][2] = {{3, l->phdr}, {4, PHDR_SIZE}, {5, l->phnum}, {6, PAGE}, {7, l->base}, {8, 0}, {9, l->entry}, {11, uid_said(c->uid)}, {12, uid_said(c->euid)}, {13, gid_said(c->gid)},
                          {14, gid_said(c->egid)}, {16, id[3]},   {17, 100},  {23, c->raised},   {25, 0},   {26, id7[1] & 1 ? 2 : 0 /* fs and gs bases can be set in user mode */},
                          {15, 0},   {31, 0},   {33, VDSO},        {0, 0}};
@@ -1262,8 +1275,8 @@ static uint64_t stack_build(Space *s, const char *path, const Args *a, const Loa
     s->args[2] = at;
     w += a->envc ? 1 : 2; /* the vectors' ends: zeroes already */
     for (unsigned i = 0; i < countof(aux); i++) { /* the three that point at strings: the file's name, the platform's, random bytes */
-        const void *src = aux[i][0] == 31 ? (const void *)path : aux[i][0] == 15 ? (const void *)"x86_64" : aux[i][0] == 25 ? (const void *)rnd : nullptr;
-        size_t n = aux[i][0] == 31 ? plen : aux[i][0] == 15 ? 7 : 16;
+        const void *src = aux[i][0] == 31 ? (const void *)path : aux[i][0] == 15 ? (const void *)ELF_NAME : aux[i][0] == 25 ? (const void *)rnd : nullptr;
+        size_t n = aux[i][0] == 31 ? plen : aux[i][0] == 15 ? sizeof ELF_NAME : 16;
         if (src) memcpy(img + (at - base), src, n), aux[i][1] = at, at += n;
     }
     static_assert(sizeof aux <= sizeof s->aux);
@@ -1645,7 +1658,7 @@ long proc_exec(Frame *f, int dirfd, uint64_t upath, uint64_t uargv, uint64_t uen
     p->space = s, p->exe = exe, cred.groups = p->cred.groups, p->cred = cred;
     if (cred.raised) p->pdeath = 0;
     user_root_set(s->root);
-    memset(t->xsave, 0, xsave_size), *(uint32_t *)((char *)t->xsave + 24) = 0x1f80; /* registers as a new program finds them */
+    memset(t->xsave, 0, xsave_size), fp_fresh(t->xsave); /* registers as a new program finds them */
     xrstor(t->xsave), this_cpu()->fpu = t;
     wrmsr(MSR_FS_BASE, 0), wrmsr(MSR_KERNEL_GS_BASE, 0);
     spin_unlock(&p->sig, fl);

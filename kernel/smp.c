@@ -2,11 +2,14 @@
    thread. One at a time: it is a few milliseconds a processor, once. */
 #include "k.h"
 
+#ifndef __aarch64__
 extern uint8_t ap_tramp[], ap_tramp_end[], tr_gdt[], tr_gdtr[], tr_far32[], tr_far64[], tr_32[], tr_64[], tr_cr3[], tr_stack[], tr_cpu[],
     tr_entry[];
+#endif
 #define AP_STACK (64 * KiB)
 
-static void ap_main(Cpu *c)
+void ap_main(Cpu *c);
+void ap_main(Cpu *c)
 {
     cpu_init(c);
     apic_init_cpu();
@@ -48,6 +51,13 @@ void smp_call(void (*fn)(void *), void *arg)
     irq_restore(f);
 }
 
+#ifdef __aarch64__
+void smp_init(void)
+{
+    irq_set(VEC_CALL, call_irq, nullptr);
+    smp_start();
+}
+#else
 static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 static void put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 
@@ -99,3 +109,4 @@ void smp_init(void)
     if (page) vm_unmap(page, PAGE);
     kprintf("smp: %d of %d processors\n", up, acpi_ncpu);
 }
+#endif

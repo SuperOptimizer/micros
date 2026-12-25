@@ -358,7 +358,11 @@ static void test_user(void)
         const char *what;
         int signal;
     } faults[] = {{"null", 11}, {"kernel", 11}, {"readonly", 11}, {"none", 11}, {"noexec", 11}, {"unmapped", 11}, {"wild", 11},
+#ifdef __aarch64__ /* an instruction one may not have is an unknown one there */
+                  {"hlt", 4},   {"cli", 4},     {"port", 4},      {"cr3", 4},   {"int", 4},     {"ud", 4},        {"div", 8},
+#else
                   {"hlt", 11},  {"cli", 11},    {"port", 11},     {"cr3", 11},  {"int", 11},    {"ud", 4},        {"div", 8},
+#endif
                   {"abort", 6}, {"stack", 11}};
     int cpu = ncpu > 1 ? 1 : 0, nprocs = 0, rounds = 0;
     uint64_t before = 0;

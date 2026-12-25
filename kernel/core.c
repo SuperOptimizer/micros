@@ -57,9 +57,11 @@ static Regs *see(long nr) /* the running thread as it is; or null */
     uint64_t f = irq_save();
     xsave(t->xsave), memcpy(s->fp, t->xsave, xsave_size);
     irq_restore(f);
+#ifndef __aarch64__
     uint32_t lo, hi;
     __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
     memset(s->fp + 464, 0, 48), memcpy(s->fp + 464, (uint64_t[1]){lo | (uint64_t)hi << 32}, 8); /* (where Linux says which parts there are) */
+#endif
     return s;
 }
 bool core_wait(long nr) /* another thread writes what is left of the process: this one says how it is, and waits for the end */
@@ -94,7 +96,13 @@ static void status_of(Buf *b, const Proc *p, const Regs *s, int sig)
         uint64_t times[8], regs[27];
         int has_fp, pad2;
     } st = {.info = {sig}, .sig = (short)sig, .pending = s->t->sigpending | p->sigpending, .blocked = s->t->sigmask, .id = {s->t->nr[ns->level], p->parent ? num_in(p->parent->pids, p->parent->nr, ns) : 0, p->gr[ns->level], p->se[ns->level]},
+#ifdef __aarch64__
+            .regs = {f->x[0]}, .has_fp = 1};
+    memcpy(st.regs, f->x, MIN(sizeof st.regs, sizeof f->x)); /* (Linux's are 34: arm64/README) */
+    (void)s;
+#else
             .regs = {f->r15, f->r14, f->r13, f->r12, f->rbp, f->rbx, f->r11, f->r10, f->r9, f->r8, f->rax, f->rcx, f->rdx, f->rsi, f->rdi, (uint64_t)s->nr, f->rip, f->cs, f->rflags, f->rsp, f->ss, s->fs, s->gs, 0, 0, 0, 0}, .has_fp = 1};
+#endif
     static_assert(sizeof st == 336);
     note(b, "CORE", 1, &st, sizeof st);
 }

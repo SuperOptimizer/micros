@@ -175,10 +175,17 @@ static void *carry(void *arg)
     long id = (long)arg, bad = 0;
     int was = sched_getcpu();
     for (long i = 1; i <= 300; i++) {
-        long v = id << 32 | i, a, b, r = 35; /* nanosleep */
+        long v = id << 32 | i, a, b;
         struct timespec ts = {0, (id * 7 + i) % 5 * 20000};
+#ifdef __aarch64__
+        register long r __asm__("x0") = (long)&ts, x1 __asm__("x1") = 0, x8 __asm__("x8") = SYS_nanosleep;
+        __asm__ volatile("fmov d3, %3\n fmov d14, %3\n svc #0\n mov x9, %4\n1: subs x9, x9, #1\n b.ne 1b\n fmov %1, d3\n fmov %2, d14"
+                         : "+r"(r), "=&r"(a), "=&r"(b) : "r"(v), "r"(2000 + (id + i) % 7 * 20000), "r"(x1), "r"(x8) : "x9", "v3", "v14", "cc", "memory");
+#else
+        long r = 35; /* nanosleep */
         __asm__ volatile("movq %3, %%xmm3\n movq %3, %%xmm14\n syscall\n mov %4, %%rcx\n1: dec %%rcx\n jnz 1b\n movq %%xmm3, %1\n movq %%xmm14, %2"
                          : "+a"(r), "=&r"(a), "=&r"(b) : "r"(v), "r"(2000 + (id + i) % 7 * 20000), "D"(&ts), "S"(0L) : "rcx", "r11", "xmm3", "xmm14", "memory");
+#endif
         bad += a != v || b != v || r;
         int now = sched_getcpu();
         if (now != was) moves++;

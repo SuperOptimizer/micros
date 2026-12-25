@@ -1457,12 +1457,23 @@ static long sys_lseek(Proc *p, uint64_t fd, uint64_t off, uint64_t whence)
     return r;
 }
 
+#ifdef __aarch64__
+typedef struct {
+    uint64_t dev, ino;
+    uint32_t mode, nlink, uid, gid;
+    uint64_t rdev, pad, size;
+    uint32_t blksize, pad2;
+    uint64_t blocks, times[6], unused;
+} Stat;
+static_assert(sizeof(Stat) == 128);
+#else
 typedef struct {
     uint64_t dev, ino, nlink;
     uint32_t mode, uid, gid, pad;
     uint64_t rdev, size, blksize, blocks, times[6], unused[3];
 } Stat;
 static_assert(sizeof(Stat) == 144);
+#endif
 uint64_t node_dev(const Node *n) { return n->vol ? n->vol->dev : n->dev ? n->dev : 1; }
 static void stat_node(Stat *s, Node *n)
 {

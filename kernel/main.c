@@ -124,7 +124,7 @@ void kmain(BootInfo *bi)
 void emu_exit(int code)
 {
     if (!(cpu_features & CPU_HYPERVISOR)) return;
-    outl(0xf4, (uint32_t)code);
+    emu_leave(code);
     for (;;) {
         irq_off();
         cpu_halt();

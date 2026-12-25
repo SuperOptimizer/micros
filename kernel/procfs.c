@@ -17,6 +17,7 @@ void knob_said(const char *name, char *to, size_t cap)
     mutex_unlock(&knob);
 }
 
+#ifndef __aarch64__
 /* The features of cpuid under the names Linux gives them, which are what programs look for: a register's bits from 0 up,
    "-" where a bit has no name or is something that this kernel does not turn on for programs (AMX, protection keys). */
 static const struct {
@@ -79,6 +80,7 @@ static size_t cpu_text(char *t, size_t cap) /* all but its number, which is all 
 #undef SAY
     return n;
 }
+#endif
 void say(Text *x, const char *fmt, ...)
 {
     for (;;) {
@@ -111,9 +113,21 @@ static void cpuinfo(Text *x)
         x->bad = true;
         return;
     }
+#ifdef __aarch64__ /* they need not all be of a kind */
+    static const char *const names[] = {"fp", "asimd", "evtstrm", "aes", "pmull", "sha1", "sha2", "crc32", "atomics", "fphp", "asimdhp", "cpuid", "asimdrdm", "jscvt", "fcma", "lrcpc", "dcpop", "sha3", "sm3", "sm4", "asimddp"};
+    size_t n = 0;
+    for (unsigned i = 0; i < countof(names); i++)
+        if (arm_hwcap() >> i & 1) n += (size_t)ksnprintf(one + n, CPU - n, " %s", names[i]);
+    one[n] = 0;
+    for (int i = 0; i < ncpu; i++)
+        if (cpus[i] && atomic_load(&cpus[i]->online))
+            say(x, "processor\t: %d\nBogoMIPS\t: %lu.%02lu\nFeatures\t:%s\nCPU implementer\t: 0x%02x\nCPU architecture: 8\nCPU variant\t: 0x%x\nCPU part\t: 0x%03x\nCPU revision\t: %u\n\n", i,
+                tsc_hz / 500000, tsc_hz / 5000 % 100, one, arm_midr[i] >> 24, arm_midr[i] >> 20 & 15, arm_midr[i] >> 4 & 0xfff, arm_midr[i] & 15);
+#else
     one[cpu_text(one, CPU)] = 0;
     for (int i = 0; i < ncpu; i++)
         if (cpus[i] && atomic_load(&cpus[i]->online)) say(x, "processor\t: %d\n%s", i, one);
+#endif
     kfree(one);
 }
 static void part_line(Blk *b, uint64_t rdev, void *arg)
