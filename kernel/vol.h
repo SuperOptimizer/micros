@@ -61,6 +61,7 @@ bool put_bits(uint64_t *bits, uint32_t from, uint32_t n, bool set); /* false: so
 bool ext4_is(const uint8_t *two); /* the disk's first two blocks */
 Ext4 *ext4_open(Load *l, const uint8_t *two, const char **bad); /* v has its disk, name, p->io: the rest of v is filled in, files and all. Null: *bad */
 long ext4_commit(Vol *v, const uint8_t *recs, size_t n, Runs *frees /* and what it frees itself is added */);
+long ext4_grow(Vol *v, uint64_t to /* blocks */);
 long ext4_rest(Vol *v); /* everything is in its place, and the journal empty: as if it had been unmounted. The next change opens it again */
 void ext4_free(Ext4 *x);
 uint64_t ext4_ino(Vol *v); /* lock held: a number for a new file, or 0: there is none */

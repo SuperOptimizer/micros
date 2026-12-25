@@ -29,5 +29,6 @@ for p in $pids; do wait "$p" || r=1; done
 pids=
 one before -O '^metadata_csum,^64bit' & pids="$pids $!"
 one small -O 'meta_bg,^resize_inode' -N 8000 -I 128 & pids="$pids $!"
+one fewer -g 32168 & pids="$pids $!" # (as mke2fs has it for some sizes: a group is less than its bits are for)
 for p in $pids; do wait "$p" || r=1; done
 exit $r

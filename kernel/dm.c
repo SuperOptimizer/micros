@@ -623,6 +623,12 @@ static long dm_ioctl(File *, uint64_t what, uint64_t arg)
     return r;
 }
 const FileOps dm_ops = {.name = "device-mapper", .ioctl = dm_ioctl};
+const char *dm_name(const Blk *b, char *to, size_t cap) /* what it is called in /dev: "mapper/NAME", or of another disk what that is called */
+{
+    for (const Dm *d = all; d; d = d->next)
+        if (d->top == b) return ksnprintf(to, cap, "mapper/%s", d->name), to;
+    return b->name;
+}
 bool dm_called(const Blk *b, const char *name) /* "mapper/NAME" or "VG/LV" */
 {
     for (const Dm *d = all; d; d = d->next) {

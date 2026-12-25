@@ -95,7 +95,11 @@ static void in_use(void)
     FAILS(umount("/"), EINVAL);
     FAILS(umount("/nowhere"), ENOENT);
     CHECK(put("/again/f2", "two", 3));
-    FAILS(open(dev, O_RDWR), EBUSY); /* nobody writes to what is mounted */
+    const int busy = open(dev, O_RDWR);
+    CHECK(busy >= 0);
+    FAILS(write(busy, "mfsvol1", 8), EBUSY); /* nobody writes to what is mounted */
+    CHECK(!close(busy));
+    FAILS(open(dev, O_RDONLY | O_EXCL), EBUSY);
     CHECK((fd = open(dev, O_RDONLY)) >= 0 && !close(fd));
     snprintf(here, sizeof here, "%s /again mfs rw", dev);
     CHECK(says("/proc/mounts", here) && says("/proc/self/mounts", here) && says("/proc/partitions", dev + 5));

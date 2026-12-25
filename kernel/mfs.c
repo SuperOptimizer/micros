@@ -625,6 +625,17 @@ long vol_commit(Vol *v)
     return r;
 }
 
+long vol_grow(Vol *v, uint64_t nblocks) /* as far as that, as its disk has got larger */
+{
+    if (!v->p->x) return -EOPNOTSUPP;
+    long r = vol_commit(v);
+    if (r) return r;
+    mutex_lock(&v->commit);
+    r = atomic_load(&v->failed) ? -EIO : ext4_grow(v, nblocks);
+    if (r == -EIO) mutex_lock(&v->lock), failed(v, "it could not be made larger"), mutex_unlock(&v->lock);
+    mutex_unlock(&v->commit);
+    return r;
+}
 bool vol_check(Vol *v)
 {
     disks_sync();
@@ -851,7 +862,6 @@ static bool is_wanted(const char *label, size_t most, const uint8_t *uuid)
 /* The volume on b, whole in memory and in no list yet; or null and why not. b is taken. */
 static Vol *load(Blk *b, const FatOptions *o, uint64_t *files, uint64_t *dirs, long *err)
 {
-    static uint64_t dev = 2;
     uint64_t io;
     *err = -EINVAL;
     if (b->nblocks < (kinds & SQUASH ? 1 : 16) * PAGE / b->block_size) return nullptr;
@@ -876,7 +886,7 @@ static Vol *load(Blk *b, const FatOptions *o, uint64_t *files, uint64_t *dirs, l
         kfree(v), page_free(io, 8);
         return nullptr;
     }
-    v->p = p, v->b = b, v->dev = ++dev, v->loading = true, v->next_ino = 2;
+    v->p = p, v->b = b, v->dev = part_rdev(b), v->loading = true, v->next_ino = 2;
     p->io = P2V(io), v->clu = 1, v->fat = fat, v->still = still, v->says = *o;
     if (best) p->slot = (int)(best - s), p->super = *best, p->super.label[31] = 0, v->nblocks = p->super.nblocks;
     else if (other) memcpy(p->super.label, e + 0x78, 16);
@@ -956,7 +966,7 @@ static long mount(Blk *b, const Place *over, bool top, const FatOptions *o)
         return err;
     }
     VolPrivate *p = v->p;
-    char other[NAME_MAX + 1], label[32];
+    char other[NAME_MAX + 1], label[32], as[136];
     strlcpy(label, p->super.label, sizeof label);
     for (char *c = label; *c; c++)
         if (*c == '/') *c = '_';
@@ -965,7 +975,7 @@ static long mount(Blk *b, const Place *over, bool top, const FatOptions *o)
     uint64_t left = (uint64_t)atomic_load(&v->nfree), used = p->log.used; /* (somebody may be at it as soon as it is there) */
     rw_lock(&vols_lock, true);
     strlcpy(v->label, label, sizeof v->label);
-    if (!(err = mount_vol(v, b->name, over, over || top ? nullptr : label, other))) enlist(v);
+    if (!(err = mount_vol(v, dm_name(b, as, sizeof as), over, over || top ? nullptr : label, other))) enlist(v);
     if (!err && (b->ro || v->still)) mutex_lock(&tree), v->sb->ro = true, mutex_unlock(&tree);
     if (!err && v->fat) {
         char *o = kmalloc(160);

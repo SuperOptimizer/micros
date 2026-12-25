@@ -1929,6 +1929,11 @@ static long node_ioctl(File *f, uint32_t what, uint64_t arg) /* of any file or d
     if (!disk || f->ops == &path_ops) return what == 0x40049409 && n && f->ops == &reg_ops ? -EOPNOTSUPP : -ENOTTY;
     switch (what) {
     case 0xc0185879: return fitrim(n->vol, arg);
+    case 0x40086610: { /* EXT4_IOC_RESIZE_FS: resize2fs, of what is mounted */
+        uint64_t to;
+        if (!n->vol->p) return -ENOTTY;
+        return !can(CAP_SYS_RESOURCE) ? -EPERM : mount_ro(f->mount) ? -EROFS : copy_in(&to, arg, 8) ? -EFAULT : vol_grow(n->vol, to);
+    }
     case 0xc020660b: return TYPE(n) == S_IFREG ? fiemap(n, arg) : -EOPNOTSUPP;
     case 0x40049409: case 0x4020940d: return -EOPNOTSUPP; /* FICLONE, FICLONERANGE: no two files share blocks here */
     }

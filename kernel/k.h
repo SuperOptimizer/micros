@@ -602,7 +602,7 @@ void parts_find(void);
 Blk *parts_first(void); /* the list itself: at the start only, when nobody changes it */
 void parts_each(void (*f)(Blk *b, uint64_t rdev, void *arg), void *arg);
 bool part_parted(const Blk *b); /* a disk that has a table */
-enum { TAKE_WRITE /* open to write: not what is mounted */, TAKE_CLAIM /* for oneself, for as long as it is open; other programs may still write to it */, TAKE_UNDER /* to make another disk of, others too may be */, TAKE_MOUNT };
+enum { TAKE_WRITE /* open to write: always; but as long as a volume is mounted from it nothing is written */, TAKE_CLAIM /* for oneself, for as long as it is open; other programs may still write to it */, TAKE_UNDER /* to make another disk of, others too may be */, TAKE_MOUNT };
 bool part_take(Blk *b, int how); /* false: something else has a part of it */
 void part_leave(Blk *b, int how);
 enum { BLK_MAJOR = 259 }; /* Linux's for such disks. No minor number is ever used again, so what an old one names is gone, and not another */

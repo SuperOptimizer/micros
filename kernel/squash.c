@@ -23,6 +23,7 @@ typedef struct {
 } Is;
 struct Squash {
     Vol *v;
+    uint64_t id; /* no other has had it since the start (as other volumes have been on the same disk) */
     First s;
     uint32_t *ids;
     Frag *frags;
@@ -45,7 +46,7 @@ typedef struct Loading { /* what is needed only while it is mounted */
 
 typedef struct {
     Mutex lock; /* what is in it */
-    uint64_t dev, at, used; /* (slots) */
+    uint64_t of, at, used; /* (picking); of: whose, or 0 */
     int users;
     bool good;
     uint8_t *b, *packed;
@@ -97,10 +98,10 @@ static bool part(Squash *q, uint64_t at, uint32_t size, uint32_t off, uint32_t n
         mutex_lock(&picking);
         for (unsigned i = 0; i < countof(slots) && !s; i++) {
             Slot *k = &slots[i];
-            if (k->dev == q->v->dev && k->at == at) s = k;
+            if (k->of == q->id && k->at == at) s = k;
             else if (!k->users && (!old || k->used < old->used)) old = k;
         }
-        if (!s && old) s = old, s->dev = q->v->dev, s->at = at, s->good = false; /* (nobody has it, so nobody has its lock) */
+        if (!s && old) s = old, s->of = q->id, s->at = at, s->good = false; /* (nobody has it, so nobody has its lock) */
         if (s) s->users++, s->used = ++clock;
         mutex_unlock(&picking);
         if (!s) thread_sleep(1000000);
@@ -121,7 +122,7 @@ static bool part(Squash *q, uint64_t at, uint32_t size, uint32_t off, uint32_t n
     mutex_unlock(&s->lock);
     mutex_lock(&picking);
     s->users--;
-    if (!ok && !s->users) s->dev = 0; /* (it is tried again) */
+    if (!ok && !s->users) s->of = 0; /* (it is tried again) */
     mutex_unlock(&picking);
     return ok;
 }
@@ -378,11 +379,12 @@ void squash_free(Squash *q)
 }
 Squash *squash_open(Load *l, const uint8_t *first, const char **bad)
 {
+    static atomic_ulong many;
     Squash *q = kzalloc(sizeof *q);
     Loading *m = q ? kzalloc(sizeof *m) : nullptr;
     if (!m) return kfree(q), *bad = "no memory", nullptr;
     const First *s = &q->s;
-    memcpy(&q->s, first, sizeof q->s), q->v = l->v, q->l = m;
+    memcpy(&q->s, first, sizeof q->s), q->v = l->v, q->l = m, q->id = atomic_fetch_add(&many, 1) + 1;
     const Blk *b = l->v->b;
     bool ok = true;
     if (s->block < PAGE || s->block > MiB || s->block & (s->block - 1) || 1u << (s->log & 31) != s->block || s->used > b->nblocks * b->block_size || s->used >> 38 || s->inode_at >= s->dir_at || s->dir_at > s->used || !s->ids)

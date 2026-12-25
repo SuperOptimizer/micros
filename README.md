@@ -126,6 +126,7 @@ real machine" is how to try, and what it will and will not do to the machine.
   64 bit, `flex_bg`, `meta_bg`, `orphan_file`; files with the old indirect blocks. A disk with something else (`bigalloc`, `inline_data`, encryption, quotas, `casefold`,
   fast commits), and one without extents (ext2, ext3), is left alone, and the kernel says why. An indexed directory loses its index when it changes (`e2fsck -D` makes
   one); attributes of files with names are kept, but not shown.
+  It gets larger while it is mounted (`resize2fs`, `lvextend -r`), as far as `mkfs.ext4` left room for: a thousand times what it was, as a rule.
 - **FAT** (`kernel/fat.c`), 12, 16 and 32, with long names: `mount -t vfat`, as for `/boot/efi`, which Ubuntu mounts at every start, and for USB sticks; never without being asked. `uid=`, `gid=`, `umask=`, `fmask=`,
   `dmask=` and `quiet` are as on Linux, names are UTF-8, and "a" is "A". `fsync` and `sync` can be relied on, and after a power cut the most that is left wrong is clusters that are nobody's, or a file that was being renamed with
   both its names. Not here: exFAT, and names of more than 255 bytes.
