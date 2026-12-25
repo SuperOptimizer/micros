@@ -19,6 +19,7 @@ typedef struct Watch {
 } Watch;
 typedef struct Epoll {
     Watch *first, **last;
+    const File *self;
 } Epoll;
 typedef struct [[gnu::packed]] {
     uint32_t events;
@@ -117,9 +118,23 @@ static long ep_create(Proc *p, uint32_t flags)
     if (e) e->last = &e->first;
     return fd_make(p, &ep_ops, e, flags);
 }
+static int above(const File *f, int deep) /* (lock) how many of them stand in a row, each watched by the next: from this up, and from this down */
+{
+    int most = 1;
+    for (const Watch *w = f ? f->watch : nullptr; w && deep < 8; w = w->fnext) most = MAX(most, 1 + above(w->ep->self, deep + 1));
+    return most;
+}
+static int below(const Epoll *e, int deep)
+{
+    int most = 1;
+    for (const Watch *w = e->first; w && deep < 8; w = w->next)
+        if (w->f->ops == &ep_ops) most = MAX(most, 1 + below(w->f->priv, deep + 1));
+    return most;
+}
 static long ep_ctl(Epoll *e, int op, int fd, File *f, const Event *ev)
 {
     enum { ADD = 1, DEL, MOD };
+    if (op < ADD || op > MOD) return -EINVAL;
     if (!f->ops->poll) return -EPERM; /* always ready, so nothing to wait for: Linux says so too */
     Watch *fresh = op == ADD ? kzalloc(sizeof *fresh) : nullptr, *gone = fresh;
     if (op == ADD && !fresh) return -ENOMEM;
@@ -129,7 +144,7 @@ static long ep_ctl(Epoll *e, int op, int fd, File *f, const Event *ev)
     while (w && (w->ep != e || w->fd != fd)) w = w->fnext;
     if (op == ADD ? w != nullptr : !w)
         r = op == ADD ? -EEXIST : -ENOENT;
-    else if (op == ADD && f->ops == &ep_ops && !may_hold(e, f->priv, 0))
+    else if (op == ADD && f->ops == &ep_ops && (!may_hold(e, f->priv, 0) || above(e->self, 0) + below(f->priv, 0) > 5))
         r = e == f->priv ? -EINVAL : -ELOOP;
     else if (op == DEL)
         drop(w), gone = w;
@@ -272,12 +287,14 @@ bool epoll_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
     case 233: /* epoll_ctl */
         if (a[1] != 2 && copy_in(&ev, a[3], sizeof ev)) return *r = -EFAULT, true;
         if (!(e = ep_get(p, a[0], r))) return true;
+        ((Epoll *)e->priv)->self = e;
         if ((f = fd_get(p, a[2]))) *r = ep_ctl(e->priv, (int)a[1], (int)a[2], f, &ev), file_put(f);
         else *r = -EBADF;
         file_put(e);
         return true;
     case 232: case 281: case 441: /* epoll_wait; epoll_pwait, with signals blocked meanwhile; epoll_pwait2, with a finer time */
         if (nr == 441 && a[3] && copy_in(ts, a[3], 16)) return *r = -EFAULT, true;
+        if (nr == 441 && a[3] && (ts[0] >> 63 || ts[1] >= 1000000000)) return *r = -EINVAL, true;
         if (nr == 441) deadline = a[3] ? poll_deadline(ts[0] * 1000000000 + ts[1]) : 0;
         else deadline = (int)a[3] < 0 ? 0 : poll_deadline((uint64_t)(int)a[3] * 1000000);
         if (!(e = ep_get(p, a[0], r))) return true;

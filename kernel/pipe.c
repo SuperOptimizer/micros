@@ -270,7 +270,7 @@ long sys_splice(Proc *p, uint64_t ifd, uint64_t uiat, uint64_t ofd, uint64_t uoa
     bool from = !r && in->ops == &pipe_ops, to = !r && out->ops == &pipe_ops, nowait = flags & NONBLOCK;
     if (!r && !from && !to) r = -EINVAL;
     if (!r && ((from && uiat) || (to && uoat) || (uiat && !in->ops->seek) || (uoat && !out->ops->seek))) r = -ESPIPE;
-    if (!r && (!in->ops->read || !out->ops->write || (from && to && in->priv == out->priv) || (!to && (out->flags & O_APPEND)))) r = -EINVAL;
+    if (!r && (!in->ops->read || !out->ops->write || (in->node && TYPE(in->node) == S_IFDIR) || (from && to && in->priv == out->priv) || (!to && (out->flags & O_APPEND)))) r = -EINVAL;
     if (!r && ((uiat && copy_in(&iat, uiat, 8)) || (uoat && copy_in(&oat, uoat, 8)))) r = -EFAULT;
     if (!r && ((uiat && (int64_t)iat < 0) || (uoat && (int64_t)oat < 0))) r = -EINVAL;
     if (!r && !(pa = page_alloc(ORDER))) r = -ENOMEM;
@@ -293,6 +293,25 @@ long sys_splice(Proc *p, uint64_t ifd, uint64_t uiat, uint64_t ofd, uint64_t uoa
     if (in) file_put(in);
     if (out) file_put(out);
     return done ? (long)done : r;
+}
+long sys_vmsplice(Proc *p, uint64_t fd, uint64_t iov, uint64_t n, uint64_t flags)
+{
+    uint64_t v[2];
+    long done = 0, r = 0;
+    if (n > 1024) return -EINVAL;
+    File *f = fd_get(p, fd);
+    if (!f) return -EBADF;
+    for (uint64_t i = 0; i < n && !r; i++) {
+        if (copy_in(v, iov + 16 * i, 16)) r = -EFAULT;
+        else if (v[1] >> 63) r = -EINVAL;
+        for (long k; !r && v[1]; v[0] += (uint64_t)k, v[1] -= (uint64_t)k, done += k) {
+            if ((k = until(f, true, done || (flags & 2) || (f->flags & O_NONBLOCK))) <= 0) r = k;
+            else if ((k = f->ops->write(f, v[0], MIN(v[1], (uint64_t)k), 0)) <= 0) r = k ? k : -EAGAIN;
+            if (r) break;
+        }
+    }
+    file_put(f);
+    return done ? done : r;
 }
 long sys_tee(Proc *p, uint64_t ifd, uint64_t ofd, uint64_t n, uint64_t flags) /* it stays in the one as well */
 {

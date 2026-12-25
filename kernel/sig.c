@@ -87,6 +87,7 @@ long sig_send(Proc *p, int tid, int sig, const SigInfo *info)
     long r = 0;
     bool seen = false; /* by who traces it, whatever it does itself */
     p->sigcame++;
+    if (sig >= 32 && !p->lim[11][0] && info && info->code) return spin_unlock(&p->sig, f), -EAGAIN; /* (as kill's, with nothing to say, it may come even so) */
     if (tid)
         while (t && t->tid != tid) t = t->pnext;
     if (!t)
@@ -384,6 +385,11 @@ void sig_deliver(Frame *f, long nr)
         }
         nr = -1;
         if (!frame_push(t, f, sig, &info, &act)) {
+            fl = spin_lock(&p->sig);
+            const bool more = sig != SIGSEGV && p->act[SIGSEGV - 1].handler > SIG_IGN && !(t->sigmask & BIT(SIGSEGV)); /* that is a fault, which it may have something to do about */
+            if (more) t->sigpending |= BIT(SIGSEGV), t->fault = (SigInfo){.code = 0x80}, recalc(p, t);
+            spin_unlock(&p->sig, fl);
+            if (more) continue;
             kprintf("proc %d (%s): no stack for the handler of signal %d at %lx: killed, signal %d\n", p->pid, p->name, sig, f->rsp, SIGSEGV);
             proc_exit(SIGSEGV);
         }
@@ -448,6 +454,7 @@ static void alarmd(void *)
                 if (a->busy && a->every) { /* (as if it were a clock's: that went off now) */
                     uint64_t late = (did - a->until) / a->every;
                     a->over = (int32_t)MIN(late, 0x7fffffff);
+                    if (a->sig == 24 && a->p->lim[0][1] != ~0ull && did >= a->p->lim[0][1] * 1000000000) sig_send(a->p, 0, SIGKILL, nullptr);
                     if (a->sig) sig_send(a->p, a->tid, a->sig, a->id < 0 ? &(SigInfo){.code = 0x80} : &(SigInfo){.code = -2, .pid = a->id, .uid = a->over, .val = a->val});
                     a->until += (late + 1) * a->every, look_at(a, now);
                     if (!next || a->ns < next) next = a->ns;
@@ -504,12 +511,12 @@ static uint64_t alarm_set(Alarm *a, uint64_t at, uint64_t every, uint64_t *was_e
     spin_unlock(&alarms, f);
     return left;
 }
-static Alarm *alarm_of(Proc *p, int which) /* the process's one for SIGALRM (0), SIGVTALRM or SIGPROF; null: no memory */
+static Alarm *alarm_of(Proc *p, int which) /* the process's one for SIGALRM (0), SIGVTALRM, SIGPROF or (cpu_limit) SIGXCPU; null: no memory */
 {
     if (p->alarm[which]) return p->alarm[which];
     Alarm *a = kzalloc(sizeof *a);
     if (!a) return nullptr;
-    a->p = p, a->sig = (int[3]){SIGALRM, 26, 27}[which], a->busy = (uint8_t[3]){0, RAN, WORKED}[which], a->id = -1;
+    a->p = p, a->sig = (int[4]){SIGALRM, 26, 27, 24}[which], a->busy = (uint8_t[4]){0, RAN, WORKED, WORKED}[which], a->id = -1;
     uint64_t f = spin_lock(&alarms);
     if (!p->alarm[which]) p->alarm[which] = a, a = nullptr;
     spin_unlock(&alarms, f);
@@ -519,13 +526,13 @@ static Alarm *alarm_of(Proc *p, int which) /* the process's one for SIGALRM (0),
 void alarm_cancel(Proc *p, bool all)
 {
     uint64_t f = spin_lock(&alarms);
-    Alarm *a = p->timers, *own[3] = {0};
+    Alarm *a = p->timers, *own[4] = {0};
     for (Alarm *t = a; t; t = t->more) alarm_unset(t);
-    for (int i = 0; i < 3 && all; i++)
+    for (int i = 0; i < 4 && all; i++)
         if ((own[i] = p->alarm[i])) alarm_unset(own[i]), p->alarm[i] = nullptr;
     p->timers = nullptr;
     spin_unlock(&alarms, f);
-    for (int i = 0; i < 3; i++) kfree(own[i]);
+    for (int i = 0; i < 4; i++) kfree(own[i]);
     for (Alarm *n; a; a = n) n = a->more, kfree(a);
 }
 static bool is_wall(uint64_t clock) { return clock == 0 || clock == 5 || clock == 8 || clock == 11; }
@@ -539,7 +546,7 @@ static long timer_create(Proc *p, uint64_t clock, uint64_t uev, uint64_t uid)
     static_assert(sizeof ev == 64);
     if (!is_wall(clock) && clock != 1 && clock != 2 && clock != 3 && clock != 4 && clock != 6 && clock != 7 && clock != 9) return -EINVAL;
     if (uev && copy_in(&ev, uev, sizeof ev)) return -EFAULT;
-    if ((ev.how != NONE && (ev.sig < 1 || ev.sig > 64)) || (ev.how != SIGNAL && ev.how != NONE && ev.how != THREAD_ID)) return -EINVAL;
+    if ((ev.how != NONE && (ev.sig < 1 || ev.sig > 64)) || (ev.how != SIGNAL && ev.how != NONE && ev.how != THREAD && ev.how != THREAD_ID)) return -EINVAL;
     Alarm *a = kzalloc(sizeof *a);
     if (!a) return -EAGAIN;
     a->p = p, a->busy = clock == 2 ? WORKED : clock == 3 ? ALONE : 0, a->whose = this_thread()->tid, a->sig = ev.how == NONE ? 0 : ev.sig, a->tid = ev.how == THREAD_ID ? pid_real(ev.tid) : 0, a->wall = is_wall(clock);
@@ -574,7 +581,7 @@ static long timer_call(Proc *p, uint64_t nr, int id, uint64_t flags, uint64_t un
         int n;
         left = alarm_set(a, !ns ? 0 : flags & 1 ? (ns > base ? MAX(ns - base, 1) : 1) : (a->busy ? worked(a, &n) : now_ns()) + ns, MIN(v[0], 1ull << 32) * 1000000000 + v[1], &every);
     }
-    return uold ? put_times(uold, every, left) : 0;
+    return uold || nr == 224 ? put_times(uold, every, left) : 0;
 }
 
 static void untell(Alarm *a) /* alarms held */
@@ -778,7 +785,7 @@ static long sys_signalfd(Proc *p, int fd, uint64_t uset, uint64_t size, uint64_t
     atomic_store(&watched, true);
     return fd_make(p, &sfd_ops, v, (uint32_t)flags);
 }
-long sig_queue(Proc *from, long pid, int tid, int sig, uint64_t uinfo)
+long sig_queue(Proc *from, long pid, int tid, int sig, uint64_t uinfo, bool whole /* its first word has to be the signal, too */)
 {
     int32_t v[8];
     if (copy_in(v, uinfo, sizeof v)) return -EFAULT;
@@ -786,6 +793,7 @@ long sig_queue(Proc *from, long pid, int tid, int sig, uint64_t uinfo)
     if ((v[2] >= 0 || v[2] == -6) && pid != from->pid) return -EPERM; /* it would pass for the kernel's, or kill's */
     SigInfo i = {.code = v[2], .pid = v[4], .uid = v[5]};
     memcpy(&i.val, &v[6], 8);
+    if (whole && v[0] != sig) return -EINVAL;
     if (pid <= 0) return -ESRCH; /* (one process: nobody else is meant by that) */
     return proc_kill_with(from, pid, tid, sig, &i);
 }
@@ -832,6 +840,14 @@ static long sys_sigaltstack(Thread *t, uint64_t new, uint64_t old, uint64_t sp)
         t->alt_sp = n.sp, t->alt_size = n.flags & 2 ? 0 : n.size, t->alt_flags = (uint32_t)n.flags;
     }
     return old && copy_out(old, &s, sizeof s) ? -EFAULT : 0;
+}
+void cpu_limit(Proc *p) /* RLIMIT_CPU: once it has worked so many seconds, SIGXCPU every second, and at the hard one it ends */
+{
+    const uint64_t soft = p->lim[0][0];
+    uint64_t every;
+    if (soft == ~0ull && !p->alarm[3]) return;
+    Alarm *a = alarm_of(p, 3);
+    if (a) alarm_set(a, soft == ~0ull ? 0 : MAX(MIN(soft, 1ull << 32) * 1000000000, 1), 1000000000, &every);
 }
 static long sys_itimer(Proc *p, uint64_t which, uint64_t new, uint64_t old)
 {
@@ -889,8 +905,8 @@ long sig_syscall(Thread *t, Frame *f, uint64_t nr, const uint64_t a[6])
         thread_sleep_until(0, ATT_SIG | ATT_KILL);
         return -EINTR;
     case 131: return sys_sigaltstack(t, a[0], a[1], f->rsp);
-    case 129: return sig_queue(p, (int)a[0], 0, (int)a[1], a[2]);                                                                                      /* rt_sigqueueinfo */
-    case 297: return (int)a[0] <= 0 || (int)a[1] <= 0 ? -EINVAL : sig_queue(p, (int)a[0], (int)a[1], (int)a[2], a[3]); /* rt_tgsigqueueinfo */
+    case 129: return sig_queue(p, (int)a[0], 0, (int)a[1], a[2], false);                                                                                      /* rt_sigqueueinfo */
+    case 297: return (int)a[0] <= 0 || (int)a[1] <= 0 ? -EINVAL : sig_queue(p, (int)a[0], (int)a[1], (int)a[2], a[3], false); /* rt_tgsigqueueinfo */
     case 200: return (int)a[0] <= 0 ? -EINVAL : proc_kill(p, proc_with_tid((int)a[0]), (int)a[0], (int)a[1]);  /* tkill */
     case 234: return (int)a[0] <= 0 || (int)a[1] <= 0 ? -EINVAL : proc_kill(p, (int)a[0], (int)a[1], (int)a[2]); /* tgkill */
     }

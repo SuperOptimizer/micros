@@ -137,8 +137,9 @@ static Image *image_get(Node *n, uint64_t changes, const Phdr *ph, uint32_t whic
 
 /* The segments of file n into s, where there is nothing else yet: a program's (which 0), or its dynamic linker's (1), which is a program
    that needs none. That maps the libraries itself, from the outside, as on Linux. */
-static bool load(Space *s, Node *n, int which, Loaded *l)
+static bool load(Space *s, Place at, const char *path, int which, Loaded *l)
 {
+    Node *n = at.n;
     Ehdr eh;
     Phdr ph[32];
     if (atomic_load(&n->mapped)) image_stale(n); /* (nobody tells of what is written to it) */
@@ -172,10 +173,19 @@ static bool load(Space *s, Node *n, int which, Loaded *l)
     if (shared && (!(s->image[which] = image_get(n, changes, ph, shared, bias)) || uvm_share(s->root, s->image[which]->root))) return false;
     for (int i = 0; i < eh.phnum; i++)
         if (ph[i].type == 1 && !(shared >> i & 1) && !fill(s->root, n, &ph[i], ph[i].vaddr + bias, prot(&ph[i]))) return false;
+    AreaName *name = area_name(at, path);
+    for (int i = 0; i < eh.phnum; i++) {
+        if (ph[i].type != 1 || !ph[i].memsz) continue;
+        const uint64_t va = ph[i].vaddr + bias, mid = UP(va + ph[i].filesz, PAGE), hi = UP(va + ph[i].memsz, PAGE);
+        const uint32_t may = (ph[i].flags >> 2 & 1) | (ph[i].flags & 2) | (ph[i].flags & 1) << 2;
+        if (ph[i].filesz) area_program(s, DOWN(va, PAGE), mid, may, name, DOWN(ph[i].offset, PAGE));
+        area_add(s, ph[i].filesz ? mid : DOWN(va, PAGE), hi, may, false, (Place){0}, 0);
+    }
+    area_name_put(name);
     l->start = eh.entry + bias;
     if (which) l->base = bias;
     else l->entry = l->start, l->phdr = phdr, l->phnum = eh.phnum, s->brk0 = s->brk = top;
     return top && l->start < top;
 }
-bool image_load(Space *s, Node *n, Loaded *l) { return load(s, n, 0, l); }
-bool image_load_linker(Space *s, Node *n, Loaded *l) { return load(s, n, 1, l); }
+bool image_load(Space *s, Place at, const char *path, Loaded *l) { return load(s, at, path, 0, l); }
+bool image_load_linker(Space *s, Place at, const char *path, Loaded *l) { return load(s, at, path, 1, l); }

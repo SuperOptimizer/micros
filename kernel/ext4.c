@@ -1571,6 +1571,7 @@ static bool see_file(Load *l, Ext4 *x, uint64_t ino, Inode *i)
     if (!n) return fail(x, "no memory");
     n->uid = i->uid_lo | (uint32_t)i->uid_hi << 16, n->gid = i->gid_lo | (uint32_t)i->gid_hi << 16;
     n->mtime = time_of(i->mtime, x->isize > 128 && i->extra >= 12 ? i->mtime_extra : 0);
+    n->atime = time_of(i->atime, x->isize > 128 && i->extra >= 16 ? i->atime_extra : 0), n->ctime = time_of(i->ctime, x->isize > 128 && i->extra >= 8 ? i->ctime_extra : 0);
     Area a;
     if (in_inode(x, i, &a, false) && !attrs_see(x, n, &a)) return false;
     if (acl_of(i) && (!taken_here(x, acl_of(i), 1) || !runs_add(&x->acls, acl_of(i), (uint64_t)n, false))) return fail(x, "attributes in a block that is free");

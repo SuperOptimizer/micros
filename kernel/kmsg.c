@@ -139,6 +139,7 @@ long sys_syslog(int what, uint64_t buf, int64_t len)
     enum { CLOSE, OPEN, READ, READ_ALL, READ_CLEAR, CLEAR, OFF, ON, LEVEL, UNREAD, SIZE };
     if (what < CLOSE || what > SIZE) return -EINVAL;
     if (what == SIZE) return sizeof ring;
+    if (what == LEVEL && (len < 1 || len > 8)) return -EINVAL;
     if (what != READ_ALL && !can(CAP_SYS_ADMIN) && !can(CAP_SYSLOG)) return -EPERM;
     if (what == READ || what == READ_ALL || what == READ_CLEAR) {
         if (!buf || len < 0) return -EINVAL;

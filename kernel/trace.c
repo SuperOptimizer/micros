@@ -384,12 +384,13 @@ void trace_goes(Proc *p) /* procs, p->sig held: SIGCONT has come: who listens is
         thread_attention(t, ATT_STOP);
     }
 }
+static Trace *mine(const Proc *p, int tid, bool still);
 static long attach(Proc *p, int tid, bool seize, uint64_t addr, uint64_t opts)
 {
     if (seize && (addr || (opts & ~(uint64_t)OPTIONS))) return -EIO;
     Trace *r = new();
     if (!r) return -ENOMEM;
-    for (;;) {
+    for (bool still = false;;) {
         Proc *q;
         uint64_t f = spin_lock(&procs);
         Thread *t = thread_of(tid, &q);
@@ -401,7 +402,7 @@ static long attach(Proc *p, int tid, bool seize, uint64_t addr, uint64_t opts)
             link(r, p, t, q);
             if (!seize) sig_send(q, tid, SIGSTOP, &(SigInfo){.pid = num_in(p->pids, p->nr, q->pids), .uid = (int32_t)uid_said_to(q, p->cred.uid)});
             spin_acquire(&q->sig);
-            if (q->stopped) thread_attention(t, ATT_STOP), wq_wake(&q->stop_wait, ALL);
+            if ((still = q->stopped)) thread_attention(t, ATT_STOP), wq_wake(&q->stop_wait, ALL);
             spin_release(&q->sig);
         }
         spin_unlock(&procs, f);
@@ -411,6 +412,12 @@ static long attach(Proc *p, int tid, bool seize, uint64_t addr, uint64_t opts)
             e = -EINTR;
         }
         if (e) kfree(r->fp), kfree(r);
+        for (int i = 0; !e && still && i < 2000; i++) { /* it stood still with its process: now it does so for its tracer, and that is not long in coming */
+            f = spin_lock(&procs);
+            const bool there = !mine(p, tid, false) || mine(p, tid, true);
+            spin_unlock(&procs, f);
+            if (there || thread_sleep_until(now_ns() + 100000, ATT_SIG | ATT_KILL) == INTERRUPTED) break;
+        }
         return e;
     }
 }
@@ -639,6 +646,8 @@ long sys_process_vm(int pid, uint64_t lv, uint64_t ln, uint64_t rv, uint64_t rn,
         else s = q->space, atomic_fetch_add(&s->refs, 1);
         spin_unlock(&procs, f);
     }
+    for (uint64_t i = 0; !e && i < ln + rn; i++)
+        if (v[2 * i + 1] >> 63) e = -EINVAL;
     for (uint64_t i = 0; !e && i < rn; i++)
         for (uint64_t at = v[2 * (ln + i)], left = v[2 * (ln + i) + 1], c; !e && left; at += c, left -= c, lo += c, done += c) {
             while (li < ln && lo == v[2 * li + 1]) li++, lo = 0;

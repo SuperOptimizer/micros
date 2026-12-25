@@ -31,6 +31,7 @@ typedef struct Sock {
     uint16_t port, rport; /* port 0: not bound yet; rport 0: not connected */
     Ip ip, rip; /* ip 0, ip4(0): any of ours */
     bool early /* it may have an address that is not here yet: IP_FREEBIND */;
+    bool shut; /* nothing more is waited for */
     bool shares, refused, says_where, says_where6; /* the last it sent, or some before, found nobody; what comes is said to have come to which address (IP_PKTINFO) */
     Dgram *head, **tail;
     uint64_t queued;
@@ -243,7 +244,10 @@ static long udp_rx(Sock *s, Where *w, uint64_t n, bool nonblock, uint64_t flags,
 {
     uint64_t f = spin_lock(&s->lock);
     while (!s->head)
-        if (s->refused) {
+        if (s->shut) {
+            spin_unlock(&s->lock, f);
+            return 0;
+        } else if (s->refused) {
             spin_unlock(&s->lock, f);
             return refusal(s);
         } else if (nonblock || wq_wait(&s->wait, &s->lock, 0, ATT_SIG | ATT_KILL) == INTERRUPTED) {
@@ -298,7 +302,7 @@ static uint32_t sock_poll(File *f, uint32_t *stamp)
     Sock *s = f->priv;
     if (s->type == STREAM) return tcp_poll(s->tcp, stamp);
     uint64_t fl = spin_lock(&s->lock);
-    uint32_t m = POLLOUT | (s->head ? POLLIN : 0) | (s->refused ? POLLERR | POLLIN : 0);
+    uint32_t m = POLLOUT | (s->head || s->shut ? POLLIN : 0) | (s->shut ? POLLRDHUP : 0) | (s->refused ? POLLERR | POLLIN : 0);
     stamp[0] = s->came, stamp[1] = 0;
     spin_unlock(&s->lock, fl);
     return m;
@@ -321,15 +325,21 @@ static void sock_close(File *f)
 }
 static long ioctl(File *f, uint64_t cmd, uint64_t arg)
 {
-    int v;
-    if (cmd == 0x541b && ((Sock *)f->priv)->type == DGRAM) { /* FIONREAD: how long the next one is */
-        Sock *s = f->priv;
+    int v = 0;
+    Sock *s = f->priv;
+    if (s->type == STREAM && (cmd == 0x541b || cmd == 0x5411 || cmd == 0x8905)) { /* FIONREAD, TIOCOUTQ, SIOCATMARK (no byte goes before others) */
+        v = cmd == 0x8905 ? 0 : (int)tcp_left(s->tcp, cmd == 0x5411);
+        return copy_out(arg, &v, 4) ? -EFAULT : 0;
+    }
+    if (cmd == 0x8905) return -ENOTTY;
+    if (cmd == 0x5411) return copy_out(arg, &v, 4) ? -EFAULT : 0; /* (a datagram has gone, or not) */
+    if (cmd == 0x541b) { /* how long the next one is */
         uint64_t fl = spin_lock(&s->lock);
         v = s->head ? (int)s->head->len : 0;
         spin_unlock(&s->lock, fl);
         return copy_out(arg, &v, 4) ? -EFAULT : 0;
     }
-    if (((Sock *)f->priv)->six && (cmd == 0x8916 || cmd == 0x8936 || cmd == 0x890b || cmd == 0x890c)) return -EOPNOTSUPP; /* (an address and a route of IPv6's the old way) */
+    if (s->six && (cmd == 0x8916 || cmd == 0x8936 || cmd == 0x890b || cmd == 0x890c)) return -EOPNOTSUPP; /* (an address and a route of IPv6's the old way) */
     if (cmd != 0x5421) return net_ioctl(cmd, arg); /* FIONBIO: wait or do not, the old way to say it */
     if (copy_in(&v, arg, 4)) return -EFAULT;
     f->flags = (f->flags & ~(uint32_t)O_NONBLOCK) | (v ? O_NONBLOCK : 0);
@@ -408,6 +418,9 @@ static long sock_msg(File *f, uint64_t umsg, uint64_t flags, bool send)
     bool cut = false;
     int card = 0;
     if (copy_in(&m, umsg, sizeof m)) return -EFAULT;
+    if (m.name && (int)m.namelen < 0) return -EINVAL;
+    if (m.iovlen > 1024) return -EMSGSIZE;
+    if (send && s->type == DGRAM && (flags & 1)) return -EOPNOTSUPP; /* MSG_OOB */
     if (send && s->type == DGRAM && (r = said_in(s, &m, &from, &card))) return r;
     if (send && s->type == DGRAM && m.name) {
         int was = s->wide; /* (the card may be told only here) */
@@ -492,8 +505,60 @@ static long option6(Sock *s, uint64_t opt, uint64_t uval, uint64_t ulen) /* sets
     }
     return 0;
 }
+/* recvmmsg: several messages, until there is one to wait for that need not be, or the time is over (looked at between two of them only, as on Linux) */
+static long rx_many(Proc *p, uint64_t fd, uint64_t at, uint64_t most, uint64_t flags, uint64_t utime)
+{
+    enum { EACH = 64, WAITFORONE = 0x10000 };
+    uint64_t ts[2], until = 0, now;
+    long n = 0, one = 0;
+    if (utime && copy_in(ts, utime, 16)) return -EFAULT;
+    if (utime && (ts[0] >> 63 || ts[1] >= 1000000000)) return -EINVAL;
+    if (utime) until = now_ns() + MIN(ts[0], 1ull << 32) * 1000000000 + ts[1];
+    for (; n < (long)MIN(most, 1024); n++, at += EACH) {
+        sock_syscall(p, 47, (uint64_t[6]){fd, at, flags & ~(uint64_t)WAITFORONE}, &one);
+        if (one < 0) break;
+        uint32_t len = (uint32_t)one;
+        if (copy_out(at + EACH - 8, &len, 4)) return n ? n : -EFAULT;
+        if (flags & WAITFORONE) flags |= MSG_DONTWAIT;
+        if (utime && now_ns() >= until) {
+            n++;
+            break;
+        }
+    }
+    now = now_ns();
+    if (utime && n && copy_out(utime, (uint64_t[2]){now < until ? (until - now) / 1000000000 : 0, now < until ? (until - now) % 1000000000 : 0}, 16)) return -EFAULT;
+    return n ? n : one;
+}
+/* What is wrong with a call whatever socket it is about; or 0 */
+static long amiss(uint64_t nr, const uint64_t a[6])
+{
+    enum { ERRQUEUE = 0x2000, OOB = 1 };
+    const uint64_t flags = nr == 45 ? a[3] : nr == 47 ? a[2] : 0;
+    if (flags & ERRQUEUE) return -EAGAIN; /* there is nothing ever there */
+    if (flags & OOB) return -EINVAL;      /* and no byte goes before others */
+    if ((nr == 42 || nr == 49) && (uint32_t)a[2] > 128) return -EINVAL;
+    if (nr == 44 && a[4] && (uint32_t)a[5] > 128) return -EINVAL;
+    if (nr == 48 && a[1] > 2) return -EINVAL;
+    if (nr == 54 && ((int)a[4] < 0)) return -EINVAL;
+    int len;
+    const uint64_t at = nr == 43 || nr == 288 || nr == 51 || nr == 52 ? a[2] : nr == 45 ? a[5] : nr == 55 ? a[4] : 0;
+    if (nr == 51 || nr == 52 || nr == 55 || (at && a[nr == 45 ? 4 : 1])) {
+        if (copy_in(&len, at, 4)) return -EFAULT;
+        if (len < 0) return -EINVAL;
+        if ((nr == 51 || nr == 52) && len && !a[1]) return -EFAULT;
+    }
+    return 0;
+}
+static long kind_of(uint64_t family, uint64_t how, uint64_t proto) /* socket's and socketpair's arguments */
+{
+    const int type = (int)(how & 0xf);
+    if ((how & ~0x8080full) || type > 10 || !type) return -EINVAL;
+    if (family == AF_UNIX && proto && proto != AF_UNIX) return -EPROTONOSUPPORT;
+    return 0;
+}
 bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
 {
+    if (nr == 299) return *r = rx_many(p, a[0], a[1], (uint32_t)a[2], (uint32_t)a[3], a[4]), true;
     if (nr == 307) { /* sendmmsg: several messages, until one does not go */
         enum { EACH = 64 };
         uint32_t n = 0, len;
@@ -515,6 +580,7 @@ bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
         return true;
     }
     if (!(nr >= 41 && nr <= 55) && nr != 288) return false;
+    if ((nr == 41 || nr == 53) && (*r = kind_of((uint32_t)a[0], (uint32_t)a[1], (uint32_t)a[2]))) return true;
     if (nr == 41) { /* socket */
         int type = (int)(a[1] & 0xf);
         bool six = a[0] == AF_INET6;
@@ -522,18 +588,20 @@ bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
         return true;
     }
     if (nr == 53) { /* socketpair */
-        *r = a[0] == AF_UNIX ? local_pair(p, a[1], a[3]) : a[0] == AF_INET || a[0] == AF_INET6 ? -EOPNOTSUPP : -EAFNOSUPPORT;
+        *r = a[0] == AF_UNIX ? local_pair(p, a[1], a[3]) : a[0] == AF_INET || a[0] == AF_INET6 ? ((a[1] & 15) == 3 && !a[2]) || (a[2] && a[2] != ((a[1] & 15) == STREAM ? 6 : 17)) ? -EPROTONOSUPPORT : -EOPNOTSUPP : -EAFNOSUPPORT;
         return true;
     }
     File *f = fd_get(p, a[0]);
+    if (f && sock_is(f) && (*r = amiss(nr, a))) return file_put(f), true;
     if (f && (f->ops == &local_ops || netlink_is(f) || packet_is(f))) {
         *r = f->ops == &local_ops ? local_call(p, f, nr, a) : packet_is(f) ? packet_call(p, f, nr, a) : netlink_call(p, f, nr, a);
         file_put(f);
         return true;
     }
     if (!f || f->ops != &sock_ops) {
+        const bool path = f && file_only_place(f);
         if (f) file_put(f);
-        *r = f ? -ENOTSOCK : -EBADF;
+        *r = f && !path ? -ENOTSOCK : -EBADF;
         return true;
     }
     Sock *s = f->priv;
@@ -568,15 +636,29 @@ bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
         if ((*r = sock_open(p, STREAM, s->six, c, nr == 288 ? a[3] : 0)) >= 0 && inet_out(family(s), a[1], a[2], rip, rport)) *r = -EFAULT; /* (the socket stays: it was accepted) */
         break;
     case 44: /* sendto */
+        if (!tcp && (a[3] & 1)) {
+            *r = -EOPNOTSUPP;
+            break;
+        }
         if (a[4] && !tcp && (*r = addr_in(s, a[4], a[5], &ip, &port, true))) break;
         *r = sock_tx(f, a[1], a[2], a[3], ip, port);
         break;
     case 45: *r = sock_rx(f, a[1], a[2], a[3], a[4], a[5], 0); break; /* recvfrom */
     case 46: *r = sock_msg(f, a[1], a[2], true); break;
     case 47: *r = sock_msg(f, a[1], a[2], false); break;
-    case 48: /* shutdown: of the writing side is all that does anything */
-        if (tcp && a[1] != 0) tcp_shutdown(s->tcp);
-        *r = 0;
+    case 48: /* shutdown. A datagram socket's reader is woken, connected or not */
+        if (tcp) {
+            *r = tcp_shutdown(s->tcp, a[1] != 1, a[1] != 0);
+            break;
+        }
+        if (a[1] != 1) {
+            uint64_t held = spin_lock(&s->lock);
+            s->shut = true, s->came++;
+            wq_wake(&s->wait, ALL);
+            spin_unlock(&s->lock, held);
+            poll_notify();
+        }
+        *r = s->rport ? 0 : -ENOTCONN;
         break;
     case 49: /* bind */
         if ((*r = addr_in(s, a[1], a[2], &ip, &port, false))) break;
@@ -592,6 +674,12 @@ bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
         break;
     case 54: /* setsockopt: whatever it was, as far as anybody can tell it was done */
         *r = 0;
+        if (!a[1] && a[2] >= 64) *r = -ENOPROTOOPT; /* (iptables', of the old kind) */
+        else if ((a[1] != 0 && a[1] != 1 && a[1] != 41 && a[1] != (tcp ? 6 : 17)) || (int)a[2] < 0) *r = -ENOPROTOOPT;
+        else if (a[1] == 1 && a[2] != 25 && a[2] != 13 && a[4] < 4) *r = -EINVAL;
+        else if (a[4] && copy_in(&v, a[3], MIN(a[4], 4))) *r = -EFAULT;
+        v = 0;
+        if (*r) break;
         if (a[1] == 1 && (a[2] == 2 || a[2] == 15) && a[4] >= 4 && !(*r = copy_in(&v, a[3], 4) ? -EFAULT : 0)) s->shares = v; /* REUSEADDR, REUSEPORT */
         if (a[1] == 0 && a[2] == 15 && a[4] >= 4 && !(*r = copy_in(&v, a[3], 4) ? -EFAULT : 0)) s->early = v;
         if (a[1] == 1 && a[2] == 25) { /* BINDTODEVICE: there has to be such a card */
@@ -609,6 +697,10 @@ bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
         if (a[1] == 0 && a[2] == 8 && !tcp && a[4] >= 4 && !(*r = copy_in(&v, a[3], 4) ? -EFAULT : 0)) s->says_where = v; /* IP_PKTINFO */
         break;
     case 55: /* getsockopt: the error a connection ended with (read once) and the socket's kind are real; the rest are 0 */
+        if ((a[1] != 0 && a[1] != 1 && a[1] != 41 && a[1] != (tcp ? 6 : 17)) || (int)a[2] < 0) {
+            *r = (int)a[2] < 0 ? -ENOPROTOOPT : -EOPNOTSUPP;
+            break;
+        }
         if (a[1] == 1 && a[2] == 4) v = tcp ? tcp_error(s->tcp) : (int)-refusal(s);
         if (a[1] == 1 && a[2] == 3) v = s->type;
         if (a[1] == 1 && (a[2] == 2 || a[2] == 15)) v = s->shares;

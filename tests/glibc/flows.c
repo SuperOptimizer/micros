@@ -106,6 +106,33 @@ static void room(int f)
     CHECK(fails(syscall(FALLOCATE, (long)f, 0L, -1L, 10L), EINVAL) && fails(syscall(FALLOCATE, (long)f, 0L, 0L, 0L), EINVAL) && fails(syscall(FALLOCATE, 99L, 0L, 0L, 10L), EBADF));
     close(f);
 }
+static void nameless(const char *dir) /* a file that has no name until it is whole; and where there is something in one */
+{
+    char path[80], link[32];
+    struct stat s, t;
+    snprintf(path, sizeof path, "%s/flows-named", dir), unlink(path);
+    int f = open(dir, 020200000 | O_RDWR, 0640), g; /* O_TMPFILE */
+    CHECK(f >= 0 && !fstat(f, &s) && s.st_nlink == 0 && S_ISREG(s.st_mode) && write(f, b, 5000) == 5000 && pwrite(f, b, 5000, 100000) == 5000);
+    fsync(f);
+    snprintf(link, sizeof link, "/proc/self/fd/%d", f);
+    CHECK(!linkat(AT_FDCWD, link, AT_FDCWD, path, 0x400) && !stat(path, &s) && s.st_nlink == 1 && s.st_size == 105000); /* AT_SYMLINK_FOLLOW */
+    CHECK(lseek(f, 0, 3) == 0 && lseek(f, 0, 4) == 8192 && lseek(f, 8192, 3) == 98304 && lseek(f, 100000, 4) == 105000 && fails(lseek(f, 105000, 3), ENXIO)); /* SEEK_DATA, SEEK_HOLE */
+    CHECK(pread(f, c, 4096, 16384) == 4096 && !fsync(f) && pread(f, c, 8192, 32768) == 8192 && lseek(f, 16384, 4) == 16384 && lseek(f, 9000, 3) == 98304); /* having looked at a hole does not fill it */
+    close(f);
+    CHECK((f = open(path, O_RDONLY)) >= 0 && pread(f, c, 5000, 100000) == 5000 && !memcmp(b, c, 5000)), close(f), unlink(path);
+    g = open(dir, 020200000 | O_RDWR | O_EXCL, 0640), snprintf(link, sizeof link, "/proc/self/fd/%d", g);
+    CHECK(g >= 0 && fails(linkat(AT_FDCWD, link, AT_FDCWD, path, 0x400), ENOENT) && fails(open(dir, 020200000, 0600), EINVAL)), close(g);
+    /* two files change places; the times of one */
+    char other[80];
+    snprintf(other, sizeof other, "%s/flows-other", dir);
+    f = open(path, O_CREAT | O_RDWR, 0600), g = open(other, O_CREAT | O_RDWR, 0600);
+    CHECK(write(f, "a", 1) == 1 && write(g, "bb", 2) == 2 && !syscall(316, (long)AT_FDCWD, path, (long)AT_FDCWD, other, 2L) && !stat(path, &s) && s.st_size == 2 && !stat(other, &s) && s.st_size == 1);
+    CHECK(!futimens(f, (struct timespec[2]){{1000, 5}, {2000, 6}}) && !fstat(f, &s) && s.st_atime == 1000 && s.st_atim.tv_nsec == 5 && s.st_mtime == 2000 && s.st_ctime > 1000000);
+    CHECK(pread(f, c, 1, 0) == 1 && !fstat(f, &t) && t.st_atime > 1000000 && t.st_mtime == 2000); /* it has been read */
+    usleep(20000);
+    CHECK(!fchmod(f, 0644) && !fstat(f, &s) && s.st_mtime == 2000 && (s.st_ctim.tv_sec > t.st_ctim.tv_sec || s.st_ctim.tv_nsec > t.st_ctim.tv_nsec));
+    close(f), close(g), unlink(path), unlink(other);
+}
 static volatile int came, who, code;
 static void on(int s, siginfo_t *i, void *u) { (void)u, came = s, who = *(int *)((char *)i + 24), code = i->si_code; }
 static void signals(void)
@@ -123,7 +150,8 @@ static void signals(void)
     CHECK(came == SIGUSR1 && who == s[0] && code == 1 /* POLL_IN */);
     CHECK(!fcntl(s[0], F_SETFL, 0)), usleep(10000), came = 0;
     CHECK(write(s[1], "c", 1) == 1), usleep(30000), CHECK(!came);
-    CHECK(!fcntl(s[0], SETOWN, -getpgrp()) && fcntl(s[0], GETOWN) == -getpgrp() && fails(fcntl(s[0], SETOWN, 0x3ffffff0), ESRCH));
+    int ex[2] = {0}; /* (F_GETOWN_EX, for a group's number below zero looks like an error) */
+    CHECK(!fcntl(s[0], SETOWN, -getpgrp()) && !syscall(72, (long)s[0], 16L, ex) && ex[0] == 2 && ex[1] == getpgrp() && fails(fcntl(s[0], SETOWN, 0x3ffffff0), ESRCH));
     close(s[0]), close(s[1]);
 }
 static void lengths(void) /* RLIMIT_FSIZE */
@@ -149,10 +177,10 @@ int main(int argc, char **argv)
     if (argc > 1 && *argv[1] == '/') { /* on a disk that is mounted there */
         char path[64];
         snprintf(path, sizeof path, "%s/flows", argv[1]);
-        room(open(path, O_CREAT | O_RDWR | O_TRUNC, 0600)), unlink(path);
+        room(open(path, O_CREAT | O_RDWR | O_TRUNC, 0600)), unlink(path), nameless(argv[1]);
         return failed != 0;
     }
-    pipes(), offsets(), seals(), room(temp()), room((int)syscall(MEMFD, "x", 0L)), signals(), lengths();
+    pipes(), offsets(), seals(), room(temp()), room((int)syscall(MEMFD, "x", 0L)), signals(), lengths(), nameless("/tmp");
     if (!failed) printf("flows: ok\n");
     return failed != 0;
 }

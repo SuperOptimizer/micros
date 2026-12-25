@@ -307,27 +307,29 @@ static MfsRec *record(Vol *v, int type, uint32_t arg, uint64_t ino, size_t size)
     disk_stir(false);
     return r;
 }
+/* A file that was made without a name (O_TMPFILE) is not told of until it gets one: then all of it is (log_name). */
+static MfsRec *record_of(const Node *n, int type, uint32_t arg, uint64_t ino, size_t size) { return n->linkable && !n->nlink ? nullptr : record(n->vol, type, arg, ino, size); }
 void log_inode(Node *n)
 {
-    MfsRec *r = record(n->vol, MFS_INODE, n->mode, n->ino, n->uid || n->gid ? offsetof(MfsRec, u) + sizeof r->u.inode : offsetof(MfsRec, u.inode.uid));
+    MfsRec *r = record_of(n, MFS_INODE, n->mode, n->ino, n->uid || n->gid ? offsetof(MfsRec, u) + sizeof r->u.inode : offsetof(MfsRec, u.inode.uid));
     if (r) r->u.inode.size = TYPE(n) == S_IFREG ? n->dsize : TYPE(n) == S_IFCHR || TYPE(n) == S_IFBLK ? n->rdev : 0, r->u.inode.mtime = n->mtime;
     if (r && (n->uid || n->gid)) r->u.inode.uid = n->uid, r->u.inode.gid = n->gid;
 }
 static void log_map(Node *n, const Ext *e)
 {
-    MfsRec *r = record(n->vol, MFS_MAP, 0, n->ino, offsetof(MfsRec, u) + sizeof r->u.map);
+    MfsRec *r = record_of(n, MFS_MAP, 0, n->ino, offsetof(MfsRec, u) + sizeof r->u.map);
     if (r) r->u.map.at = e->at, r->u.map.disk = e->disk, r->u.map.count = e->count;
 }
 void log_target(Node *n)
 {
-    MfsRec *r = record(n->vol, MFS_TARGET, (uint32_t)n->size, n->ino, offsetof(MfsRec, u) + n->size);
+    MfsRec *r = record_of(n, MFS_TARGET, (uint32_t)n->size, n->ino, offsetof(MfsRec, u) + n->size);
     if (r) memcpy(r->u.target.s, n->link, n->size);
 }
 void log_attr(Node *n, const char *name, size_t len, const void *v, size_t size)
 {
     bool gone = size == ~0ul;
     size_t head = gone ? offsetof(MfsRec, u.unattr.s) : offsetof(MfsRec, u.attr.s);
-    MfsRec *r = record(n->vol, gone ? MFS_UNATTR : MFS_ATTR, (uint32_t)len, n->ino, head + len + (gone ? 0 : size));
+    MfsRec *r = record_of(n, gone ? MFS_UNATTR : MFS_ATTR, (uint32_t)len, n->ino, head + len + (gone ? 0 : size));
     if (!r) return;
     memcpy((char *)r + head, name, len);
     if (!gone) r->u.attr.size = size;
@@ -345,10 +347,18 @@ static void log_ent(Node *dir, Ent *e, bool gone)
     if (r && !gone) r->u.name.ino = e->node->ino;
     if (r) memcpy((char *)r + head, e->name, e->len);
 }
+static void log_all(Node *n)
+{
+    log_inode(n);
+    if (n->link) log_target(n);
+    log_attrs(n);
+    for (uint32_t i = 0; i < n->next; i++) log_map(n, &n->ext[i]);
+}
 void log_name(Node *dir, Ent *e, bool gone)
 {
     if (dir->vol->loading) return;
     mutex_lock(&dir->vol->lock);
+    if (!gone && e->node->linkable && e->node->nlink == 1) log_all(e->node), e->node->linkable = false;
     log_ent(dir, e, gone);
     log_inode(dir); /* its time */
     mutex_unlock(&dir->vol->lock);
@@ -390,7 +400,7 @@ void map_cut(Node *n, uint64_t at)
         }
         n->next--;
     }
-    MfsRec *r = any ? record(n->vol, MFS_CUT, 0, n->ino, offsetof(MfsRec, u) + sizeof r->u.cut) : nullptr;
+    MfsRec *r = any ? record_of(n, MFS_CUT, 0, n->ino, offsetof(MfsRec, u) + sizeof r->u.cut) : nullptr;
     if (r) r->u.cut.at = at;
 }
 
@@ -476,13 +486,8 @@ static long log_write(Vol *v, Log *l, const uint8_t *p, size_t n)
 /* Everything there is, as records in pend, which was empty (tree and lock held). */
 static void describe(Vol *v)
 {
-    for (Node *n = v->nodes; n; n = n->vnext) {
-        if (!n->nlink) continue; /* open and without a name: a crash would take it anyway */
-        log_inode(n);
-        if (n->link) log_target(n);
-        log_attrs(n);
-        for (uint32_t i = 0; i < n->next; i++) log_map(n, &n->ext[i]);
-    }
+    for (Node *n = v->nodes; n; n = n->vnext)
+        if (n->nlink) log_all(n); /* (else open and without a name: a crash would take it anyway) */
     for (Node *n = v->nodes; n; n = n->vnext)
         if (n->nlink)
             for (Ent *e = n->ents; e; e = e->next) log_ent(n, e, false);
@@ -616,7 +621,7 @@ static const char *apply(Load *l, const uint8_t *p, size_t len) /* null, or what
             if (room < 16 || !r->ino) return "a short record";
             if (!n && !(n = ino_new(l, r->ino, r->arg))) return "no memory";
             if (TYPE(n) != (r->arg & S_IFMT)) return "a file that turned into something else";
-            n->mode = r->arg, n->mtime = r->u.inode.mtime;
+            n->mode = r->arg, n->mtime = n->atime = n->ctime = r->u.inode.mtime;
             n->uid = room < sizeof r->u.inode ? 0 : r->u.inode.uid, n->gid = room < sizeof r->u.inode ? 0 : r->u.inode.gid;
             if (TYPE(n) == S_IFCHR || TYPE(n) == S_IFBLK) n->rdev = r->u.inode.size;
             if (TYPE(n) == S_IFREG) n->size = n->dsize = r->u.inode.size;

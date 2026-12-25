@@ -60,7 +60,8 @@ real machine" is how to try, and what it will and will not do to the machine.
   one-shot timer. A machine check is reported like any other fault.
 - **Threads:** kernel threads on per-processor run queues, preemptive, with sleep, join and wait queues; no timer tick
   while a processor has at most one runnable thread. A processor with nothing to do takes a process's thread that waits its turn
-  on another. A thread can be bound to some of them (`sched_setaffinity`). Niceness is the length of a turn.
+  on another. A thread can be bound to some of them (`sched_setaffinity`). Niceness is the length of a turn. One with a real-time priority (`SCHED_FIFO`, `SCHED_RR`) goes before
+  all without, on its processor; `SCHED_DEADLINE` there is not.
 - **PCI Express:** every function, from ACPI's MCFG; BARs, capabilities, MSI-X.
 - **Devices for programs:** a program can drive a PCI device itself, which is how the GPUs are to be driven. The interface is Linux's
   (VFIO, the kind without an I/O MMU): `/dev/vfio`, the device as an open file, its BARs read and written or mapped (a card's memory also with
@@ -101,7 +102,8 @@ real machine" is how to try, and what it will and will not do to the machine.
 - **Signals:** handlers called on the program's stack or one of its own, with Linux's frame layout (registers, vector
   state, siginfo) and return through `rt_sigreturn`; masks, pending and waiting (`sigsuspend`, `sigtimedwait`); kill to
   a process, a group or one thread; SIGCHLD, SIGPIPE, faults a handler can catch; calls cut short with `EINTR` or made
-  again (`SA_RESTART`); `alarm` and the real-time interval timer.
+  again (`SA_RESTART`), with what is left of their time; `alarm` and all interval timers, also by processor time used; real-time signals wait in line; `SIGIO` (`kernel/sigio.c`).
+  No core files are written.
 - **Files on disks:** volumes in our own format (`include/mfs.h`), found on any GPT partition, or disk without
   partitions, by their own mark, and put at `/LABEL`; no other partition is touched, and finding one writes nothing
   (`mount=off` leaves them alone too). They hold what the tree in memory does, and every call works on them alike.
@@ -151,13 +153,13 @@ real machine" is how to try, and what it will and will not do to the machine.
   (`/dev/kmsg`, `/proc/kmsg`, `syslog`), timers that say when the clock is set.
 - **Files in memory:** a tree filled from the initrd (a tar archive inside the loader, read in place until a file is
   written): directories, symbolic and hard links, rename, truncate, stat, the `*at` calls; descriptors with dup, fcntl
-  and close-on-exec; pipes; `/dev/null`, `zero`, `random`, `tty`; poll, select and epoll (level, edge, one-shot, one inside another), eventfd. Mapping a file gives a private copy
-  of it, or with `MAP_SHARED` its own pages, to write to as well; `memfd_create` makes a file without a name. A file on a volume that is mapped shared (`kernel/share.c`) is the disk cache's own
+  and close-on-exec; pipes, with `splice`, `tee` and `vmsplice` (`kernel/pipe.c`; what goes through them is copied); files without a name until they get one (`O_TMPFILE`), holes and where they are (`fallocate`, `SEEK_HOLE`); `/dev/null`, `zero`, `random`, `tty`; poll, select and epoll (level, edge, one-shot, one inside another), eventfd. Mapping a file gives a private copy
+  of it, or with `MAP_SHARED` its own pages, to write to as well; `memfd_create` makes a file without a name, which can be sealed. A file on a volume that is mapped shared (`kernel/share.c`) is the disk cache's own
   pages: whoever reads, writes or maps it sees the same at once, and what is written through a mapping goes to the disk like everything else, after some seconds or at `msync` or `fsync`.
 - **Sockets within the machine** (`AF_UNIX`, `kernel/local.c`): streams, packets (`SOCK_SEQPACKET`) and datagrams, by a name in the tree or in none (Linux's "abstract" ones), or as a `socketpair`;
   open files that go along with what is written (`SCM_RIGHTS`), who is at the other end (`SO_PEERCRED`) or sent it (`SO_PASSCRED`), timeouts. And a process as an open file, to wait for its end with `poll` (`pidfd_open`).
 - **`/proc`, as much as our tools ask for:** `cpuinfo` (with the features under Linux's names, which is how
-  `-march=native` finds them), `meminfo`, `self/exe`. Processes and threads know the processor time they took, their
+  `-march=native` finds them), `meminfo`, `self/exe`, `maps` and `smaps` (`kernel/areas.c`). Processes and threads know the processor time they took, their
   own and the kernel's for them: `time`, `times`, `getrusage`, `wait4`, the CPU clocks.
 - **`/sys`, as udev and those who ask it need it** (`kernel/sysdev.c`): PCI devices, disks and partitions, network cards, terminals, processors, each with its `uevent`, by where it
   hangs and by its kind; whoever listens hears of what comes, goes or gets another name.
@@ -420,14 +422,14 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/local.c       sockets within the machine; netlink.c: those to the kernel
     kernel/proc.c        processes and their threads: clone, exec, exit and wait; image.c: executables, and what of them is shared; library.c: files that
                          programs map, and the same;
-                         sys.c: system calls, and memory's; procfs.c: what is in /proc
+                         sys.c: system calls, and memory's; areas.c: what a process has mapped where; procfs.c: what is in /proc
     kernel/cred.c        users, groups and capabilities: who may do what; attr.c: attributes with names, access lists, the capabilities of programs
     kernel/ipc.c         System V's shared memory, semaphores and messages, POSIX's queues
     kernel/nses.c        namespaces: users and what they are called in each, the machine's names, and how one gets into another
     kernel/seccomp.c     which system calls a thread may still make; bpf.c: the programs that say so, and which packets a socket gets
     kernel/trace.c       ptrace: one process looks after another's threads
-    kernel/sig.c         signals and alarms; futex.c: what the C library's locks sleep on
-    kernel/fs.c          the file tree, descriptors, pipes and the file system calls; initrd.c: the archive it starts as;
+    kernel/sig.c         signals and alarms; sigio.c: those that say that a file is ready; futex.c: what the C library's locks sleep on
+    kernel/fs.c          the file tree, descriptors and the file system calls; pipe.c: pipes; initrd.c: the archive it starts as;
                          mount.c: what is mounted where, and for whom; inotify.c: who hears of what happens to files; kmsg.c: what the kernel has said
     kernel/cgroup.c      control groups; tests/glibc/service.c: these, as a service manager uses them; mounts.c: mounts
     kernel/mfs.c         volumes: the log, free blocks, mounting; ext4.c: Linux's, by the same means; vol.h: what the two share; cache.c: files' contents on them; share.c: these, mapped by programs; part.c: disks and partitions, also as files in /dev

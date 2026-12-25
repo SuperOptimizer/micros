@@ -399,6 +399,9 @@ struct Thread {
     bool in_kernel;               /* for a system call: whose time it is */
     int tid;
     int nice; /* -20 to 19: how long its turns are */
+    uint8_t prio, policy; /* prio: 1 to 99: it goes before all that have less (0: none), policy 1 FIFO, 2 RR; else 0, 3 BATCH, 5 IDLE, which are only names here */
+    bool plain; /* what it makes is not to have that (SCHED_RESET_ON_FORK) */
+    uint16_t ioprio; /* only kept */
     uint32_t share; /* its control group's part in that, in 1024ths; 0: all of it (proc->sig) */
     uint32_t cap;   /* so many ns of its time at once until its group's account is looked at (cgroup.c); 0: that has no bounds */
     bool tight, squeezed; /* its group may have no more memory: it was refused some; it has more than it should */
@@ -431,7 +434,7 @@ struct Thread {
     uint64_t *dr;        /* the debug registers it is to have, 0 to 7; or null: none */
     uint64_t due;        /* when the call is to end that it was in, if it is made again (due_nr); 0: nothing is known of that */
     long due_nr;
-    uint64_t slack; /* prctl's: only kept; sleeps are as exact as they can be */
+    uint64_t slack, slack0; /* slack0: what it was made with */ /* prctl's: only kept; sleeps are as exact as they can be */
     Rules *rules;  /* (its own to read; proc->sig) or null: it may make any call */
     SigInfo fault; /* what goes with the signal an instruction of its own raised */
     uint64_t alt_sp, alt_size; /* sigaltstack */
@@ -459,6 +462,7 @@ Thread *thread_create(void (*fn)(void *), void *arg, const char *name, int cpu, 
                                                                                              p: the process it is the thread of */
 void thread_start(Thread *t);
 bool thread_bind(Thread *t, const uint64_t mask[MAX_CPUS / 64]); /* it runs on these from now on; false: there is none of them */
+void thread_rank(Thread *t, int policy, int prio); /* its process's lock held */
 void thread_may(Thread *t, uint64_t mask[MAX_CPUS / 64]);         /* on which it does */
 void thread_as(Thread *new, Thread *t);                           /* on the same as t; not started yet */
 void thread_drop(Thread *t); /* one that thread_create made and nobody started */
@@ -848,7 +852,8 @@ enum { READ_NOWAIT = 1, READ_ALL = 2, READ_PEEK = 4 }; /* all: it waits for n by
 long tcp_read(Tcp *c, uint64_t ubuf, uint64_t n, unsigned how, uint64_t before); /* into the calling process's memory. before: how much the same call
                                                                      has read already; a peek goes on after that, and an error is left for the next call */
 long tcp_write(Tcp *c, uint64_t ubuf, uint64_t n, bool nonblock);
-void tcp_shutdown(Tcp *c);                                        /* nothing more will be written */
+uint32_t tcp_left(Tcp *c, bool out);
+long tcp_shutdown(Tcp *c, bool rd, bool wr);                      /* nothing more will be read, or written; a listener does not listen any more */
 void tcp_gone(NetNs *net);
 void tcp_close(Tcp *c);                                           /* the process is done with it; it ends by itself */
 uint32_t tcp_poll(Tcp *c, uint32_t stamp[2]);
@@ -936,7 +941,7 @@ struct File {
 void fs_init(void);
 void vols_rest(void); /* mfs.c: after that: every ext4 is as if it had been unmounted */
 void fs_sync(void); /* before the machine stops: what the disks do not have yet */
-Node *fs_exec(Proc *p, const char *path, char **real, bool *bare /* it gives nobody rights */, long *err); /* the program a path names, for p; or null and why not. *real: its path with no
+Node *fs_exec(Proc *p, const char *path, char **real, bool *bare /* it gives nobody rights */, Mount **m /* where, with a reference */, long *err); /* the program a path names, for p; or null and why not. *real: its path with no
                                                                      links in it, to be freed; null if there was no memory for it */
 long node_read(Node *n, void *buf, uint64_t len, uint64_t off); /* a regular file's contents into kernel memory */
 void node_put(Node *n);
@@ -957,6 +962,8 @@ void files_put(Files *fs);
 void files_exec(Files *fs);      /* exec: those marked close-on-exec go */
 File *fd_get(Proc *p, uint64_t fd); /* with a reference, for file_put; or null */
 void file_put(File *f);
+Place file_place(File *f); /* (no reference) */
+bool file_only_place(File *f); /* it was opened with O_PATH */
 bool file_sealed(File *f); /* against being written to */
 bool node_shares(File *f, bool write); /* does mmap with MAP_SHARED give the file itself? */
 struct Node *node_private(File *f); /* the file whose contents mmap may share out copies of (library.c), or null */
@@ -1019,6 +1026,8 @@ typedef struct Space_ { /* an address space and what is where in it: shared by a
     uint64_t brk0, brk; /* the heap after the image: where it began, where it ends */
     uint64_t aux[20][2]; /* what else its program was told there (auxv) */
     uint64_t args[3];   /* on its stack: where the arguments begin, where they end and the environment begins, and where that ends */
+    uint32_t nareas;    /* how many of them */
+    struct MapArea *areas; /* what the process asked for, and may do, where (areas.c): only to be told */
     Vma *vmas;          /* the ranges mmap gave out, highest first, neighbours merged */
     Vma *unforked;      /* the ranges, of all that is mapped, that a child is not to have (MADV_DONTFORK), in the same order */
     Vma *locked;        /* and those that mlock has been asked for: nothing is ever taken from a process anyway */
@@ -1180,7 +1189,7 @@ struct Proc {
     SigAct act[64];
     SigInfo info[64];        /* what came with each pending one */
     /* its alarm (sig.c's own lock) */
-    struct Alarm *alarm[3], *timers; /* setitimer's; timer_create's */
+    struct Alarm *alarm[4], *timers; /* setitimer's; timer_create's */
     struct Queued *queued; /* (sig) real-time signals that have come more than once */
     uint32_t nqueued;
     uint64_t spent[2]; /* by threads that have ended (sig) */
@@ -1279,6 +1288,9 @@ long proc_rename(int pid, int tid, const char *name);
 long proc_prctl(Proc *p, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e);
 long proc_waitid(Proc *p, int which, long id, uint64_t uinfo, uint64_t options, uint64_t rusage);
 int pidfd_pid(File *f); /* or -1 */
+int pidfd_or_dir(File *f); /* or that of a directory /proc/PID */
+long proc_rank(int tid, bool policy, int how /* -1: tell; -2: as it is */, int prio, bool plain);
+void cpu_limit(Proc *p); /* RLIMIT_CPU is another now */
 long space_write(Space *s, uint64_t va, const void *buf, uint64_t n); /* into it, even where the process itself may only read (it gets a page of its own): 0 or -EFAULT */
 uint64_t space_locked(Space *s); /* how much of it mlock has been asked for */
 long space_read_as(Space *s, uint64_t va, void *buf, uint64_t n), space_write_as(Space *s, uint64_t va, const void *buf, uint64_t n); /* the same, where it could do it itself */
@@ -1287,7 +1299,7 @@ void clock_was_set(void); /* sig.c: who asked to hear of it does */
 long proc_nice(Proc *p, int which, int who, const int *set); /* getpriority, as the system call gives it (20 - nice), or setpriority */
 long pidfd_open(Proc *p, uint64_t pid, uint64_t flags);
 long proc_kill_with(Proc *from, long pid, int tid, int sig, const SigInfo *with /* what the sender says comes with it; null: what kill says */);
-long sig_queue(Proc *from, long pid, int tid, int sig, uint64_t uinfo); /* sigqueue and its like */
+long sig_queue(Proc *from, long pid, int tid, int sig, uint64_t uinfo, bool whole); /* sigqueue and its like */
 long proc_kill(Proc *from /* or null: the kernel */, long pid, int tid, int sig); /* kill(2)'s pid; tid: that thread alone (tgkill) */
 size_t procs_in(const Cgroup *g, int *v, size_t cap, bool threads); /* the processes in it */
 void procs_kill(const Cgroup *g);                                   /* and in the groups below: all of them */
@@ -1318,6 +1330,14 @@ bool library_map(struct Node *n, uint64_t root, uint64_t va, uint64_t len, uint6
    page is copied when it is written to. false: it is to be read in instead; there may be something there already */
 void library_trim(void); /* after a process may have given some back */
 
+/* areas.c: the space's lock held. shared, at, off: as mmap was told */
+void area_add(Space *s, uint64_t start, uint64_t end, uint32_t prot, bool shared, Place at, uint64_t off);
+enum { AREA_READ = 8 /* with prot: it may never be written to: a file that was opened only to be read, mapped shared */, MOST_AREAS = 65530 };
+bool area_read(const Space *s, uint64_t start, uint64_t end), area_shared(const Space *s, uint64_t start, uint64_t end); /* is some of it so? */
+void area_remove(Space *s, uint64_t start, uint64_t end), area_protect(Space *s, uint64_t start, uint64_t end, uint32_t prot);
+void area_move(Space *s, uint64_t start, uint64_t old, uint64_t to, uint64_t len);
+void areas_copy(Space *to, const Space *s, const Vma *but), areas_drop(Space *s);
+
 /* image.c: executables */
 #define PHDR_SIZE 56 /* a program header's, as a program is told */
 typedef struct {
@@ -1325,8 +1345,8 @@ typedef struct {
     uint64_t base, start; /* where its dynamic linker is, or 0; and where the process begins: in that, or at entry */
     char *interp;         /* the linker's path, the caller's to free; or null */
 } Loaded;
-bool image_load(Space *s, Node *n, Loaded *l);       /* the program; false: it is none, or there is no memory */
-bool image_load_linker(Space *s, Node *n, Loaded *l); /* and what it names as its interpreter, once l->interp is found */
+bool image_load(Space *s, Place at, const char *path, Loaded *l);       /* the program; false: it is none, or there is no memory */
+bool image_load_linker(Space *s, Place at, const char *path, Loaded *l); /* and what it names as its interpreter, once l->interp is found */
 Image *image_ref(Image *m);
 void image_put(Image *m);
 

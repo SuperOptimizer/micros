@@ -30,6 +30,8 @@ struct Node {
     uint32_t uid, gid;    /* whose it is (of a process's in /proc: node_owner) */
     uint32_t mode, nlink; /* stat(2)'s; a directory's nlink is 0 once it has been removed */
     uint64_t ino, size, mtime, rdev;
+    uint64_t atime, ctime; /* when it was last read (to about a day, as Linux does); and changed in what is not its contents. Not kept on a disk of our own format */
+    bool linkable;        /* made without a name (O_TMPFILE), and may get one */
     atomic_int refs; /* names in the tree, open files, working directories */
     RwLock lock;     /* a file's contents and size */
     _Atomic(Image *) image; /* image.c: what programs started from it share, or null */
@@ -75,17 +77,39 @@ struct Node {
     uint32_t nwriting;       /* and of them, how many may write to it */
     bool scribbled;          /* somebody could once: there may be anything in its last page after its end */
     uint32_t dirty, ndirty;  /* cache.c: its pages that the disk does not have yet */
+    _Atomic uint32_t nheld;  /* ... and those of them that have no place there yet */
     Node *dnext, *dprev;
 };
 
 /* sigio.c */
 long sigio_on(File *f, int fd, bool on), sigio_fcntl(File *f, int fd, uint64_t cmd, uint64_t arg);
 void sigio_gone(File *f);
+/* areas.c */
+typedef struct { /* what a program is made of is known by its name only: the volume that it came from can go while it runs */
+    atomic_int refs;
+    uint64_t dev, ino;
+    char path[];
+} AreaName;
+typedef struct {
+    uint64_t start, end, off;
+    Place at;
+    uint8_t prot;
+    bool shared;
+    AreaName *name; /* ... or how it was called, for a program */
+} AreaSeen;
+AreaName *area_name(Place at, const char *path);
+void area_name_put(AreaName *n);
+void area_program(Space *s, uint64_t start, uint64_t end, uint32_t prot, AreaName *name, uint64_t off);
+AreaSeen *areas_see(Space *s, size_t *n);
+void areas_seen(AreaSeen *v, size_t n);
+uint64_t node_dev(const Node *n); /* as stat says it */
+char *place_said(Place at, uint64_t *dev, uint64_t *ino); /* fs.c: its path, to be freed, or null */
 /* pipe.c */
 extern const FileOps pipe_ops;
 long pipe_open(File *f), pipe_size(File *f, uint64_t want /* 0: tell */);
 int pipe_which(File *f);
 long sys_pipe(Proc *p, uint64_t ufds, uint64_t flags);
+long sys_vmsplice(Proc *p, uint64_t fd, uint64_t iov, uint64_t n, uint64_t flags); /* into a pipe: as much as there is room for */
 long sys_splice(Proc *p, uint64_t ifd, uint64_t uiat, uint64_t ofd, uint64_t uoat, uint64_t n, uint64_t flags), sys_tee(Proc *p, uint64_t ifd, uint64_t ofd, uint64_t n, uint64_t flags);
 
 /* cred.c: may the running thread? */
@@ -164,7 +188,7 @@ static inline Mount *mount_ref(Mount *m)
 static inline Place place_ref(Place p) { return (Place){mount_ref(p.m), node_ref(p.n)}; }
 static inline bool same_place(Place a, Place b) { return a.m == b.m && a.n == b.n; }
 static inline long mount_ro(const Mount *m) { return m && ((m->flags & 1) || m->sb->ro) ? -EROFS : 0; }
-enum { MOUNT_NOSUID = 2, MOUNT_NODEV = 4, MOUNT_NOEXEC = 8 };
+enum { MOUNT_NOSUID = 2, MOUNT_NODEV = 4, MOUNT_NOEXEC = 8, MOUNT_NOATIME = 1024 };
 Place mount_down(Place p); /* (tree) what is to be seen there: what is mounted on it, if anything is. References stay what they are */
 long mounts_off(Node *n);  /* (tree) it is about to go: -EBUSY if there is a mount on it where the caller can see it; those in other views go */
 Node *super_only(const char *type, uint32_t mode); /* at boot: a file system that there is one of. Its root */
@@ -231,10 +255,14 @@ bool netlink_is(File *f);
 void netlink_uevent(const char *t, size_t n); /* the kernel says that to all who listen for devices */
 
 /* inotify.c: what happens to files. Not with a spinlock held, unless nobody can listen */
-enum { IN_MODIFY = 2, IN_ATTRIB = 4, IN_CLOSE_WRITE = 8, IN_CLOSE_NOWRITE = 0x10, IN_OPEN = 0x20, IN_MOVED_FROM = 0x40, IN_MOVED_TO = 0x80, IN_CREATE = 0x100, IN_DELETE = 0x200, IN_DELETE_SELF = 0x400,
+enum { IN_ACCESS = 1, IN_MODIFY = 2, IN_ATTRIB = 4, IN_CLOSE_WRITE = 8, IN_CLOSE_NOWRITE = 0x10, IN_OPEN = 0x20, IN_MOVED_FROM = 0x40, IN_MOVED_TO = 0x80, IN_CREATE = 0x100, IN_DELETE = 0x200, IN_DELETE_SELF = 0x400,
        IN_MOVE_SELF = 0x800, IN_ALL = 0xfff, IN_Q_OVERFLOW = 0x4000, IN_IGNORED = 0x8000, IN_MASK_CREATE = 1 << 28, IN_MASK_ADD = 1 << 29, IN_ISDIR = 1 << 30 };
 #define IN_ONESHOT (1u << 31)
+#define IN_EXCL_UNLINK (1u << 26)
 void inotify_tell(Node *n, uint32_t mask, uint32_t cookie, const char *name, size_t len); /* to who listens to n */
+bool ipc_text(int kind /* 0 shm, 1 sem, 2 msg */, int at, char *line, size_t cap); /* ipc.c: what /proc/sysvipc says of the one at that place; false: there is none from there on */
+char *fd_more(int pid, int fd); /* fs.c: what else /proc/PID/fdinfo says of it, to be freed; or null */
+size_t inotify_text(File *f, char *to, size_t cap);
 void inotify_file(Node *n, uint32_t mask); /* to them, and to who listens to the directory it is in (not with `tree` held) */
 static inline void inotify_did(Node *n, uint32_t mask)
 {
@@ -335,6 +363,7 @@ void library_stale(Node *n); /* (image_stale calls it) */
 /* cache.c: files on volumes. The first three: n->lock held for writing. */
 bool cache_init(void); /* false: no memory for it */
 long file_flush(Node *n, bool attrs); /* what the disk does not have yet is written there; attrs: also what stat says, if that is all */
+uint64_t file_seek(Node *n, uint64_t off, bool hole); /* where, from off on, there is one, or something that is none; the size, if nowhere */
 long file_fill(Node *n, uint64_t off, uint64_t end, bool over); /* zeroes there, over what is there already or only where there is nothing */
 long file_truncate(Node *n, uint64_t size);
 void file_drop(Node *n); /* n is going: so do its pages */
@@ -360,7 +389,7 @@ void disk_stir(bool now); /* there is something to write: in a few seconds, or n
 enum { /* Node.made */
     PROC_CPUINFO = 1, PROC_MEMINFO, PROC_PNP, PROC_PARTITIONS, PROC_STAT, PROC_VMSTAT, PROC_UPTIME, PROC_LOADAVG, PROC_BOOT_ID, PROC_UUID, PROC_HOSTNAME, PROC_DOMAINNAME, PROC_SWAPS, PROC_KNOB, PROC_KMSG, PID_FDINFO /* of file `rdev` */, /* text about the machine */
     PID_STAT, PID_STATM, PID_STATUS, PID_COMM, PID_CMDLINE, PID_ENVIRON, PID_MAPS, PID_LIMITS, PID_CGROUP, PID_MOUNTS, PID_MOUNTINFO, PID_OOM, PID_LOGINUID, PID_UIDS, PID_GIDS, PID_SETGROUPS, /* and about process `pid`, or its thread `rdev` */
-    PID_PAGEMAP, PID_MEM, PID_AUXV, SYS_BAR /* a device's memory: vfio.c */, NS_FILE,
+    PID_PAGEMAP, PID_MEM, PID_AUXV, PID_SMAPS, IPC_SHM, IPC_SEM, IPC_MSG, SYS_BAR /* a device's memory: vfio.c */, NS_FILE,
     PROC_SELF, PROC_THREAD_SELF, PID_EXE, PID_CWD, PID_ROOT, PID_FD /* number `rdev` */, /* links */
     PID_NS, PID_NSS,
     NET_TCP, NET_UDP, NET_UNIX, NET_DEV, NET_ROUTE, NET_ARP, NET_SOCKSTAT, NET_TCP6, NET_UDP6, NET_ADDR6, NET_ROUTE6, /* netstat.c */

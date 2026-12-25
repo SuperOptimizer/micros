@@ -20,6 +20,7 @@ struct Heard {
     struct Heard *next, **prev;   /* the node's */
     struct Heard *inext, **iprev; /* the file's */
     Inotify *to;
+    const Node *n;
     int wd;
     uint32_t mask;
 };
@@ -64,13 +65,13 @@ void inotify_tell(Node *n, uint32_t mask, uint32_t cookie, const char *name, siz
 void inotify_file(Node *n, uint32_t mask)
 {
     if (TYPE(n) == S_IFDIR) mask |= IN_ISDIR;
-    inotify_tell(n, mask, 0, nullptr, 0);
-    if (!n->overheard) return;
+    if (!n->overheard) return inotify_tell(n, mask, 0, nullptr, 0);
     mutex_lock(&tree);
     Ent *e = n->parent && n->parent->heard ? n->parent->ents : nullptr;
     while (e && e->node != n) e = e->next;
-    if (e) inotify_tell(n->parent, mask, 0, e->name, e->len);
+    if (e) inotify_tell(n->parent, mask, 0, e->name, e->len); /* (the directory first, as on Linux) */
     mutex_unlock(&tree);
+    inotify_tell(n, mask, 0, nullptr, 0);
 }
 void inotify_gone(Node *n) /* its last reference went */
 {
@@ -136,6 +137,17 @@ static void close(File *f)
 }
 static const FileOps ops = {.name = "inotify", .read = read, .poll = poll, .ioctl = ioctl, .close = close};
 
+size_t inotify_text(File *f, char *to, size_t cap) /* what /proc/PID/fdinfo says of its watches */
+{
+    size_t n = 0;
+    *to = 0;
+    if (f->ops != &ops) return 0;
+    uint64_t fl = spin_lock(&lock);
+    for (const Heard *w = ((Inotify *)f->priv)->watches; w && n + 100 < cap; w = w->inext)
+        n += (size_t)ksnprintf(to + n, cap - n, "inotify wd:%x ino:%lx sdev:%x mask:%x ignored_mask:0\n", w->wd, w->n->ino, w->n->dev, w->mask & (IN_ALL | IN_EXCL_UNLINK | IN_ONESHOT));
+    spin_unlock(&lock, fl);
+    return n;
+}
 long inotify_make(Proc *p, uint32_t flags)
 {
     if (flags & ~(uint32_t)(O_NONBLOCK | O_CLOEXEC)) return -EINVAL;
@@ -161,7 +173,7 @@ long inotify_watch(File *f, Node *n, uint32_t mask)
     else if (w) w->mask = (mask & IN_MASK_ADD ? w->mask : 0) | mask, r = w->wd;
     else {
         w = new, new = nullptr;
-        w->to = i, w->wd = i->next_wd++, w->mask = mask, r = w->wd;
+        w->to = i, w->n = n, w->wd = i->next_wd++, w->mask = mask, r = w->wd;
         if ((w->next = n->heard)) w->next->prev = &w->next;
         if ((w->inext = i->watches)) w->inext->iprev = &w->inext;
         w->prev = &n->heard, n->heard = w, w->iprev = &i->watches, i->watches = w;

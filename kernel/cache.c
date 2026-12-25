@@ -492,7 +492,7 @@ static void dirty_node(Node *n, bool on) /* todo locked: among the files that ha
 static void clean(Node *n, uint32_t i) /* page i has nothing to write any more: it was written, or given up; n locked for writing */
 {
     Part *p = &parts[pg[i].home - 1]; /* (where it stays as long as it is dirty) */
-    if (pg[i].held) atomic_fetch_sub(&n->vol->promised, 1);
+    if (pg[i].held) atomic_fetch_sub(&n->vol->promised, 1), atomic_fetch_sub(&n->nheld, 1);
     uint64_t f = spin_lock(&p->lock);
     pg[i].dirty = pg[i].held = false;
     spin_unlock(&p->lock, f);
@@ -703,7 +703,7 @@ static bool make_dirty(Node *n, uint32_t i) /* false: the disk has no room for i
         return false;
     }
     p->held = held, p->dirty = true, p->dnext = n->dirty, n->dirty = i; /* (pinned: nobody looks at these until unpin) */
-    atomic_fetch_add(&ndirty, 1);
+    atomic_fetch_add(&ndirty, 1), atomic_fetch_add(&n->nheld, held);
     if (!n->ndirty++) {
         uint64_t f = spin_lock(&todo.lock);
         dirty_node(n, true);
@@ -899,6 +899,27 @@ static long direct_write(Node *n, uint64_t buf, uint64_t len, uint64_t off)
     }
     if (len - done && len - done < PAGE && (r = write_all(n, buf + done, len - done, off + done, true)) > 0) done += (uint64_t)r;
     return done ? (long)done : r;
+}
+static bool written(Node *n, uint64_t at, uint64_t *run) /* the page is data: it has a block, or is to get one (what is read from a hole is kept as a page, too) */
+{
+    if (map_find(n, at, run)) return true;
+    *run = 1;
+    Part *p = part_of(n, at);
+    const uint64_t f = spin_lock(&p->lock);
+    const uint32_t i = find(n, at);
+    const bool r = i && pg[i].dirty;
+    spin_unlock(&p->lock, f);
+    return r;
+}
+uint64_t file_seek(Node *n, uint64_t off, bool hole)
+{
+    rw_lock(&n->lock, false);
+    uint64_t at = off / PAGE, run = 1;
+    const uint64_t end = blocks(n->size);
+    while (at < end && written(n, at, &run) == hole) at += run;
+    off = at < end ? MAX(off, at * PAGE) : n->size;
+    rw_unlock(&n->lock);
+    return MIN(off, n->size);
 }
 long file_fill(Node *n, uint64_t off, uint64_t end, bool over)
 {

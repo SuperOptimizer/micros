@@ -4,6 +4,7 @@
    datagram too long), and many threads that make, share and drop connections at once; "bad" says that the line loses things,
    and asks for fewer of the exchanges that wait for it; "six": all of it over IPv6; "throng N": only the threads, for N rounds each. With none
    (as init, under microemu's tests/net.sh): the same kinds of thing with the machine at the other end of the cable. */
+#define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -15,10 +16,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "six.h"
+#ifndef POLLRDHUP
+#define POLLRDHUP 0x2000 /* (not in every libc) */
+#endif
 
 #define CHECK(x) \
     do { \
@@ -100,6 +105,40 @@ static void datagrams(void)
     for (int i = 0, v; i < 100; i++) CHECK(read(s1, &v, sizeof v) == sizeof v && v == i);
     CHECK(sendto(s2, buf, sizeof buf, 0, (struct sockaddr *)&a, SIZE) < 0 && errno == EMSGSIZE);
     CHECK(!close(s1) && !close(s2));
+}
+static void *waits(void *arg) /* for what never comes, until its socket is shut */
+{
+    char c;
+    int fd = *(int *)arg;
+    long r = recv(fd, &c, 1, 0);
+    if (r < 0 && errno == ENOTCONN) r = accept(fd, NULL, NULL) < 0 && errno == EINVAL ? 77 : -2;
+    return (void *)r;
+}
+static void shutting(void)
+{
+    Addr a = at(LOCAL, 0);
+    char b[8];
+    void *r[3];
+    pthread_t t[3];
+    int ls = socket(family, SOCK_STREAM, 0), c = socket(family, SOCK_STREAM, 0), d = socket(family, SOCK_DGRAM, 0), s;
+    CHECK(!bind(ls, (struct sockaddr *)&a, SIZE) && !listen(ls, 8) && !bind(d, (struct sockaddr *)&a, SIZE));
+    a.six.sin6_port = htons((uint16_t)port_of(ls));
+    CHECK(!connect(c, (struct sockaddr *)&a, SIZE) && (s = accept(ls, NULL, NULL)) >= 0);
+    int fds[3] = {c, ls, d}, left = 9;
+    CHECK(write(s, "seven..", 7) == 7 && poll(&(struct pollfd){c, POLLIN, 0}, 1, 1000) == 1 && !ioctl(c, 0x541b, &left) && left == 7 && read(c, b, 8) == 7); /* FIONREAD */
+    CHECK(!ioctl(c, 0x541b, &left) && !left && !ioctl(c, 0x5411, &left) && !left);                                                                          /* TIOCOUTQ */
+    for (int i = 0; i < 3; i++) CHECK(!pthread_create(&t[i], NULL, waits, &fds[i]));
+    usleep(50000);
+    CHECK(!poll(&(struct pollfd){c, POLLIN | POLLRDHUP, 0}, 1, 0));
+    CHECK(!shutdown(c, SHUT_RD) && !shutdown(ls, SHUT_WR) && !shutdown(ls, SHUT_RDWR) && shutdown(d, SHUT_RD) < 0 && errno == ENOTCONN);
+    for (int i = 0; i < 3; i++) CHECK(!pthread_join(t[i], &r[i]));
+    CHECK(!r[0] && r[1] == (void *)77 && !r[2]);
+    struct pollfd p = {c, POLLIN | POLLRDHUP, 0};
+    CHECK(poll(&p, 1, 0) == 1 && p.revents == (POLLIN | POLLRDHUP) && write(c, "abc", 3) == 3 && read(s, b, 8) == 3);
+    int again = socket(family, SOCK_STREAM, 0); /* nobody is there, until it listens again */
+    CHECK(connect(again, (struct sockaddr *)&a, SIZE) < 0 && errno == ECONNREFUSED && !close(again));
+    CHECK(!listen(ls, 8) && (a.six.sin6_port = htons((uint16_t)port_of(ls))) && (again = socket(family, SOCK_STREAM, 0)) >= 0 && !connect(again, (struct sockaddr *)&a, SIZE));
+    CHECK(!close(ls) && !close(c) && !close(s) && !close(d) && !close(again));
 }
 static void stream(unsigned exchanges)
 {
@@ -414,6 +453,7 @@ int main(int argc, char **argv)
     whole();
     look();
     datagrams();
+    shutting();
     stream(strcmp(argv[1], "bad") ? 1000 : 100);
     printf("net: ok\n");
     return 0;

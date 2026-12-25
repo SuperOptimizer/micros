@@ -175,34 +175,60 @@ static void copied(Text *x, int pid, bool env) /* its arguments or its environme
     kfree(b);
     space_put(s);
 }
-static void map_line(Text *x, Space *s, const char *exe, uint64_t a, uint64_t b, uint64_t flags)
+static void map_line(Text *x, uint64_t start, uint64_t end, unsigned prot, bool shared, uint64_t off, uint64_t dev, uint64_t ino, const char *name)
 {
-    const char *name = b == STACK_TOP ? "[stack]" : a >= s->brk0 && b <= UP(s->brk, PAGE) && a < b ? "[heap]" : b <= s->brk0 && exe ? exe : "";
-    say(x, "%lx-%lx %c%c%c%c 00000000 00:00 0 %s%s\n", a, b, flags & PTE_U ? 'r' : '-', flags & PTE_W ? 'w' : '-', (flags & PTE_U) && !(flags & PTE_NX) ? 'x' : '-',
-        flags & (PTE_COMMON | PTE_FILE) ? 's' : 'p', *name ? "                         " : "", name);
+    char line[128];
+    int n = ksnprintf(line, sizeof line, "%lx-%lx %c%c%c%c %08lx %02x:%02x %lu ", start, end, prot & 1 ? 'r' : '-', prot & 2 ? 'w' : '-', prot & 4 ? 'x' : '-', shared ? 's' : 'p',
+                      off, (uint32_t)(dev >> 8 & 0xfff), (uint32_t)(dev & 0xff), ino);
+    while (*name && n < 73) line[n++] = ' ', line[n] = 0;
+    say(x, "%s%s\n", line, name);
 }
-static void maps(Text *x, int pid)
+static void map_more(Text *x, Space *s, uint64_t start, uint64_t end, unsigned prot, bool shared) /* smaps: how much of it there is */
+{
+    uint64_t there = 0, own = 0, locked = 0;
+    mutex_lock(&s->lock);
+    for (uint64_t va = start; (va = uvm_next(s->root, va, end, true)) < end;) {
+        UvmRun r = uvm_run(s->root, va);
+        const uint64_t to = MIN(r.end, end);
+        uint64_t n = r.end <= end && va >= start ? r.there : 0;
+        if (r.end > end)
+            for (uint64_t at = va; at < to; at += PAGE) n += uvm_resolve(s->root, at) != 0;
+        there += n, va = to;
+        if (!(r.flags & (PTE_SHARED | PTE_COMMON | PTE_FILE))) own += n;
+    }
+    for (const Vma *v = s->locked; v; v = v->next)
+        if (v->start < end && v->end > start) locked += MIN(v->end, end) - MAX(v->start, start);
+    mutex_unlock(&s->lock);
+    const uint64_t k = PAGE / KiB, size = (end - start) / KiB;
+    say(x, "Size:           %8lu kB\nKernelPageSize: %8lu kB\nMMUPageSize:    %8lu kB\nRss:            %8lu kB\nPss:            %8lu kB\n", size, k, k, there * k, there * k);
+    say(x, "Shared_Clean:   %8lu kB\nShared_Dirty:   %8u kB\nPrivate_Clean:  %8u kB\nPrivate_Dirty:  %8lu kB\nReferenced:     %8lu kB\nAnonymous:      %8lu kB\n", (there - own) * k, 0, 0, own * k, there * k, own * k);
+    say(x, "Swap:           %8u kB\nLocked:         %8lu kB\nVmFlags:%s%s%s%s%s\n", 0, MIN(locked / KiB, there * k), prot & 1 ? " rd" : "", prot & 2 ? " wr" : "", prot & 4 ? " ex" : "", shared ? " sh" : "", locked ? " lo" : "");
+}
+static void maps(Text *x, int pid, bool more)
 {
     Space *s = proc_part(pid, PART_SPACE);
     if (!s) return;
-    char *exe = proc_part(pid, PART_EXE);
+    size_t n;
+    AreaSeen *v = areas_see(s, &n);
     mutex_lock(&s->lock);
-    for (uint64_t va = 0, end, next; va < USER_END && !x->bad; va = end) {
-        next = uvm_next(s->root, va, USER_END, true);
-        uint64_t lo = next, hi = 0; /* what is reserved below that, and has no pages: the lowest of it */
-        for (const Vma *v = s->vmas; v && v->end > va; v = v->next)
-            if (next > va && v->start < next) lo = MAX(v->start, va), hi = MIN(v->end, next);
-        if (hi) {
-            map_line(x, s, exe, lo, end = hi, 0);
-            continue;
-        }
-        if ((end = next) >= USER_END) break;
-        UvmRun r = uvm_run(s->root, next);
-        if (next < s->brk0 && r.end > s->brk0) r.end = s->brk0;
-        map_line(x, s, exe, next, end = r.end, r.flags);
-    }
+    const uint64_t heap = s->brk0, top = UP(s->brk, PAGE), stack = uvm_flags(s->root, STACK_TOP - PAGE);
     mutex_unlock(&s->lock);
-    space_put(s), kfree(exe);
+    bool told = top <= heap;
+    for (size_t i = 0; i < n && !x->bad; i++) {
+        uint64_t dev = 0, ino = 0;
+        if (!told && v[i].start >= heap) told = true, map_line(x, heap, top, 3, false, 0, 0, 0, "[heap]"), more ? map_more(x, s, heap, top, 3, false) : (void)0;
+        char *name = v[i].at.n ? place_said(v[i].at, &dev, &ino) : nullptr;
+        const AreaName *const p = v[i].name;
+        if (p) dev = p->dev, ino = p->ino;
+        map_line(x, v[i].start, v[i].end, v[i].prot, v[i].shared, v[i].off, dev, ino, name ? name : p ? p->path : "");
+        if (more) map_more(x, s, v[i].start, v[i].end, v[i].prot, v[i].shared);
+        kfree(name);
+    }
+    if (!told) map_line(x, heap, top, 3, false, 0, 0, 0, "[heap]"), more ? map_more(x, s, heap, top, 3, false) : (void)0;
+    map_line(x, STACK_TOP - STACK_MAX, STACK_TOP, stack & PTE_NX ? 3 : 7, false, 0, 0, 0, "[stack]");
+    if (more) map_more(x, s, STACK_TOP - STACK_MAX, STACK_TOP, 3, false);
+    if (v) areas_seen(v, n);
+    space_put(s);
 }
 static uint64_t count(int pid, uint64_t *there) /* the pages it has mapped, and those that are there */
 {
@@ -298,6 +324,8 @@ char *proc_text(const Node *n, const PidNs *ns, size_t *len) /* the caller's to 
         int mount, of;
         if (!file_info(n, &pos, &flags, &mount, &ino, &of)) return *len = 0, kfree(x.t), nullptr;
         say(&x, "pos:\t%lu\nflags:\t0%o\nmnt_id:\t%d\nino:\t%lu\n", pos, flags, mount, ino);
+        char *more = fd_more(n->pid, (int)n->rdev);
+        if (more) say(&x, "%s", more), kfree(more);
         if (of) of = pid_said(of), say(&x, "Pid:\t%d\nNSpid:\t%d\n", of ? of : -1, of);
         break;
     }
@@ -337,7 +365,13 @@ char *proc_text(const Node *n, const PidNs *ns, size_t *len) /* the caller's to 
         if (s) space_put(s);
         break;
     }
-    case PID_MAPS: maps(&x, i.pid); break;
+    case PID_MAPS: maps(&x, i.pid, false); break;
+    case PID_SMAPS: maps(&x, i.pid, true); break;
+    case IPC_SHM: case IPC_SEM: case IPC_MSG: {
+        char line[256];
+        for (int k = -1; ipc_text(n->made - IPC_SHM, k, line, sizeof line); k++) say(&x, "%s", line);
+        break;
+    }
     case PID_LIMITS: limits(&x, i.pid); break;
     case PID_CGROUP: cgroup_path(&x, i.pid); break;
     case PID_MOUNTS: mounts(&x, i.pid, false); break;
@@ -449,7 +483,7 @@ static void of_process(Node *dir, int pid, int tid) /* a process's directory, or
         uint32_t mode;
         uint8_t made, thread;
     } files[] = {{"stat", S_IFREG | 0444, PID_STAT, 1}, {"statm", S_IFREG | 0444, PID_STATM, 1}, {"status", S_IFREG | 0444, PID_STATUS, 1}, {"comm", S_IFREG | 0644, PID_COMM, 1},
-                 {"cmdline", S_IFREG | 0444, PID_CMDLINE, 1}, {"environ", S_IFREG | 0400, PID_ENVIRON, 1}, {"maps", S_IFREG | 0444, PID_MAPS, 1}, {"limits", S_IFREG | 0444, PID_LIMITS, 1},
+                 {"cmdline", S_IFREG | 0444, PID_CMDLINE, 1}, {"environ", S_IFREG | 0400, PID_ENVIRON, 1}, {"maps", S_IFREG | 0444, PID_MAPS, 1}, {"smaps", S_IFREG | 0444, PID_SMAPS, 1}, {"limits", S_IFREG | 0444, PID_LIMITS, 1},
                  {"cgroup", S_IFREG | 0444, PID_CGROUP, 1}, {"mounts", S_IFREG | 0444, PID_MOUNTS, 1}, {"mountinfo", S_IFREG | 0444, PID_MOUNTINFO, 1}, {"oom_score_adj", S_IFREG | 0644, PID_OOM, 1},
                  {"loginuid", S_IFREG | 0644, PID_LOGINUID, 1}, {"uid_map", S_IFREG | 0644, PID_UIDS, 1}, {"gid_map", S_IFREG | 0644, PID_GIDS, 1}, {"setgroups", S_IFREG | 0644, PID_SETGROUPS, 1}, {"pagemap", S_IFREG | 0400, PID_PAGEMAP, 0}, {"mem", S_IFREG | 0600, PID_MEM, 1}, {"auxv", S_IFREG | 0400, PID_AUXV, 1}, {"exe", S_IFLNK | 0777, PID_EXE, 1}, {"cwd", S_IFLNK | 0777, PID_CWD, 1},
                  {"root", S_IFLNK | 0777, PID_ROOT, 1}, {"fd", S_IFDIR | 0500, PID_FDS, 1}, {"fdinfo", S_IFDIR | 0555, PID_FDINFOS, 1}, {"ns", S_IFDIR | 0511, PID_NSS, 1}, {"task", S_IFDIR | 0555, PID_TASKS, 0}};
@@ -534,14 +568,15 @@ Node *proc_files_init(Node *(*make)(Node *dir, const char *name, uint32_t mode),
                  {"kernel", "ostype", "Linux\n"}, {"kernel", "osrelease", "6.6.0-micros\n"}, {"kernel", "version", "micros\n"}, {"kernel", "ngroups_max", "65536\n"},
                  {"kernel", "cap_last_cap", "40\n"}, {"kernel", "overflowuid", "65534\n"}, {"kernel", "overflowgid", "65534\n"}, {"kernel", "threads-max", "65536\n"}, {"kernel", "shmmax", "18446744073692774399\n"}, {"kernel", "shmall", "18446744073692774399\n"}, {"kernel", "shmmni", "4096\n"}, {"kernel", "sem", "32000\t131072000\t500\t4096\n"}, {"kernel", "msgmax", "8192\n"}, {"kernel", "msgmnb", "16384\n"}, {"kernel", "msgmni", "4096\n"},
                  {"fs/mqueue", "msg_max", "10\n"}, {"fs/mqueue", "msgsize_max", "8192\n"}, {"fs/mqueue", "msg_default", "10\n"}, {"fs/mqueue", "msgsize_default", "8192\n"}, {"fs/mqueue", "queues_max", "256\n"}, {"vm", "overcommit_memory", "0\n"},
-                 {"fs", "file-max", "9223372036854775807\n"}, {"fs", "nr_open", "65536\n"}, {"fs", "pipe-max-size", "65536\n"}, {"net/unix", "max_dgram_qlen", "512\n"}, {"net/core", "somaxconn", "4096\n"}};
+                 {"fs", "file-max", "9223372036854775807\n"}, {"fs", "nr_open", "65536\n"}, {"kernel", "tainted", "0\n"}, {"fs/inotify", "max_queued_events", "16384\n"}, {"net/unix", "max_dgram_qlen", "512\n"}, {"net/core", "somaxconn", "4096\n"}};
     /* These may be written, and then say what was written: it changes nothing. What they would ask for is so here already (links and files of others
        are not followed or opened by accident any more than there), or is about what is not here (a way to trace, keys for the console). */
     static const struct {
         const char *dir, *name, *text;
     } knobs[] = {{"kernel", "printk", "4\t4\t1\t7\n"}, {"kernel", "printk_devkmsg", "on\n"}, {"kernel", "sysrq", "0\n"}, {"kernel", "kptr_restrict", "1\n"}, {"kernel", "dmesg_restrict", "0\n"},
-                 {"kernel", "core_pattern", "core\n"}, {"kernel", "core_pipe_limit", "0\n"}, {"kernel", "core_uses_pid", "0\n"}, {"kernel", "panic", "0\n"}, {"kernel", "pid_max", "4194304\n"},
-                 {"kernel/yama", "ptrace_scope", "1\n"}, {"user", "max_user_namespaces", "63000\n"}, {"vm", "max_map_count", "1048576\n"}, {"vm", "mmap_min_addr", "65536\n"}, {"vm", "swappiness", "60\n"},
+                 {"fs", "pipe-max-size", "1048576\n"}, {"kernel", "core_pattern", "core\n"}, {"kernel", "core_pipe_limit", "0\n"}, {"kernel", "core_uses_pid", "0\n"}, {"kernel", "panic", "0\n"}, {"kernel", "pid_max", "4194304\n"},
+                 {"kernel/yama", "ptrace_scope", "1\n"}, {"user", "max_user_namespaces", "63000\n"}, {"vm", "max_map_count", "65530\n"}, {"vm", "mmap_min_addr", "65536\n"}, {"vm", "swappiness", "60\n"},
+                 {"fs/inotify", "max_user_instances", "8192\n"}, {"fs/inotify", "max_user_watches", "1048576\n"}, {"fs", "pipe-user-pages-soft", "16384\n"}, {"fs", "pipe-user-pages-hard", "0\n"},
                  {"fs", "protected_fifos", "1\n"}, {"fs", "protected_hardlinks", "1\n"}, {"fs", "protected_regular", "2\n"}, {"fs", "protected_symlinks", "1\n"}, {"fs", "suid_dumpable", "0\n"}};
     static const struct {
         const char *name, *to;
@@ -565,6 +600,8 @@ Node *proc_files_init(Node *(*make)(Node *dir, const char *name, uint32_t mode),
     make(k, "hostname", S_IFREG | 0644)->made = PROC_HOSTNAME, make(k, "domainname", S_IFREG | 0644)->made = PROC_DOMAINNAME;
     make(proc, "swaps", S_IFREG | 0444)->made = PROC_SWAPS, make(proc, "kmsg", S_IFREG | 0400)->made = PROC_KMSG;
     make(rnd, "boot_id", S_IFREG | 0444)->made = PROC_BOOT_ID, make(rnd, "uuid", S_IFREG | 0444)->made = PROC_UUID;
+    Node *ipc = make(proc, "sysvipc", S_IFDIR | 0555);
+    make(ipc, "shm", S_IFREG | 0444)->made = IPC_SHM, make(ipc, "sem", S_IFREG | 0444)->made = IPC_SEM, make(ipc, "msg", S_IFREG | 0444)->made = IPC_MSG;
     make(proc, "self", S_IFLNK | 0777)->made = PROC_SELF, make(proc, "thread-self", S_IFLNK | 0777)->made = PROC_THREAD_SELF;
     static const char *const nets[] = {"tcp", "udp", "unix", "dev", "route", "arp", "sockstat", "tcp6", "udp6", "if_inet6", "ipv6_route"};
     Node *net = make(proc, "net", S_IFDIR | 0555);

@@ -294,7 +294,7 @@ long cred_prctl(Proc *p, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_
     long r = 0;
     uint64_t f;
     if ((a == CAPBSET_READ || a == CAPBSET_DROP) && b > 40) return -EINVAL;
-    if ((a == SET_KEEPCAPS && b > 1) || (a == SET_NO_NEW_PRIVS && (b != 1 || c || d || e))) return -EINVAL;
+    if ((a == SET_KEEPCAPS && b > 1) || (a == SET_NO_NEW_PRIVS && (b != 1 || c || d || e)) || (a == GET_NO_NEW_PRIVS && (b || c || d || e))) return -EINVAL;
     if (a == AMBIENT && (b < IS_SET || b > CLEAR || (b == CLEAR ? c : c > 40) || d || e)) return -EINVAL;
     f = spin_lock(&p->sig);
     switch (a) {

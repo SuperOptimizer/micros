@@ -49,6 +49,7 @@ struct Tcp {
     int state, err;
     bool orphan;  /* no process has it: it is freed when it is over */
     bool wr_shut; /* nothing more will be written: a FIN follows the data */
+    bool rd_shut; /* nothing more is waited for by a reader */
     bool fin_sent, rcv_fin; /* fin_sent: it has gone at least once, as the number before snd_nxt */
     bool sack;              /* both sides do selective acknowledgement */
     bool fin_ahead;         /* a FIN came ahead of its turn, which is fin_seq */
@@ -803,6 +804,8 @@ Tcp *tcp_accept(Tcp *l, bool nonblock, long *err)
             *err = -EAGAIN;
         else if (wq_wait(&l->cwait, &door, 0, ATT_SIG | ATT_KILL) == INTERRUPTED)
             *err = -ERESTART;
+        else if (l->state != LISTEN) /* (shut down by another thread) */
+            *err = -EINVAL;
     if (!*err) {
         c = l->accept[0];
         memmove(l->accept, l->accept + 1, (size_t)--l->naccept * sizeof l->accept[0]);
@@ -834,7 +837,7 @@ long tcp_read(Tcp *c, uint64_t ubuf, uint64_t n, unsigned how, uint64_t before)
         return -ERESTART;
     }
 again:
-    while (c->r_len < least && !c->rcv_fin && !c->err && c->state != CLOSED && !r)
+    while (c->r_len < least && !c->rcv_fin && !c->rd_shut && !c->err && c->state != CLOSED && !r)
         if (c->state == LISTEN)
             r = -ENOTCONN;
         else if (how & READ_NOWAIT) {
@@ -874,7 +877,7 @@ again:
         uint32_t free = BUF - c->r_len;
         if (c->state != CLOSED && !c->rcv_fin && (free - c->adv >= BUF / 4 || (c->adv < 2u * MSS && free >= 2u * MSS))) ack(c); /* the window has opened */
     }
-    if (!r && !peek && (how & READ_ALL) && done && done < n && (c->r_len || (!c->rcv_fin && c->state != CLOSED))) goto again;
+    if (!r && !peek && (how & READ_ALL) && done && done < n && (c->r_len || (!c->rcv_fin && !c->rd_shut && c->state != CLOSED))) goto again;
     turn_over(c, &c->reading);
     spin_unlock(&c->lock, f);
     return done ? (long)done : r;
@@ -882,7 +885,7 @@ again:
 static long unwritable(Tcp *c) /* why nothing more can be written, or 0 */
 {
     if (c->err) return -c->err;
-    if (c->state == SYN_SENT || c->state == SYN_RCVD || (c->state == CLOSED && !c->rip) || c->state == LISTEN) return -ENOTCONN;
+    if (c->state == SYN_SENT || c->state == SYN_RCVD) return -ENOTCONN;
     return c->wr_shut || (c->state != ESTABLISHED && c->state != CLOSE_WAIT) ? -EPIPE : 0;
 }
 long tcp_write(Tcp *c, uint64_t ubuf, uint64_t n, bool nonblock)
@@ -932,12 +935,6 @@ static void shut(Tcp *c) /* its lock held */
     output(c, false);
 }
 TcpCounts tcp_counts(void) { return (TcpCounts){atomic_load(&n_sent), atomic_load(&n_again), atomic_load(&n_silences), atomic_load(&n_ahead)}; }
-void tcp_shutdown(Tcp *c)
-{
-    uint64_t f = spin_lock(&c->lock);
-    shut(c);
-    spin_unlock(&c->lock, f);
-}
 static Tcp *child(Tcp *l) /* one that wanted in and now never will; with a reference */
 {
     spin_acquire(&door), spin_acquire(&table);
@@ -947,23 +944,52 @@ static Tcp *child(Tcp *l) /* one that wanted in and now never will; with a refer
     spin_release(&table), spin_release(&door);
     return x;
 }
+static void deafen(Tcp *c) /* its lock held, which is let go meanwhile: nobody comes in from now on */
+{
+    spin_acquire(&door);
+    c->state = CLOSED, c->naccept = 0;
+    wq_wake(&c->cwait, ALL);
+    spin_release(&door);
+    spin_release(&c->lock); /* (interrupts stay off) */
+    for (Tcp *x; (x = child(c)); put(x)) {
+        spin_acquire(&x->lock);
+        x->orphan = true, abort_conn(x, 0);
+        spin_release(&x->lock);
+    }
+    spin_acquire(&c->lock);
+}
+uint32_t tcp_left(Tcp *c, bool out) /* what is there to be read; or what the other side has not acknowledged */
+{
+    uint64_t f = spin_lock(&c->lock);
+    uint32_t n = out ? c->s_len : c->r_len;
+    spin_unlock(&c->lock, f);
+    return n;
+}
+long tcp_shutdown(Tcp *c, bool rd, bool wr)
+{
+    uint64_t f = spin_lock(&c->lock);
+    long r = c->state == CLOSED ? -ENOTCONN : 0;
+    if (c->state == LISTEN) {
+        if (rd) { /* it can be told to listen again */
+            deafen(c);
+            spin_acquire(&table), hash_out(c), spin_release(&table);
+        }
+    } else {
+        if (rd) c->rd_shut = true, wq_wake(&c->rwait, ALL); /* (one that is not connected yet, too, although it is told off) */
+        if (wr) shut(c);
+    }
+    spin_unlock(&c->lock, f);
+    poll_notify();
+    return r;
+}
 void tcp_close(Tcp *c)
 {
     atomic_fetch_add(&c->refs, 1);
     uint64_t f = spin_lock(&c->lock);
     c->orphan = true;
     if (c->state == LISTEN) {
-        spin_acquire(&door);
-        c->state = CLOSED; /* nobody comes in from now on */
-        spin_release(&door);
+        deafen(c);
         unlink(c);
-        spin_release(&c->lock); /* (interrupts stay off) */
-        for (Tcp *x; (x = child(c)); put(x)) {
-            spin_acquire(&x->lock);
-            x->orphan = true, abort_conn(x, 0);
-            spin_release(&x->lock);
-        }
-        spin_acquire(&c->lock);
     } else if (c->state == CLOSED || c->state == SYN_SENT)
         c->state = CLOSED, unlink(c);
     else if (c->r_len) /* data nobody read: the other side is told that it was not */
@@ -1005,11 +1031,11 @@ uint32_t tcp_poll(Tcp *c, uint32_t stamp[2])
         spin_release(&door);
     } else {
         bool open = c->state == ESTABLISHED || c->state == CLOSE_WAIT;
-        if (c->r_len || c->rcv_fin || c->err || (c->state == CLOSED && c->rip)) m |= POLLIN;
+        if (c->r_len || c->rcv_fin || c->rd_shut || c->err || (c->state == CLOSED && c->rip)) m |= POLLIN;
         if ((open && !c->wr_shut && ROOMY(c)) || c->err) m |= POLLOUT;
         if (c->err) m |= POLLERR;
-        if (c->rcv_fin || (c->state == CLOSED && c->rip)) m |= POLLRDHUP;
-        if ((c->rcv_fin && c->wr_shut) || (c->state == CLOSED && c->rip)) m |= POLLHUP;
+        if (c->rcv_fin || c->rd_shut || (c->state == CLOSED && c->rip)) m |= POLLRDHUP;
+        if (((c->rcv_fin || c->rd_shut) && c->wr_shut) || (c->state == CLOSED && c->rip)) m |= POLLHUP;
     }
     spin_unlock(&c->lock, f);
     return m;

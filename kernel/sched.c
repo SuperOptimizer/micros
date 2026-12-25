@@ -71,6 +71,14 @@ static void rq_push(Cpu *c, Thread *t)
 {
     offer(c, t, true);
     t->next = nullptr;
+    if (t->prio && c->rq_head) { /* before all that have less, behind its equals */
+        Thread **p = &c->rq_head;
+        while (*p && (*p)->prio >= t->prio) p = &(*p)->next;
+        if ((t->next = *p)) {
+            *p = t;
+            return;
+        }
+    }
     if (c->rq_tail)
         c->rq_tail->next = t;
     else
@@ -142,6 +150,8 @@ static void enqueue(Cpu *c, Thread *t)
     if (c->cur != c->idle && t->proc) poke(c, t);
     if (c != this_cpu())
         lapic_ipi(c->apic_id, VEC_RESCHED);
+    else if (t->prio > c->cur->prio && c->cur != c->idle)
+        c->need_resched = true, timer_set(c, now_ns()); /* at once, wherever we are */
     else if (c->cur == c->idle)
         c->need_resched = true; /* we are in an interrupt that woke it: the way out will switch */
     else if (!c->timer_ns || c->timer_ns > now_ns() + slice(c->cur))
@@ -371,6 +381,15 @@ void thread_may(Thread *t, uint64_t mask[MAX_CPUS / 64])
     for (int i = 0; i < ncpu; i++)
         if (atomic_load(&cpus[i]->online) && allowed(t, cpus[i])) mask[i / 64] |= 1ull << i % 64;
 }
+void thread_rank(Thread *t, int policy, int prio)
+{
+    uint64_t f = irq_save();
+    Cpu *c = home(t);
+    const bool queued = t->state == RUNNABLE && !t->on_cpu && rq_pop(c, c, t);
+    t->policy = (uint8_t)policy, t->prio = (uint8_t)prio;
+    if (queued) rq_push(c, t);
+    spin_unlock(&c->lock, f);
+}
 bool thread_bind(Thread *t, const uint64_t mask[MAX_CPUS / 64]) /* (whoever has t's process holds its lock: t is not gone) */
 {
     bool some = false, all = true;
@@ -395,6 +414,7 @@ void thread_as(Thread *new, Thread *t)
 {
     uint64_t f = irq_save();
     Cpu *c = home(t);
+    if (!t->plain) new->policy = t->policy, new->prio = t->prio;
     new->bound = t->bound, memcpy(new->may, t->may, sizeof t->may);
     spin_release(&c->lock);
     if (!allowed(new, new->cpu)) atomic_store(&new->cpu, some_cpu(new));

@@ -289,7 +289,10 @@ static long sys_shmctl(IpcNs *ns, int id, int cmd, uint64_t arg)
             if (!m->o.gone) m->o.gone = true, m->o.key = 0, m->o.mode |= 01000;
         } else taken_out(ns, SHM, &m->o), drop = true;
         break;
-    case LOCK: case UNLOCK: break; /* nothing is ever taken from memory */
+    case LOCK: case UNLOCK: /* nothing is ever taken from memory: it is only said */
+        if (!mine(&m->o) && !can_in(ns->ns.user, CAP_IPC_LOCK)) r = -EPERM;
+        else m->o.mode = cmd == LOCK ? m->o.mode | 02000 : m->o.mode & ~02000u;
+        break;
     default: r = -EINVAL;
     }
     spin_unlock(&lock, f);
@@ -853,6 +856,34 @@ static long sys_mq_attr(Proc *p, uint64_t fd, uint64_t uset, uint64_t uget)
 
 /* ---- all of it ---- */
 
+bool ipc_text(int kind, int at, char *line, size_t cap) /* at -1: the headings */
+{
+    static const char *const heads[KINDS] = {
+        "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n",
+        "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n",
+        "       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n"};
+    IpcNs *ns = this_thread()->nses->ipc;
+    *line = 0;
+    if (at < 0) return strlcpy(line, heads[kind], cap), true;
+    if (at >= SLOTS || !ns->t[kind]) return false;
+    uint64_t f = spin_lock(&lock);
+    const Obj *o = ns->t[kind]->v[at];
+    if (o) {
+        const Perm m = perm(o);
+        if (kind == SHM) {
+            const Shm *s = (const Shm *)o;
+            ksnprintf(line, cap, "%10d %10d  %4o %21lu %5d %5d  %5u %5u %5u %5u %5u %10lu %10lu %10lu %21lu %21u\n", o->key, o->id, o->mode, s->size, s->cpid, s->lpid, s->nattch, m.uid, m.gid, m.cuid, m.cgid, s->atime, s->dtime, s->ctime, UP(s->size, PAGE), 0);
+        } else if (kind == SEM) {
+            const Sem *s = (const Sem *)o;
+            ksnprintf(line, cap, "%10d %10d  %4o %10u %5u %5u %5u %5u %10lu %10lu\n", o->key, o->id, o->mode, s->n, m.uid, m.gid, m.cuid, m.cgid, s->otime, s->ctime);
+        } else {
+            const Queue *q = (const Queue *)o;
+            ksnprintf(line, cap, "%10d %10d  %4o  %10lu %10lu %5d %5d %5u %5u %5u %5u %10lu %10lu %10lu\n", o->key, o->id, o->mode, q->bytes, q->count, q->spid, q->rpid, m.uid, m.gid, m.cuid, m.cgid, q->stime, q->rtime, q->ctime);
+        }
+    }
+    spin_unlock(&lock, f);
+    return true;
+}
 bool ipc_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
 {
     IpcNs *ns = nses()->ipc;
