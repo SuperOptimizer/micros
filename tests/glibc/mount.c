@@ -94,11 +94,12 @@ static void in_use(void)
     FAILS(umount("/tmp"), EINVAL);
     FAILS(umount("/"), EINVAL);
     FAILS(umount("/nowhere"), ENOENT);
+    CHECK(put("/again/f2", "two", 3));
     FAILS(open(dev, O_RDWR), EBUSY); /* nobody writes to what is mounted */
     CHECK((fd = open(dev, O_RDONLY)) >= 0 && !close(fd));
     snprintf(here, sizeof here, "%s /again mfs rw", dev);
     CHECK(says("/proc/mounts", here) && says("/proc/self/mounts", here) && says("/proc/partitions", dev + 5));
-    FAILS(mount(dev, "/tmp", "mfs", 0, 0), EBUSY); /* it is somewhere */
+    CHECK(!mount(dev, "/tmp", "mfs", 0, 0) && is("/tmp/f2", "two", 3) && !umount("/tmp") && is("/again/f2", "two", 3)); /* one volume at two places */
     CHECK(vol("make", dev, "again", "--force", 1) == 1);
     static char self[4 << 20];
     ssize_t n = -1;

@@ -185,7 +185,7 @@ struct Mount {
     atomic_int refs; /* the view it is in, what is mounted in it, open files, working directories */
     int id, group, master;
     uint32_t flags, mark, round;
-    bool unbindable, own_dir;
+    bool unbindable, own_dir, expires;
     bool stays;     /* who has it only as a copy of somebody else's cannot take it away by itself, */
     uint32_t bound; /* nor these flags from it */
     Super *sb;
@@ -201,7 +201,18 @@ static inline Mount *mount_ref(Mount *m)
 static inline Place place_ref(Place p) { return (Place){mount_ref(p.m), node_ref(p.n)}; }
 static inline bool same_place(Place a, Place b) { return a.m == b.m && a.n == b.n; }
 static inline long mount_ro(const Mount *m) { return m && ((m->flags & 1) || m->sb->ro) ? -EROFS : 0; }
-enum { MOUNT_NOSUID = 2, MOUNT_NODEV = 4, MOUNT_NOEXEC = 8, MOUNT_NOATIME = 1024 };
+enum { MOUNT_NOSUID = 2, MOUNT_NODEV = 4, MOUNT_NOEXEC = 8, MOUNT_NOATIME = 1024, MOUNT_NOLINKS = 256, MOUNT_NODIRATIME = 2048, MOUNT_STRICTATIME = 1 << 24 };
+/* mountfd.c; and what it needs of fs.c and mount.c */
+long mountfd_syscall(Proc *p, uint64_t nr, const uint64_t a[6]);
+Place fs_place(Proc *p, uint64_t dirfd, uint64_t upath, uint64_t flags /* AT_ */, long *err), fs_down(Place at); /* with references */
+long fs_open_loose(Proc *p, Place at /* the references are taken */, bool cloexec, View *v /* goes with it; or null */);
+long fs_mount_at(Proc *p, const char *source, Place from, Place to, const char *type, uint32_t flags, const char *opts); /* a new file system, volumes too */
+bool mount_knows(const char *type), mount_volume(const char *type), mount_hint(const char *name), mount_option(const char *type, const char *name);
+long mount_again(const Blk *b, Place to); /* a disk that is mounted, at another place as well */
+long mount_take(Place from, Place to, bool deep);
+View *view_loose(UserNs *u, Place *at);
+Place view_top(View *ns);
+long mount_attrs(Place at, uint32_t set, uint32_t clear, uint32_t how, bool deep);
 Place mount_down(Place p); /* (tree) what is to be seen there: what is mounted on it, if anything is. References stay what they are */
 long mounts_off(Node *n);  /* (tree) it is about to go: -EBUSY if there is a mount on it where the caller can see it; those in other views go */
 Node *super_only(const char *type, uint32_t mode); /* at boot: a file system that there is one of. Its root */

@@ -375,7 +375,8 @@ static Place walk(Place at, const char *path, bool follow, char *leaf, long *err
         if (!c)
             *err = -ENOENT;
         else if (TYPE(c) == S_IFLNK && (*rest || follow || path[l])) {
-            if ((how & NO_MAGIC) && c->made == PID_EXE) *err = -ELOOP;
+            if (to.m && (to.m->flags & MOUNT_NOLINKS)) *err = -ELOOP;
+            else if ((how & NO_MAGIC) && c->made == PID_EXE) *err = -ELOOP;
             else if ((how & NO_LINKS) || ++links > 40) *err = -ELOOP;
             else if (straight(c)) {
                 to = how & NO_MAGIC ? (*err = -ELOOP, nowhere) : how & (BENEATH | IN_ROOT) ? (*err = -EXDEV, nowhere) : leads_to(c, err);
@@ -830,6 +831,7 @@ void file_put(File *f)
     if (f->node && f->ops != &path_ops) inotify_did(f->node, f->flags & O_ACCMODE ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE);
     place_put((Place){f->mount, f->node});
     if (f->held) node_put(f->held);
+    if (f->loose) ns_put((Ns *)f->loose);
     kfree(f);
 }
 
@@ -1006,6 +1008,7 @@ static long open_place(Proc *p, Place at /* the references are taken */, uint64_
         return r ? r : -ENOMEM;
     }
     f->mount = at.m;
+    if (at.m) at.m->expires = false;
     if (ops == &reg_ops) atomic_fetch_add(acc ? &n->writers : &n->readers, 1);
     if (n->made == PID_UIDS || n->made == PID_GIDS || n->made == PID_SETGROUPS) {
         Ns *u = proc_ns(n->pid, 0, NS_USER);
@@ -1195,7 +1198,8 @@ static void been_read(const File *f) /* its time is only another if it would els
 {
     enum { O_NOATIME = 0x40000 };
     Node *n = f->node;
-    if ((n->atime > n->mtime && n->atime > n->ctime && wall_ns() - n->atime < 86400000000000ull) || n->made || (f->flags & O_NOATIME) || (f->mount && (f->mount->flags & (1 | MOUNT_NOATIME)))) return;
+    const uint32_t how = f->mount ? f->mount->flags : 0;
+    if ((!(how & MOUNT_STRICTATIME) && n->atime > n->mtime && n->atime > n->ctime && wall_ns() - n->atime < 86400000000000ull) || n->made || (TYPE(n) == S_IFDIR && (how & MOUNT_NODIRATIME)) || (f->flags & O_NOATIME) || (f->mount && (f->mount->flags & (1 | MOUNT_NOATIME)))) return;
     n->atime = wall_ns();
 }
 static long rw(Proc *p, uint64_t fd, uint64_t buf, uint64_t n, bool write, const uint64_t *at /* pread, pwrite: where */)
@@ -1221,7 +1225,7 @@ static long rw(Proc *p, uint64_t fd, uint64_t buf, uint64_t n, bool write, const
         if ((r = op(f, buf, n, off)) > 0) f->off = off + (uint64_t)r;
         mutex_unlock(&f->lock);
     }
-    if (r > 0 && f->node && !write) been_read(f);
+    if (r >= 0 && f->node && !write) been_read(f);
     if (r > 0 && f->node) inotify_did(f->node, write ? IN_MODIFY : IN_ACCESS);
     file_put(f);
     return r;
@@ -1468,6 +1472,7 @@ static long sys_access(Proc *p, uint64_t dirfd, uint64_t upath, uint64_t mode, u
     t->as_real = !(flags & EACCESS);
     Place n = (flags & AT_EMPTY_PATH) && is_empty(upath) ? place_of(p, dirfd) : resolve(p, dirfd, upath, !(flags & AT_SYMLINK_NOFOLLOW), nullptr, &err);
     if (n.n) {
+        if (n.m) n.m->expires = false;
         err = (mode & 1) && TYPE(n.n) == S_IFREG && n.m && (n.m->flags & MOUNT_NOEXEC) ? -EACCES : node_may(n.n, (uint32_t)mode);
         if (!err && (mode & 2) && (TYPE(n.n) == S_IFREG || TYPE(n.n) == S_IFDIR)) err = mount_ro(n.m);
         place_put(n);
@@ -1486,7 +1491,7 @@ static long sys_getdents(Proc *p, uint64_t fd, uint64_t ubuf, uint64_t cap)
     File *f = fd_get(p, fd);
     if (!f) return -EBADF;
     Node *dir = f->node;
-    long r = dir && TYPE(dir) == S_IFDIR ? 0 : -ENOTDIR;
+    long r = !dir || TYPE(dir) != S_IFDIR ? -ENOTDIR : !dir->nlink && dir->parent == nullptr && f->mount && f->mount->sb->root != dir ? -ENOENT : 0;
     uint64_t pos = 0;
     mutex_lock(&f->lock);
     mutex_lock(&tree);
@@ -1514,6 +1519,7 @@ static long sys_getdents(Proc *p, uint64_t fd, uint64_t ubuf, uint64_t cap)
     }
     mutex_unlock(&tree);
     mutex_unlock(&f->lock);
+    if (!r && f->ops != &path_ops) been_read(f);
     file_put(f);
     return r ? r : (long)pos;
 }
@@ -1928,7 +1934,7 @@ static long sys_utimes(Proc *p, uint64_t nr, uint64_t dirfd, uint64_t upath, uin
 static long sys_statfs(Place at /* n: null, or the references are taken */, uint64_t ubuf)
 {
     Vol *v = at.n ? at.n->vol : nullptr;
-    uint64_t size, how = 0x20 | (at.m ? (at.m->flags & 15) | (at.m->sb->ro ? 1 : 0) : 0), left = pmm_free_bytes() / PAGE;
+    uint64_t size, how = 0x20 | (at.m ? (at.m->flags & 15) | (at.m->sb->ro ? 1 : 0) | (at.m->flags & (MOUNT_NOATIME | MOUNT_NODIRATIME)) | (at.m->flags & (MOUNT_NOATIME | MOUNT_STRICTATIME) ? 0 : 0x1000) | (at.m->flags & MOUNT_NOLINKS ? 0x2000 : 0) : 0), left = pmm_free_bytes() / PAGE;
     uint32_t magic = mount_magic(at.m, &size);
     place_put(at);
     if (v) {
@@ -2056,6 +2062,48 @@ static long sys_select(Proc *p, uint64_t n, const uint64_t uset[3], uint64_t dea
 
 /* ---- mounts (mount.c) ---- */
 
+Place fs_place(Proc *p, uint64_t dirfd, uint64_t upath, uint64_t flags, long *err)
+{
+    Place at = (flags & AT_EMPTY_PATH) && is_empty(upath) ? place_of(p, dirfd) : resolve(p, dirfd, upath, !(flags & AT_SYMLINK_NOFOLLOW), nullptr, err);
+    if (!at.n && !*err) *err = -EBADF;
+    return at;
+}
+Place fs_down(Place at)
+{
+    mutex_lock(&tree);
+    Place r = place_ref(mount_down(at));
+    mutex_unlock(&tree);
+    return place_put(at), r;
+}
+long fs_open_loose(Proc *p, Place at, bool cloexec, View *v)
+{
+    const long fd = open_place(p, at, O_PATH | (cloexec ? O_CLOEXEC : 0), true);
+    File *f = fd >= 0 && v ? fd_get(p, (uint64_t)fd) : nullptr;
+    if (f) f->loose = v, file_put(f);
+    return fd;
+}
+static long mount_disk(const char *source, uint64_t usource, Place to, const char *type, uint64_t flags) /* a volume */
+{
+    long err = 0;
+    Proc *p = this_thread()->proc;
+    if (!can(CAP_SYS_ADMIN)) return -EPERM;
+    if (!source && !usource) return -EINVAL;
+    Place from = source ? resolve_here(p, (uint64_t)AT_FDCWD, source, true, nullptr, &err) : resolve(p, (uint64_t)AT_FDCWD, usource, true, nullptr, &err);
+    if (!from.n) return err;
+    Blk *d = TYPE(from.n) == S_IFBLK ? part_get(from.n->rdev) : nullptr;
+    err = TYPE(from.n) != S_IFBLK ? -ENOTBLK : !d ? -ENXIO : TYPE(to.n) != S_IFDIR ? -ENOTDIR : vol_mount(d, to, type);
+    if (err == -EBUSY && d) err = mount_again(d, to);
+    if (d) part_put(d);
+    if (!err) err = mount_attrs(to, (uint32_t)flags, 0, 0, false); /* (no volume is without its log being written: read-only is only that programs do not) */
+    place_put(from);
+    return err;
+}
+bool mount_volume(const char *type) { return !strcmp(type, "mfs") || !strcmp(type, "ext4"); }
+long fs_mount_at(Proc *p, const char *source, Place from, Place to, const char *type, uint32_t flags, const char *opts)
+{
+    if (mount_volume(type) && !(flags & 32)) return mount_disk(source, 0, to, type, flags);
+    return mount_do(p, source, from, to, type, flags, opts);
+}
 static long sys_mount(Proc *p, uint64_t usource, uint64_t utarget, uint64_t utype, uint64_t flags, uint64_t udata)
 {
     enum { REMOUNT = 32, BIND = 4096, MOVE = 8192, CHANGE = 15 << 17 };
@@ -2064,22 +2112,13 @@ static long sys_mount(Proc *p, uint64_t usource, uint64_t utarget, uint64_t utyp
     Place from = nowhere, to;
     if (!can_in(((const Ns *)p->ns)->user, CAP_SYS_ADMIN)) return -EPERM;
     bool new = !(flags & (REMOUNT | BIND | MOVE | CHANGE));
-    if (new && utype && (err = copy_str(type, utype, sizeof type)) < 0) return err == -EFAULT ? err : -ENODEV;
+    if (new && !utype) return -EINVAL;
+    if (new && (err = copy_str(type, utype, sizeof type)) < 0) return err == -EFAULT ? err : -ENODEV;
     if (!(to = resolve(p, (uint64_t)AT_FDCWD, utarget, true, nullptr, &err)).n) return err;
     if (new && (!type[0] || !strcmp(type, "mfs") || !strcmp(type, "ext4"))) { /* a volume, on a disk */
         if (!can(CAP_SYS_ADMIN)) err = -EPERM;
         else if (flags & ~(uint64_t)(1 | 2 | 4 | 8 | 16 | 1024 | 2048 | 32768 | 1 << 21 | 1 << 24 | 1 << 25) && (flags & 0xffff0000) != 0xc0ed0000) err = -EINVAL;
-        else if ((from = resolve(p, (uint64_t)AT_FDCWD, usource, true, nullptr, &err)).n) {
-            Blk *d = TYPE(from.n) == S_IFBLK ? part_get(from.n->rdev) : nullptr;
-            err = TYPE(from.n) != S_IFBLK ? -ENOTBLK : !d ? -ENXIO : TYPE(to.n) != S_IFDIR ? -ENOTDIR : vol_mount(d, to, type);
-            if (d) part_put(d);
-            if (!err && (flags & 15)) { /* (no volume is without its log being written: it is only that programs do not) */
-                mutex_lock(&tree);
-                Place m = mount_down(to);
-                m.m->flags = flags & 15;
-                mutex_unlock(&tree);
-            }
-        }
+        else err = mount_disk(nullptr, usource, to, type, flags);
     } else if (!(b = kzalloc(2 * PATH_MAX)))
         err = -ENOMEM;
     else {
@@ -2186,6 +2225,7 @@ bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
     case 304: *r = sys_by_handle(p, a[0], a[1], a[2]); break;          /* open_by_handle_at */
     case 327: case 328: *r = rwv2(p, a, nr == 328); break;
     case 436: *r = sys_close_range(p, a[0], a[1], a[2]); break;
+    case 428: case 429: case 430: case 431: case 432: case 433: case 442: *r = mountfd_syscall(p, nr, a); break;
     case 437: *r = sys_openat2(p, a[0], a[1], a[2], a[3]); break;
     case 452: /* fchmodat2 */
         mode = (uint32_t)a[2];

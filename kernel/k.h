@@ -945,6 +945,7 @@ struct File {
     Mount *mount;    /* the one it was reached by, or null */
     void *priv;
     bool given;      /* its owner has sent it to another program (vfio.c) */
+    struct View *loose; /* what goes with it (mountfd.c) */
     bool owned;      /* sigio.c knows something of it */
     struct Watch *watch; /* the epolls that ask about it (epoll.c) */
 };
