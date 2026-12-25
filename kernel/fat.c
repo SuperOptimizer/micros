@@ -49,6 +49,7 @@ struct Fat {
     uint32_t nfats, nclusters, rootlen /* bytes; 0: the root is like other directories */, info /* the sector with what is free */;
     uint8_t **tab, *tabdirty;            /* the table, in pages */
     uint32_t ntab;
+    Runs over; /* (commit) blocks that nobody has any more, of which `odd` had some */
     uint32_t *odd, nodd, codd;
     Fi *hash[1024], *touched, *root;
     Name *names[4096];
@@ -599,6 +600,33 @@ static bool apply(Fat *x, const MfsRec *r)
     }
     return true;
 }
+static bool all_free(const Fat *x, uint64_t b)
+{
+    const uint32_t c = cluster_of(x, b);
+    for (uint32_t i = 0; i < x->inb; i++)
+        if (get(x, c + i)) return false;
+    return true;
+}
+/* A file that has got shorter inside a block of `odd`'s: what it does not need of it is somebody else's from now on, and `odd` is not to say otherwise. (Of a block like ours the
+   rest stays with the file, to grow into.) If it grows again, what it has in that block is written to one like ours first. */
+static bool odd_end(Fat *x, Fi *f, uint32_t want)
+{
+    const uint32_t in = want % x->inb, first = want - in, c0 = in ? nth(f, first) : 0;
+    bool even = (c0 - 2) % x->inb == 0;
+    if (!in) return true;
+    for (uint32_t i = 1; i < x->inb && even; i++) even = nth(f, first + i) == c0 + i;
+    if (even) return true;
+    for (uint32_t i = in; i < x->inb; i++) {
+        const uint32_t c = nth(f, first + i);
+        for (uint64_t k = 0; c && k < (uint64_t)x->nodd * x->inb; k++)
+            if (x->odd[k] == c) x->odd[k] = 0;
+        const uint64_t b = c ? block_of(x, c) : ~0ull;
+        bool said = false; /* (two of them may have been in it) */
+        for (uint32_t k = 0; k < x->over.n; k++) said |= x->over.a[k].start == b;
+        if (b < x->v->nblocks && !said && all_free(x, b) && !runs_add(&x->over, b, 1, false)) return fail(x, "no memory");
+    }
+    return without(x, f, want, ~0ull);
+}
 enum { NEW, INTO, LAST };
 static bool links(Fat *x, Fi *f, int when, bool *late) /* its part of the table. NEW: what is new, but for the links that lead from what there was into the middle of it: they are
     to go only once the rest is on the disk (INTO). LAST: what it does not have any more */
@@ -622,22 +650,17 @@ static bool links(Fat *x, Fi *f, int when, bool *late) /* its part of the table.
     if (want < f->good || f->cut) {
         if (want) put(x, nth(f, want - 1), END);
         for (uint32_t i = want; i < have; i++) put(x, nth(f, i), 0); /* (the rest of its last block) */
+        if (x->inb > 1 && !odd_end(x, f, want)) return false;
         f->good = want, f->cut = false;
     }
     f->moved = false;
     return true;
 }
-static bool all_free(const Fat *x, uint64_t b)
-{
-    const uint32_t c = cluster_of(x, b);
-    for (uint32_t i = 0; i < x->inb; i++)
-        if (get(x, c + i)) return false;
-    return true;
-}
 static bool release(Fat *x, Runs *frees) /* what is given up is free in the table; and odd ones become the blocks that are free with them */
 {
-    Runs r = {};
+    Runs r = x->over;
     bool ok = true;
+    x->over = (Runs){};
     for (uint32_t i = 0; ok && i < frees->n; i++) {
         const BlkRun f = frees->a[i];
         if (f.start < ODD) {
@@ -961,7 +984,7 @@ void fat_free(Fat *x)
         while (x->hash[h]) fi_free(x, x->hash[h]);
     for (uint32_t i = 0; x->tab && i < x->ntab; i++)
         if (x->tab[i]) page_free(V2P(x->tab[i]), 0);
-    kfree(x->tab), kfree(x->tabdirty), kfree(x->boot), kfree(x->odd), kfree(x);
+    kfree(x->tab), kfree(x->tabdirty), kfree(x->boot), kfree(x->odd), kfree(x->over.a), kfree(x);
 }
 bool fat_adds_up(Vol *v, uint64_t nfree) /* the table says the same of what is free */
 {

@@ -14,6 +14,7 @@ one() { # NAME [mke2fs's OPTIONS]...
     e2fsck -p "$d/ext4.img" > "$d/fsck" 2>&1 && e2fsck -fn "$d/ext4.img" >> "$d/fsck" 2>&1 || { cat "$d/fsck"; echo "FAIL: $name: e2fsck ($d/ext4.img)"; return 1; }
     python3 "$tools/../tests/ext4attrs.py" look "$d/ext4.img" || { echo "FAIL: $name: attributes ($d/ext4.img)"; return 1; }
     for f in "$tools"/../kernel/*; do
+        [ -f "$f" ] || continue
         debugfs -R "dump /$(basename "$f") $d/out/f" "$d/ext4.img" > /dev/null 2>&1
         cmp "$f" "$d/out/f" || { echo "FAIL: $name: $f is another there ($d/ext4.img)"; return 1; }
         rm -f "$d/out/f"
