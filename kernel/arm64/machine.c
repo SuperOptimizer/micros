@@ -92,6 +92,7 @@ void poweroff(void)
     vt_turn(0), fs_sync(), vols_trim(), vols_rest();
     kprintf("power: off\n");
     stop_the_rest();
+    unisoc_off();
     psci(0x84000008, 0, 0, 0);
     kprintf("power: still on. Nothing is running and no disk is being written: it can be switched off by hand.\n");
     for (;;) cpu_halt();
@@ -101,6 +102,7 @@ void reboot(void)
     vt_turn(0), fs_sync(), vols_trim(), vols_rest();
     kprintf("power: starting again\n");
     stop_the_rest();
+    unisoc_restart();
     psci(0x84000009, 0, 0, 0);
     for (;;) cpu_halt();
 }
@@ -150,7 +152,12 @@ void time_init(void)
     if (!tsc_hz) panic("the counter's rate is not known");
     time_rate();
     kprintf("time: counter %lu.%03lu MHz\n", tsc_hz / 1000000, tsc_hz / 1000 % 1000);
-    if (!board.rtc) return;
+    if (!board.rtc) {
+        const uint64_t date = unisoc_date();
+        if (date) wall_base = date * 1000000000 - now_ns();
+        if (date) kprintf("time: the power chip's clock says %lu seconds since 1970\n", date);
+        return;
+    }
     const volatile uint32_t *r = vm_map_mmio(board.rtc, PAGE, PTE_UC);
     wall_base = (uint64_t)r[0] * 1000000000 - now_ns();
 }

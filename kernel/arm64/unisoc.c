@@ -48,6 +48,85 @@ static void dog_find(void)
     kprintf("watchdog: %s (%x)%s\n", dog ? "it runs" : "it does not run", (uint32_t)v, dog ? ", and hears from us" : "");
 }
 
+/* ---- its clock and what it knows of the battery: only read ---- */
+
+uint64_t unisoc_date(void)
+{
+    enum { SECOND = 0, MINUTE = 4, HOUR = 8, DAY = 12, STATE_ = 0x5c, LOST = 0x96 };
+    const uint32_t at = board.chip_clock;
+    if (!at || !adi || (chip_read(at + STATE_) & 0xff) == LOST) return 0; /* it has been without power */
+    for (int i = 0; i < 5; i++) {
+        const int s = chip_read(at + SECOND), m = chip_read(at + MINUTE), h = chip_read(at + HOUR), d = chip_read(at + DAY);
+        if (s < 0 || m < 0 || h < 0 || d < 0) return 0;
+        if (s == chip_read(at + SECOND)) return (((uint64_t)d * 24 + (h & 31)) * 60 + (m & 63)) * 60 + (s & 63); /* (it did not go on in between) */
+    }
+    return 0;
+}
+/* The percentage is what Android, or our Linux, last wrote into a register that the battery keeps; from then on the charge that has gone through is counted by
+   the chip, but since when is known to nobody else, so we count from our start. The voltage is about right: how far this very chip is off is in its fuses,
+   which we leave alone. */
+static int64_t counted;
+static int percent = -1;
+static int64_t charge(void)
+{
+    const int low = chip_read(board.chip_gauge + 0x6c), high = chip_read(board.chip_gauge + 0x68);
+    return low < 0 || high < 0 ? 0 : (int32_t)((uint32_t)high << 16 | (uint32_t)low);
+}
+static void battery(void)
+{
+    enum { VOLTAGE = 0x20, CURRENT = 0x2c, KEPT = 0xa8, PER_4200MV = 2867 /* give or take 256 */, MIDDLE = 8192 };
+    const uint32_t at = board.chip_gauge;
+    if (!at || !adi) return;
+    const int kept = chip_read(at + KEPT), v = chip_read(at + VOLTAGE), c = chip_read(at + CURRENT);
+    if (kept < 0 || v < 0 || c < 0) return;
+    if ((kept & 0xff) <= 100) percent = kept & 0xff, counted = charge();
+    const int64_t per_amp = (int64_t)PER_4200MV * 10 / 42 * 4 * board.gauge_uohm / 20000;
+    kprintf("battery: %d%% when it was last written down; about %d mV, %ld mA (%x, %x, %x)\n", percent, v * 4200 / PER_4200MV, per_amp ? (long)((c - MIDDLE) * 1000 / per_amp) : 0, (uint32_t)kept, (uint32_t)v, (uint32_t)c);
+}
+static int battery_now(void) /* in percent; -1: not known */
+{
+    const int64_t per_amp = (int64_t)2867 * 10 / 42 * 4 * board.gauge_uohm / 20000;
+    if (percent < 0 || !per_amp || !board.battery_uah) return percent;
+    const int64_t uah = (charge() - counted) * 1000000 / per_amp / (3600 * 2); /* twice a second it adds what flows */
+    return (int)MIN(MAX(percent + uah * 100 / board.battery_uah, 0), 100);
+}
+
+/* Whether the GPU could be spoken to (mali.md). These registers are always there; its own are not, and are left alone. */
+static void gpu_look(void)
+{
+    if (!board.power || !board.volts || !adi) return;
+    const volatile uint32_t *p = vm_map_mmio(board.power, 0x3000, PTE_UC), *v = vm_map_mmio(board.volts, 0x3000, PTE_UC);
+    const int rail = chip_read(0x201c);
+    if (rail < 0) return;
+    kprintf("gpu: its rail is %s (%x, %x), its domain %s (%x), force %x, pll %x; volts %x %x, by %x %x\n", (rail & 8) || (p[0x201c / 4] & 8) ? "off" : "on", (uint32_t)rail, p[0x201c / 4],
+            p[0x500 / 4] & 0x1f0000 ? "off" : "on", p[0x500 / 4], p[0x2c4 / 4], p[0xa20 / 4], v[0x4ec / 4], v[0x4f0 / 4], v[0x4b8 / 4], v[0xd84 / 4]);
+}
+
+/* ---- off, and once more. The firmware's own calls for that do not come back and do nothing (the watchdog ended it, a minute later) ---- */
+
+static void chip_bit(uint32_t reg, uint32_t clear, uint32_t set)
+{
+    const int v = chip_read(reg);
+    if (v >= 0) chip_write(reg, ((uint32_t)v & ~clear) | set);
+}
+void unisoc_off(void)
+{
+    if (!adi) return;
+    if (dog) dog_feed(); /* it goes on: if this does not work, the machine starts again */
+    chip_bit(0x2248, 1 << 2 | 1 << 0, 0); /* what sleep would switch off stays out of the way */
+    chip_write(0x2020, 1);
+    udelay(1000000);
+}
+void unisoc_restart(void)
+{
+    if (!adi) return;
+    if (dog) dog_feed();
+    chip_bit(0x23ac, 0xff, 0x40); /* for the boot loader: nothing special */
+    chip_bit(0x23f8, 0, 1 << 4);
+    chip_bit(0x2024, 0, 1 << 0);
+    udelay(1000000);
+}
+
 /* ---- the light: channel 0 of the pulse generator ---- */
 
 static void light(uint32_t of255)
@@ -95,7 +174,8 @@ static void watch(void *)
         uint8_t same;
     } is[countof(board.button)];
     const bool say = cmdline_get("buttons");
-    uint64_t fed = now_ns();
+    uint64_t fed = now_ns(), asked = fed;
+    int said = percent;
     buttons_ready();
     kprintf("buttons: %d\n", board.nbuttons);
     for (uint32_t round = 0;; round++) {
@@ -121,6 +201,11 @@ static void watch(void *)
             if (k) tty_key(k, strlen(k));
         }
         if (dog && now_ns() - fed > 15 * 1000000000ull) fed = now_ns(), dog_feed();
+        if (percent >= 0 && now_ns() - asked > 60 * 1000000000ull) {
+            const int b = battery_now();
+            asked = now_ns();
+            if (b != said) said = b, kprintf("battery: %d%%\n", b);
+        }
         thread_sleep(10 * 1000000ull);
     }
 }
@@ -155,7 +240,7 @@ void unisoc_init(void) /* no threads yet */
 }
 void unisoc_start(void)
 {
-    dog_find();
+    dog_find(), battery(), gpu_look();
     if (board.dpu) screen_look();
-    if (dog || board.nbuttons) thread_spawn(watch, nullptr, "buttons", -1);
+    if (dog || board.nbuttons || percent >= 0) thread_spawn(watch, nullptr, "buttons", -1);
 }
