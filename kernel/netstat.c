@@ -104,16 +104,18 @@ void net_text(Text *x, int what)
         say(x, "sockets: used %lu\nTCP: inuse %lu orphan %lu tw %lu alloc %lu mem 0\nUDP: inuse %lu mem 0\nUDPLITE: inuse 0\nRAW: inuse 0\nFRAG: inuse 0 memory 0\n", in + udp + n - waits, n - waits, gone, waits, n - waits, udp);
         break;
     }
-    case NET_IGMP: case NET_IGMP6: { /* the groups that each card is in */
-        int at;
-        if (what == NET_IGMP) say(x, "Idx\tDevice    : Count Querier\tGroup    Users Timer\tReporter\n");
+    case NET_IGMP: case NET_IGMP6: { /* the groups that each card is in: those of all machines (224.0.0.1, ff01::1, ff02::1), and what somebody has joined */
+        const bool four = what == NET_IGMP;
+        const Ip every[2] = {four ? ip_bare(ip4(0xe0000001)) : (Ip)0xff02 << 112 | 1, four ? 0 : (Ip)0xff01 << 112 | 1};
+        if (four) say(x, "Idx\tDevice    : Count Querier\tGroup    Users Timer\tReporter\n");
         for (card = 1; net_from(&card, &i); card++) {
-            int n = 0;
-            for (int k = 0; what == NET_IGMP && net_group(k, &ip, &at); k++) n += at == card && is4(ip);
-            if (what == NET_IGMP) say(x, "%d\t%-10s: %5d      V3\n", card, i.name, n);
-            for (int k = 0; net_group(k, &ip, &at); k++) {
-                if (at != card || is4(ip) != (what == NET_IGMP)) continue;
-                if (what == NET_IGMP) say(x, "\t\t\t\t%08X %5d 0:%08X\t\t%d\n", swap((uint32_t)ip), 1, 0, 0);
+            int n = 1, at;
+            for (int k = 0; net_group(k, &ip, &at); k++) n += at == card && is4(ip) && ip_bare(ip) != every[0];
+            if (four) say(x, "%d\t%-10s: %5d      V3\n", card, i.name, n);
+            for (int k = four ? -1 : -2; k < 0 || net_group(k, &ip, &at); k++) {
+                if (k < 0) ip = every[k + (four ? 1 : 2)], at = card;
+                else if (at != card || is4(ip) != four || ip_bare(ip) == every[0] || ip_bare(ip) == every[1]) continue;
+                if (four) say(x, "\t\t\t\t%08X %5d 0:%08X\t\t%d\n", swap((uint32_t)ip), 1, 0, 0);
                 else say(x, "%-4d %-15s %s %5d %08X %d\n", card, i.name, plain(l, ip), 1, 0xc, 0);
             }
         }
