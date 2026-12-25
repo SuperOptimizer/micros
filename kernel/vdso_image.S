@@ -63,7 +63,7 @@ s_time:
     .asciz "__vdso_time"
 v_strings_end:
 
-    .set DATA, vdso_image - 4096 /* since 1970 to boot, in ns; the counter at boot; ns a tick, with 32 bits after the point */
+    .set DATA, vdso_image - 4096 /* since 1970 to boot, in ns; the counter at boot; ns a tick, with 32 bits after the point; what to add to the time since boot, for clocks 1, 4, 6, and for 7 */
     .balign 16
 v_now:                          /* rax = ns since boot; as now_ns in time.c. Only rcx and rdx besides */
     lfence
@@ -85,8 +85,14 @@ v_clock_gettime:
     jz 2f
     call v_now
     test $0x821, %r8d
+    jnz 3f
+    add DATA + 24(%rip), %rax   /* (0, but in a time namespace) */
+    test $0x80, %r8d
     jz 1f
-    add DATA(%rip), %rax
+    sub DATA + 24(%rip), %rax
+    add DATA + 32(%rip), %rax
+    jmp 1f
+3:  add DATA(%rip), %rax
 1:  xor %edx, %edx
     mov $1000000000, %ecx
     div %rcx

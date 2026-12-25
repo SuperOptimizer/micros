@@ -116,8 +116,8 @@ long futex(Thread *t, uint64_t addr, uint64_t op, uint64_t val, uint64_t arg, ui
         if (!(uint32_t)val3) return -EINVAL;
         if (arg && copy_in(ts, arg, 16)) return -EFAULT;
         if (arg) { /* WAIT's is from now, the other's a time by one clock or the other */
-            uint64_t ns = ts[0] * 1000000000 + ts[1], base = op & 0x100 ? wall_base : 0;
-            deadline = MAX(cmd == WAIT ? call_due(ns + now_ns()) : ns > base ? ns - base : 0, 1);
+            uint64_t ns = ts[0] * 1000000000 + ts[1], base = op & 0x100 ? wall_base : (uint64_t)clock_ahead(1);
+            deadline = MAX(cmd == WAIT ? call_due(ns + now_ns()) : (int64_t)(ns - base) > 0 ? ns - base : 0, 1);
         }
         Waiter w = {.key = k, .bits = (uint32_t)val3};
     again:

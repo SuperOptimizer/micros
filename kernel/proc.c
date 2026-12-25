@@ -602,7 +602,7 @@ Ns *proc_ns(int pid, int tid, int kind)
         Thread *t = p->threads;
         while (tid && t && t->tid != tid) t = t->pnext;
         const Nses *s = t ? t->nses : nullptr;
-        if (s) r = kind == NS_MNT ? (Ns *)p->ns : kind == NS_USER ? &p->cred.user->ns : kind == NS_PID ? &p->pids->ns : kind == NS_KIDS ? &s->kids->ns : kind == NS_UTS ? &s->uts->ns : kind == NS_CGROUP ? &s->cg->ns : kind == NS_IPC ? (Ns *)s->ipc : kind == NS_NET ? &s->net->ns : nullptr;
+        if (s) r = kind == NS_MNT ? (Ns *)p->ns : kind == NS_USER ? &p->cred.user->ns : kind == NS_PID ? &p->pids->ns : kind == NS_KIDS ? &s->kids->ns : kind == NS_UTS ? &s->uts->ns : kind == NS_CGROUP ? &s->cg->ns : kind == NS_IPC ? (Ns *)s->ipc : kind == NS_NET ? &s->net->ns : kind == NS_TIME ? &s->time->ns : kind == NS_LATER ? &s->later->ns : nullptr;
         if (r) ns_ref(r);
         spin_release(&p->sig);
     }
@@ -1324,7 +1324,7 @@ static long image(Proc *p, bool weak /* it gets no powers from the program: who 
             if (n) node_put(n), mount_put(m), kfree(real);
         }
         kfree(l.interp);
-        ok = ok && vdso_map(s) && (sp = stack_build(s, path, a, &l, c));
+        ok = ok && vdso_map(s, nses()->later, false) && (sp = stack_build(s, path, a, &l, c));
         if (!ok) {
             if (s) space_put(s);
             if (err) return kfree(*exe), *exe = nullptr, err;
@@ -1439,7 +1439,7 @@ bool proc_helper(Proc *p, void (*fn)(void *), void *arg, const char *name)
 }
 long proc_clone(Frame *f, const Clone *a)
 {
-    enum : uint64_t { VM = 0x100, FS = 0x200, FILES = 0x400, SIGHAND = 0x800, PIDFD = 0x1000, VFORK = 0x4000, PARENT = 0x8000, NEWNS = 0x20000, THREAD = 0x10000, SETTLS = 0x80000, PARENT_SETTID = 0x100000,
+    enum : uint64_t { VM = 0x100, FS = 0x200, FILES = 0x400, SIGHAND = 0x800, PIDFD = 0x1000, VFORK = 0x4000, PARENT = 0x8000, NEWTIME = 0x80, NEWNS = 0x20000, THREAD = 0x10000, SETTLS = 0x80000, PARENT_SETTID = 0x100000,
            CHILD_CLEARTID = 0x200000, CHILD_SETTID = 0x1000000, NEWUSER = 0x10000000, NEWPID = 0x20000000, CLEAR_SIGHAND = 1ull << 32, INTO_CGROUP = 1ull << 33 };
     Thread *t = me(), *n;
     Proc *p = t->proc, *c = nullptr;
@@ -1451,6 +1451,7 @@ long proc_clone(Frame *f, const Clone *a)
     if (a->stack) start.rsp = a->stack;
     if ((flags & THREAD) && (flags & (VM | SIGHAND)) != (VM | SIGHAND)) return -EINVAL;
     if ((flags & THREAD) && ((flags & (NEWUSER | NEWPID | NEWNS | PIDFD)) || t->nses->kids != p->pids)) return -EINVAL;
+    if ((flags & VM) && !(flags & VFORK) && (t->nses->later != t->nses->time || flags & NEWTIME)) return -EINVAL; /* (its clocks are in memory that both have) */
     if ((flags & (NEWUSER | NEWNS)) && (flags & FS)) return -EINVAL;
     if ((flags & SIGHAND) && (!(flags & VM) || (flags & CLEAR_SIGHAND))) return -EINVAL;
     if ((flags & PARENT) && p->pids->first == p) return -EINVAL;
@@ -1475,6 +1476,7 @@ long proc_clone(Frame *f, const Clone *a)
         fl = spin_lock(&p->sig), c->cwd = place_ref(p->cwd), c->root = place_ref(p->root), c->ns = (View *)ns_ref((Ns *)p->ns), spin_unlock(&p->sig, fl);
         s = nses_ref(t->nses);
         long err = c->files ? spaces_own(c, flags, &s) : -ENOMEM;
+        if (!err && !(flags & VM)) err = nses_now(&s, c->space);
         if (!err) c->cg = flags & INTO_CGROUP ? cgroup_named(p, a->cgroup, &err) : cgroup_of(p);
         if (!err && s->kids->over) err = -ENOMEM; /* nobody is born there any more */
         if (!err && !cgroup_tasks(c->cg, 1, false)) err = -EAGAIN;
@@ -1567,7 +1569,7 @@ long sys_clone3(Frame *f, uint64_t uargs, uint64_t size)
         if (c) return -E2BIG;
     }
     if (a.nset || a.set) return a.nset && a.set ? -EPERM : -EINVAL; /* nobody chooses his number */
-    if ((a.flags & (0xff | 1ull << 13 /* DETACHED */)) || a.flags >> 34 || a.signal > 64 || !a.stack != !a.size) return -EINVAL;
+    if ((a.flags & (0x7f | 1ull << 13 /* DETACHED */)) || a.flags >> 34 || a.signal > 64 || !a.stack != !a.size) return -EINVAL;
     if (a.stack) a.stack += a.size;
     return proc_clone(f, &a);
 }
@@ -1619,7 +1621,9 @@ long proc_exec(Frame *f, int dirfd, uint64_t upath, uint64_t uargv, uint64_t uen
     p->execing++; /* nobody begins to trace it now */
     spin_unlock(&p->sig, fl);
     t->no_links = flags & 0x100;
+    if (!r) r = nses_ready(t->nses);
     if (!r) r = image(p, trace_weak(p), path, &a, &s, &start, name, &exe, &cred);
+    if (!r && (r = nses_now(&t->nses, nullptr))) space_put(s), kfree(exe);
     t->no_links = false;
     kfree(path), kfree(a.buf);
     if (r) fl = spin_lock(&p->sig), p->execing--, spin_unlock(&p->sig, fl);

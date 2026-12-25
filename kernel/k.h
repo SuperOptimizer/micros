@@ -340,6 +340,7 @@ uint64_t wall_ns(void); /* since 1970, by the machine's clock; since boot, if th
 extern uint64_t wall_base; /* when the machine started, by that clock */
 void wall_set(uint64_t base);
 void time_tell(uint64_t *page);
+void time_more(uint64_t *page, int64_t mono, int64_t boot), time_less(uint64_t *page); /* another such, for whom those clocks are ahead by so much; and it goes */
 void udelay(uint64_t us);
 extern uint64_t tsc_hz, tsc_boot;
 
@@ -1101,7 +1102,7 @@ typedef struct { /* supplementary groups, in order; never changed */
     uint32_t n, id[];
 } Groups;
 /* nses.c: namespaces. Each begins with an Ns */
-enum { NS_MNT, NS_UTS, NS_IPC, NS_USER, NS_PID, NS_NET, NS_CGROUP, NS_KINDS, NS_KIDS = NS_KINDS /* not a kind: the one its children get */ };
+enum { NS_MNT, NS_UTS, NS_IPC, NS_USER, NS_PID, NS_NET, NS_CGROUP, NS_TIME, NS_KINDS, NS_KIDS = NS_KINDS, NS_LATER /* not kinds: the numbers and the time that its children get */ };
 typedef struct Ns {
     atomic_int refs;
     uint8_t kind;
@@ -1146,6 +1147,14 @@ typedef struct {
     NetNs net;
 } NetSpace;
 long ns_fd(Ns *s /* the reference is taken */); /* nses.c: a number for it, in the running process */
+typedef struct TimeNs { /* the clocks that count from boot, except that there they are ahead of it, or behind */
+    Ns ns;
+    int64_t mono, boot; /* by so many ns */
+    atomic_bool used;   /* there is a process in it: they stay as they are */
+    uint64_t root;      /* its clock's page, as programs are to have it (vdso.c); 0: as everybody has it */
+} TimeNs;
+extern TimeNs time0;
+int64_t clock_ahead(uint64_t clock); /* that, for the running thread */
 typedef struct Nses { /* what a thread sees; many have the same */
     atomic_int refs;
     Uts *uts;
@@ -1153,6 +1162,7 @@ typedef struct Nses { /* what a thread sees; many have the same */
     CgNs *cg;
     IpcNs *ipc;
     NetSpace *net;
+    TimeNs *time, *later; /* later: from its next program on, and its children's */
 } Nses;
 extern NetSpace netspace0;
 #define net0 (netspace0.net) /* the machine's own: where its cards are to begin with */
@@ -1426,7 +1436,11 @@ typedef struct {
 } Loaded;
 void vdso_init(void);
 bool stack_grow(Space *s, uint64_t va);
-bool vdso_map(Space *s); /* false: no memory */
+bool vdso_map(Space *s, const TimeNs *t, bool again /* it has one already */); /* false: no memory */
+void vdso_gone(uint64_t root);
+uint64_t vdso_new(int64_t mono, int64_t boot); /* one with that; 0: no memory */
+long nses_ready(Nses *s); /* that nothing is wanting for that */
+long nses_now(Nses **s, Space *space /* that has the clock's page of before; or null */); /* what was for later is so now */
 uint64_t area_below(const Space *s, uint64_t va, uint64_t most, uint32_t *prot); /* where the area starts that is to grow down to va; or 0 */
 bool image_runs(Node *n);
 bool image_load(Space *s, Place at, const char *path, Loaded *l);       /* the program; false: it is none, or there is no memory */

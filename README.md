@@ -281,7 +281,7 @@ do. The code is about a third larger than clang's; how fast it is has not been m
 though firmware wants one of those: the loader is linked like any other program, and its first bytes are the headers, by hand (`boot/head.S`).
 
 Not there yet: changing the partitions of a disk that has a volume mounted; ext4 with blocks of less than 4 KiB (which `mkfs.ext4` makes on a volume of less than 512 MiB, unless told `-b 4096`);
-time namespaces; `SCHED_DEADLINE`; Landlock. What is not under a volume's name is gone at reboot.
+`SCHED_DEADLINE`; Landlock; FUSE; squashfs (so no snaps); `/dev/net/tun`. What is not under a volume's name is gone at reboot.
 
 ## On a real machine
     microbuild :usb                                         # build/micros.img, 64 MiB
@@ -439,7 +439,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/vdso.c        the page beside every program that tells it the time; vdso_image.S: what is in it
     kernel/cred.c        users, groups and capabilities: who may do what; attr.c: attributes with names, access lists, the capabilities of programs
     kernel/ipc.c         System V's shared memory, semaphores and messages, POSIX's queues
-    kernel/nses.c        namespaces: users and what they are called in each, the machine's names, and how one gets into another
+    kernel/nses.c        namespaces: users and what they are called in each, the machine's names, the time since boot, and how one gets into another
     kernel/seccomp.c     which system calls a thread may still make; bpf.c: the programs that say so, and which packets a socket gets
     kernel/trace.c       ptrace: one process looks after another's threads
     kernel/core.c        core files; lease.c: leases; mountfd.c: mounting by open files

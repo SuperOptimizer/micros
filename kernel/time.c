@@ -134,11 +134,28 @@ void time_init(void)
 uint64_t now_ns(void) { return (uint64_t)((unsigned __int128)(rdtsc() - tsc_boot) * ns_per_tick >> 32); }
 uint64_t wall_ns(void) { return wall_base + now_ns(); }
 static uint64_t *told; /* the page that programs read the clock's numbers from (vdso_image.S) */
+static Spin tellers;
 void time_tell(uint64_t *page) { page[0] = wall_base, page[1] = tsc_boot, page[2] = ns_per_tick, told = page; }
+void time_more(uint64_t *page, int64_t mono, int64_t boot) /* (page[511]: the next such) */
+{
+    uint64_t f = spin_lock(&tellers);
+    memcpy(page, told, 3 * sizeof *page), page[3] = (uint64_t)mono, page[4] = (uint64_t)boot;
+    page[511] = told[511], told[511] = (uint64_t)page;
+    spin_unlock(&tellers, f);
+}
+void time_less(uint64_t *page)
+{
+    uint64_t f = spin_lock(&tellers), *at = told;
+    while (at[511] != (uint64_t)page) at = (uint64_t *)at[511];
+    at[511] = page[511];
+    spin_unlock(&tellers, f);
+}
 void wall_set(uint64_t base)
 {
+    uint64_t f = spin_lock(&tellers);
     wall_base = base;
-    if (told) *(volatile uint64_t *)told = base;
+    for (uint64_t *at = told; at; at = (uint64_t *)at[511]) *(volatile uint64_t *)at = base;
+    spin_unlock(&tellers, f);
 }
 uint64_t ns_to_tsc(uint64_t ns) { return tsc_boot + (uint64_t)((unsigned __int128)ns * ticks_per_ns >> 32); }
 void udelay(uint64_t us)

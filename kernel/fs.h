@@ -340,6 +340,8 @@ typedef struct {
 } Text;
 [[gnu::format(printf, 2, 3)]] void say(Text *x, const char *fmt, ...);
 bool file_info(const Node *n, uint64_t *pos, uint32_t *flags, int *mount, uint64_t *ino, int *pid); /* fs.c: one of a process's open files (PID_FDINFO); pid: that it is of, or 0 */
+void time_text(Text *x, const TimeNs *t);
+long time_set(TimeNs *t, const char *s);
 void user_map_text(Text *x, const UserNs *u, int group); /* nses.c */
 long user_map(UserNs *u, int group, const char *t, uint64_t opened);
 long user_groups(UserNs *u, const char *t, uint64_t opened);
@@ -450,7 +452,7 @@ void disk_stir(bool now); /* there is something to write: in a few seconds, or n
 /* procfs.c */
 enum { /* Node.made */
     PROC_CPUINFO = 1, PROC_MEMINFO, PROC_PNP, PROC_PARTITIONS, PROC_STAT, PROC_VMSTAT, PROC_UPTIME, PROC_LOADAVG, PROC_BOOT_ID, PROC_UUID, PROC_HOSTNAME, PROC_DOMAINNAME, PROC_SWAPS, PROC_KNOB, PROC_KMSG, PID_FDINFO /* of file `rdev` */, /* text about the machine */
-    PID_STAT, PID_STATM, PID_STATUS, PID_COMM, PID_CMDLINE, PID_ENVIRON, PID_MAPS, PID_LIMITS, PID_CGROUP, PID_MOUNTS, PID_MOUNTINFO, PID_OOM, PID_LOGINUID, PID_COREBITS, PID_UIDS, PID_GIDS, PID_SETGROUPS, /* and about process `pid`, or its thread `rdev` */
+    PID_STAT, PID_STATM, PID_STATUS, PID_COMM, PID_CMDLINE, PID_ENVIRON, PID_MAPS, PID_LIMITS, PID_CGROUP, PID_MOUNTS, PID_MOUNTINFO, PID_OOM, PID_LOGINUID, PID_COREBITS, PID_TIMES, PID_UIDS, PID_GIDS, PID_SETGROUPS, /* and about process `pid`, or its thread `rdev` */
     PID_PAGEMAP, PID_MEM, PID_AUXV, PID_SMAPS, IPC_SHM, IPC_SEM, IPC_MSG, SYS_BAR /* a device's memory: vfio.c */, NS_FILE,
     PROC_SELF, PROC_THREAD_SELF, PID_EXE, PID_CWD, PID_ROOT, PID_FD /* number `rdev` */, /* links */
     PID_NS, PID_NSS,

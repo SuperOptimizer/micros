@@ -1,11 +1,11 @@
-/* Namespaces: what a process sees of what there is one of. Of seven kinds there may be several, each process being in one of each: names of the machine (Uts),
-   numbers of processes (PidNs; proc.c), what is mounted where (View; mount.c), users (UserNs), control groups (CgNs), what programs share by a key (IpcNs; ipc.c), and networks (NetSpace; ifaces.c).
+/* Namespaces: what a process sees of what there is one of. Of eight kinds there may be several, each process being in one of each: names of the machine (Uts),
+   numbers of processes (PidNs; proc.c), what is mounted where (View; mount.c), users (UserNs), control groups (CgNs), what programs share by a key (IpcNs; ipc.c), networks (NetSpace; ifaces.c), and what time it is since boot (TimeNs; for who moves a program to another machine).
    The kernel itself knows everybody by one number, and users by one, too; what a program says or is told is translated on the way (pid_real, pid_said; id_in, id_out).
    A user namespace is what the others belong to: who has a capability has it over what belongs to his own, or to one below that. So anybody may have a new one, be root there,
    and then have others of the other kinds, without a right to anything outside. */
 #include "fs.h"
 
-enum : uint64_t { NEWNS = 0x20000, NEWCGROUP = 0x2000000, NEWUTS = 0x4000000, NEWIPC = 0x8000000, NEWUSER = 0x10000000, NEWPID = 0x20000000, NEWNET = 0x40000000 };
+enum : uint64_t { NEWNS = 0x20000, NEWCGROUP = 0x2000000, NEWUTS = 0x4000000, NEWIPC = 0x8000000, NEWUSER = 0x10000000, NEWPID = 0x20000000, NEWNET = 0x40000000, NEWTIME = 0x80 };
 #define NONE 0xffffffffu
 #define RUNS 340 /* a map has no more of them */
 
@@ -14,7 +14,8 @@ PidNs pids0 = {.ns = {.refs = 1, .kind = NS_PID, .ino = 0xeffffffc, .user = &use
 static Uts uts0 = {.ns = {.refs = 1, .kind = NS_UTS, .ino = 0xeffffffe, .user = &user0}, .host = "micros", .domain = "(none)"};
 static CgNs cg0 = {.ns = {.refs = 1, .kind = NS_CGROUP, .ino = 0xeffffffb, .user = &user0}};
 NetSpace netspace0 = {.ns = {.refs = 1, .kind = NS_NET, .ino = 0xeffffff9, .user = &user0}, .net = {.ns = &netspace0.ns}};
-Nses nses0 = {.refs = 1, .uts = &uts0, .kids = &pids0, .cg = &cg0, .ipc = &ipc0, .net = &netspace0};
+TimeNs time0 = {.ns = {.refs = 1, .kind = NS_TIME, .ino = 0xeffffffa, .user = &user0}, .used = true};
+Nses nses0 = {.refs = 1, .uts = &uts0, .kids = &pids0, .cg = &cg0, .ipc = &ipc0, .net = &netspace0, .time = &time0, .later = &time0};
 static Spin lock; /* maps while they are set, and names */
 
 uint64_t ns_number(void)
@@ -56,6 +57,7 @@ void ns_put(Ns *s) /* or null */
             spin_unlock(&over_lock, f);
             return;
         }
+        if (s->kind == NS_TIME && ((TimeNs *)s)->root) vdso_gone(((TimeNs *)s)->root);
         if (s->kind == NS_PID) ns_put(&((PidNs *)s)->parent->ns);
         if (s->kind == NS_CGROUP) cgroup_put(((CgNs *)s)->root);
         if (s->kind == NS_USER) kfree(((UserNs *)s)->map[0]), kfree(((UserNs *)s)->map[1]);
@@ -81,13 +83,81 @@ Nses *nses_ref(Nses *s)
 void nses_put(Nses *s)
 {
     if (!s || atomic_fetch_sub(&s->refs, 1) != 1) return;
-    ns_put(&s->uts->ns), ns_put(&s->kids->ns), ns_put(&s->cg->ns), ns_put((Ns *)s->ipc), ns_put(&s->net->ns), kfree(s);
+    ns_put(&s->uts->ns), ns_put(&s->kids->ns), ns_put(&s->cg->ns), ns_put((Ns *)s->ipc), ns_put(&s->net->ns), ns_put(&s->time->ns), ns_put(&s->later->ns), kfree(s);
 }
 static Nses *nses_copy(const Nses *s)
 {
     Nses *n = kmalloc(sizeof *n);
-    if (n) *n = (Nses){1, s->uts, s->kids, s->cg, s->ipc, s->net}, ns_ref((Ns *)n->ipc), ns_ref(&n->net->ns), ns_ref(&n->uts->ns), ns_ref(&n->kids->ns), ns_ref(&n->cg->ns);
+    if (n) *n = (Nses){1, s->uts, s->kids, s->cg, s->ipc, s->net, s->time, s->later}, ns_ref(&n->time->ns), ns_ref(&n->later->ns), ns_ref((Ns *)n->ipc), ns_ref(&n->net->ns), ns_ref(&n->uts->ns), ns_ref(&n->kids->ns), ns_ref(&n->cg->ns);
     return n;
+}
+
+/* ---- the time since boot ---- */
+
+static uint64_t number(const char **s, bool *ok)
+{
+    uint64_t v = 0;
+    while (**s == ' ' || **s == '\t') ++*s;
+    if (**s < '0' || **s > '9') *ok = false;
+    while (**s >= '0' && **s <= '9' && v < 1ull << 32) v = v * 10 + (uint64_t)(*(*s)++ - '0');
+    return v;
+}
+
+int64_t clock_ahead(uint64_t clock)
+{
+    const TimeNs *t = nses()->time;
+    return clock == 1 || clock == 4 || clock == 6 ? t->mono : clock == 7 || clock == 9 ? t->boot : 0;
+}
+long nses_ready(Nses *s)
+{
+    TimeNs *t = s ? s->later : nullptr;
+    if (!t || t->root || (!t->mono && !t->boot)) return 0;
+    atomic_store(&t->used, true);
+    return (t->root = vdso_new(t->mono, t->boot)) ? 0 : -ENOMEM; /* (nobody else is in it yet) */
+}
+long nses_now(Nses **s, Space *space)
+{
+    Nses *n = *s, *was = n;
+    if (!n || n->time == n->later) return 0;
+    TimeNs *t = n->later;
+    if (nses_ready(n) || !(n = nses_copy(was))) return -ENOMEM;
+    atomic_store(&t->used, true);
+    if (space && !vdso_map(space, t, true)) return nses_put(n), -ENOMEM;
+    ns_put(&n->time->ns), n->time = (TimeNs *)ns_ref(&t->ns);
+    Proc *p = this_thread()->proc;
+    uint64_t f = p ? spin_lock(&p->sig) : 0; /* (others look: proc_ns) */
+    *s = n;
+    if (p) spin_unlock(&p->sig, f);
+    return nses_put(was), 0;
+}
+void time_text(Text *x, const TimeNs *t)
+{
+    for (int i = 0; i < 2; i++) {
+        const int64_t v = i ? t->boot : t->mono, s = v >= 0 ? v / 1000000000 : -((-v + 999999999) / 1000000000);
+        say(x, "%s %10ld %9ld\n", i ? "boottime  " : "monotonic ", s, v - s * 1000000000);
+    }
+}
+long time_set(TimeNs *t, const char *s) /* lines: a clock, and by how many seconds and nanoseconds */
+{
+    int64_t v[2] = {t->mono, t->boot};
+    if (!can_in(t->ns.user, CAP_SYS_TIME)) return -EPERM;
+    for (int lines = 0; *s; lines++) {
+        const int which = !strncmp(s, "monotonic ", 10) || !strncmp(s, "1 ", 2) ? 0 : !strncmp(s, "boottime ", 9) || !strncmp(s, "7 ", 2) ? 1 : 2;
+        bool ok = which < 2 && lines < 2;
+        while (*s > ' ') s++;
+        while (*s == ' ') s++;
+        const bool back = *s == '-';
+        s += back;
+        const int64_t sec = (int64_t)number(&s, &ok), ns = (int64_t)number(&s, &ok);
+        while (*s == ' ' || *s == '\t') s++;
+        if (!ok || (*s && *s != '\n') || ns > 999999999) return -EINVAL;
+        if (sec > 1ll << 32) return -ERANGE;
+        v[which] = (back ? -sec : sec) * 1000000000 + ns;
+        if ((int64_t)now_ns() + v[which] < 0) return -ERANGE;
+        s += *s == '\n';
+    }
+    if (atomic_load(&t->used)) return -EACCES;
+    return t->mono = v[0], t->boot = v[1], 0;
 }
 
 /* ---- users ---- */
@@ -134,14 +204,6 @@ static long user_new(const Cred *c, UserNs **new)
     if (!u) return -ENOMEM;
     u->level = c->user->level + 1, u->owner = c->euid, u->group = c->egid, u->no_groups = c->user->no_groups;
     return 0;
-}
-static uint64_t number(const char **s, bool *ok)
-{
-    uint64_t v = 0;
-    while (**s == ' ' || **s == '\t') ++*s;
-    if (**s < '0' || **s > '9') *ok = false;
-    while (**s >= '0' && **s <= '9' && v < 1ull << 32) v = v * 10 + (uint64_t)(*(*s)++ - '0');
-    return v;
 }
 enum { MAY_SET = 1, MAY_ADMIN = 2 };
 uint64_t user_opened(UserNs *u, int group) /* what who opens a file with a map may do; it counts when he writes, whoever that then is */
@@ -227,7 +289,7 @@ long uts_set(bool domain, const char *t, size_t n)
 
 /* ---- new ones, and into others ---- */
 
-#define OTHERS (NEWCGROUP | NEWUTS | NEWPID | NEWIPC | NEWNET)
+#define OTHERS (NEWCGROUP | NEWUTS | NEWPID | NEWIPC | NEWNET | NEWTIME)
 /* Of what `flags` ask for p gets its own: a process that is just being made, or the caller. *s: what its thread sees besides. */
 long spaces_own(Proc *p, uint64_t flags, Nses **s)
 {
@@ -263,6 +325,11 @@ long spaces_own(Proc *p, uint64_t flags, Nses **s)
         if (w) w->net.ns = &w->ns, net_begin(&w->net), ns_put(&n->net->ns), n->net = w;
         else r = -ENOMEM;
     }
+    if (!r && (flags & NEWTIME)) {
+        TimeNs *w = ns_new(sizeof *w, NS_TIME, c.user);
+        if (w) w->mono = n->time->mono, w->boot = n->time->boot, ns_put(&n->later->ns), n->later = w;
+        else r = -ENOMEM;
+    }
     if (!r && (flags & NEWPID)) {
         PidNs *k = n->kids, *g = k->level + 1 == PID_DEEP ? nullptr : ns_new(sizeof *g, NS_PID, c.user);
         if (g) g->level = k->level + 1, g->parent = k /* with the reference */, g->next = 1, n->kids = g;
@@ -286,7 +353,7 @@ long spaces_own(Proc *p, uint64_t flags, Nses **s)
         nses_put(n);
     return r;
 }
-static const uint64_t flag_of[NS_KINDS] = {[NS_MNT] = NEWNS, [NS_UTS] = NEWUTS, [NS_USER] = NEWUSER, [NS_PID] = NEWPID, [NS_CGROUP] = NEWCGROUP, [NS_IPC] = NEWIPC, [NS_NET] = NEWNET};
+static const uint64_t flag_of[NS_KINDS] = {[NS_MNT] = NEWNS, [NS_UTS] = NEWUTS, [NS_USER] = NEWUSER, [NS_PID] = NEWPID, [NS_CGROUP] = NEWCGROUP, [NS_IPC] = NEWIPC, [NS_NET] = NEWNET, [NS_TIME] = NEWTIME};
 long sys_unshare(Proc *p, uint64_t flags)
 {
     enum { VM = 0x100, FS = 0x200, FILES = 0x400, SIGHAND = 0x800, THREAD = 0x10000, SYSVSEM = 0x40000 };
@@ -319,6 +386,7 @@ static long enter(Proc *p, Ns *s)
         while (k->level > p->pids->level) k = k->parent;
         if (k != p->pids) return -EINVAL;
     }
+    if (s->kind == NS_TIME && (p->nthreads > 1 || atomic_load(&p->space->refs) > 1)) return -87; /* EUSERS */
     if (!(n = nses_copy(t->nses))) return -ENOMEM;
     Ns *was = nullptr;
     ns_ref(s);
@@ -327,6 +395,11 @@ static long enter(Proc *p, Ns *s)
     if (s->kind == NS_CGROUP) was = &n->cg->ns, n->cg = (CgNs *)s;
     if (s->kind == NS_NET) was = &n->net->ns, n->net = (NetSpace *)s;
     if (s->kind == NS_IPC) was = (Ns *)n->ipc, n->ipc = (IpcNs *)s, sem_exit(p);
+    if (s->kind == NS_TIME) { /* at once */
+        was = &n->later->ns, n->later = (TimeNs *)s;
+        const long r = nses_now(&n, p->space);
+        if (r) return ns_put(was), nses_put(n), r;
+    }
     ns_put(was);
     Nses *old = t->nses;
     uint64_t f = spin_lock(&p->sig);
@@ -336,7 +409,7 @@ static long enter(Proc *p, Ns *s)
 }
 long sys_setns(Proc *p, uint64_t fd, uint64_t flags) /* a namespace's file; or a process, and the kinds of its namespaces */
 {
-    static const uint8_t order[] = {NS_USER, NS_UTS, NS_IPC, NS_NET, NS_PID, NS_CGROUP, NS_MNT};
+    static const uint8_t order[] = {NS_USER, NS_UTS, NS_IPC, NS_NET, NS_PID, NS_CGROUP, NS_TIME, NS_MNT};
     File *f = fd_get(p, fd);
     if (!f) return -EBADF;
     long r = -EINVAL;
@@ -364,7 +437,7 @@ Node *ns_node(Ns *s /* the reference is taken; or null */) /* it as a file */
     else ns_put(s);
     return x;
 }
-const char *ns_kind(int kind) { return ((const char *[]){"mnt", "uts", "ipc", "user", "pid", "net", "cgroup"})[kind]; }
+const char *ns_kind(int kind) { return ((const char *[]){"mnt", "uts", "ipc", "user", "pid", "net", "cgroup", "time"})[kind]; }
 long ns_fd(Ns *s)
 {
     Node *n = ns_node(s);

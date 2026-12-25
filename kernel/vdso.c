@@ -13,9 +13,21 @@ void vdso_init(void)
     time_tell(P2V(uvm_resolve(root, VDSO - PAGE)));
     names[0] = area_name((Place){0}, "[vvar]"), names[1] = area_name((Place){0}, "[vdso]");
 }
-bool vdso_map(Space *s)
+uint64_t vdso_new(int64_t mono, int64_t boot)
 {
-    if (uvm_share(s->root, root)) return false;
-    area_program(s, VDSO - PAGE, VDSO, 1, names[0], 0), area_program(s, VDSO, VDSO + PAGE, 5, names[1], 0);
+    uint64_t r = space_new();
+    if (!r) return 0;
+    if (uvm_alloc(r, VDSO - PAGE, PAGE, PTE_U | PTE_NX) || uvm_alloc(r, VDSO, PAGE, PTE_U)) return space_free(r), 0;
+    memcpy(P2V(uvm_resolve(r, VDSO)), vdso_image, (size_t)(vdso_image_end - vdso_image));
+    time_more(P2V(uvm_resolve(r, VDSO - PAGE)), mono, boot);
+    return r;
+}
+void vdso_gone(uint64_t r) { time_less(P2V(uvm_resolve(r, VDSO - PAGE))), space_free(r); }
+bool vdso_map(Space *s, const TimeNs *t, bool again)
+{
+    const uint64_t from = t->root ? t->root : root;
+    if (again) uvm_free(s->root, VDSO - PAGE, 2 * PAGE);
+    if (uvm_share(s->root, from)) return false;
+    if (!again) area_program(s, VDSO - PAGE, VDSO, 1, names[0], 0), area_program(s, VDSO, VDSO + PAGE, 5, names[1], 0);
     return true;
 }

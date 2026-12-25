@@ -144,11 +144,11 @@ static void stat(Text *x)
     say(x, "cpu  %lu 0 0 %lu 0 0 0 0 0 0\n", ticks((uint64_t)n * now - all), ticks(all));
     for (int i = 0; i < ncpu; i++)
         if (atomic_load(&cpus[i]->online)) say(x, "cpu%d %lu 0 0 %lu 0 0 0 0 0 0\n", i, ticks(now - MIN(idle_ns(i), now)), ticks(MIN(idle_ns(i), now)));
-    say(x, "intr %lu\nctxt %lu\nbtime %lu\nprocesses %d\nprocs_running %u\nprocs_blocked 0\n", irqs, switches, wall_base / 1000000000, proc_last(), MAX(threads_running(), 1u));
+    say(x, "intr %lu\nctxt %lu\nbtime %lu\nprocesses %d\nprocs_running %u\nprocs_blocked 0\n", irqs, switches, (wall_base - (uint64_t)clock_ahead(7)) / 1000000000, proc_last(), MAX(threads_running(), 1u));
 }
 static void uptime(Text *x)
 {
-    uint64_t up = now_ns() / 10000000, idle = 0;
+    uint64_t up = (now_ns() + (uint64_t)clock_ahead(7)) / 10000000, idle = 0;
     for (int i = 0; i < ncpu; i++)
         if (atomic_load(&cpus[i]->online)) idle += ticks(idle_ns(i));
     say(x, "%lu.%02lu %lu.%02lu\n", up / 100, up % 100, idle / 100, idle % 100);
@@ -266,7 +266,7 @@ static void pid_stat(Text *x, const ProcInfo *i)
 {
     uint64_t there, away, all = count(i->pid, &there, &away);
     say(x, "%d (%s) %c %d %d %d %d %d 4194304 0 0 0 0 %lu %lu %lu %lu %d %d %d 0 %lu %lu %lu ", i->tid, i->name, i->state, i->ppid, i->pgid, i->sid, i->tty, i->fg,
-        ticks(i->spent[0]), ticks(i->spent[1]), ticks(i->kids[0]), ticks(i->kids[1]), 20 + i->nice, i->nice, i->nthreads, ticks(i->born), all * PAGE, there);
+        ticks(i->spent[0]), ticks(i->spent[1]), ticks(i->kids[0]), ticks(i->kids[1]), 20 + i->nice, i->nice, i->nthreads, ticks(i->born + (uint64_t)clock_ahead(7)), all * PAGE, there);
     say(x, "18446744073709551615 0 0 0 0 0 %lu %lu %lu %lu 0 0 0 17 %u 0 0 0 0 0 0 0 0 0 0 0 0 0\n", i->pending & 0x7fffffff, i->blocked & 0x7fffffff, i->ignored & 0x7fffffff,
         i->caught & 0x7fffffff, i->cpu);
 }
@@ -411,6 +411,11 @@ char *proc_text(const Node *n, const PidNs *ns, size_t *len) /* the caller's to 
     case PID_MOUNTINFO: mounts(&x, i.pid, true); break;
     case PID_OOM: say(&x, "%d\n", i.adj); break;
     case PID_LOGINUID: say(&x, "%u", i.loginuid); break;
+    case PID_TIMES: {
+        TimeNs *t = (TimeNs *)proc_ns(n->pid, 0, NS_LATER);
+        if (t) time_text(&x, t), ns_put(&t->ns);
+        break;
+    }
     case PID_COREBITS: say(&x, "%08x\n", i.corebits); break;
     case PID_UIDS: case PID_GIDS: case PID_SETGROUPS: {
         Ns *u = proc_ns(n->pid, 0, NS_USER);
@@ -455,6 +460,11 @@ long proc_write(const Node *n, const char *t, uint64_t opened) /* what may be to
         UserNs *u = (UserNs *)proc_ns(n->pid, 0, NS_USER);
         long r = !u ? -ESRCH : n->made == PID_SETGROUPS ? user_groups(u, t, opened) : user_map(u, n->made == PID_GIDS, t, opened);
         return ns_put((Ns *)u), r;
+    }
+    if (n->made == PID_TIMES) {
+        TimeNs *s = (TimeNs *)proc_ns(n->pid, 0, NS_LATER);
+        const long r = s ? time_set(s, t) : -ESRCH;
+        return s ? ns_put(&s->ns) : (void)0, r;
     }
     if (n->made == PID_COREBITS) { /* in any base, as a C program would have it */
         const uint32_t base = *t != '0' ? 10 : (t[1] | 32) == 'x' ? 16 : 8;
@@ -530,7 +540,7 @@ static void of_process(Node *dir, int pid, int tid) /* a process's directory, or
     } files[] = {{"stat", S_IFREG | 0444, PID_STAT, 1}, {"statm", S_IFREG | 0444, PID_STATM, 1}, {"status", S_IFREG | 0444, PID_STATUS, 1}, {"comm", S_IFREG | 0644, PID_COMM, 1},
                  {"cmdline", S_IFREG | 0444, PID_CMDLINE, 1}, {"environ", S_IFREG | 0400, PID_ENVIRON, 1}, {"maps", S_IFREG | 0444, PID_MAPS, 1}, {"smaps", S_IFREG | 0444, PID_SMAPS, 1}, {"limits", S_IFREG | 0444, PID_LIMITS, 1},
                  {"cgroup", S_IFREG | 0444, PID_CGROUP, 1}, {"mounts", S_IFREG | 0444, PID_MOUNTS, 1}, {"mountinfo", S_IFREG | 0444, PID_MOUNTINFO, 1}, {"oom_score_adj", S_IFREG | 0644, PID_OOM, 1},
-                 {"loginuid", S_IFREG | 0644, PID_LOGINUID, 1}, {"coredump_filter", S_IFREG | 0644, PID_COREBITS, 0}, {"uid_map", S_IFREG | 0644, PID_UIDS, 1}, {"gid_map", S_IFREG | 0644, PID_GIDS, 1}, {"setgroups", S_IFREG | 0644, PID_SETGROUPS, 1}, {"pagemap", S_IFREG | 0400, PID_PAGEMAP, 0}, {"mem", S_IFREG | 0600, PID_MEM, 1}, {"auxv", S_IFREG | 0400, PID_AUXV, 1}, {"exe", S_IFLNK | 0777, PID_EXE, 1}, {"cwd", S_IFLNK | 0777, PID_CWD, 1},
+                 {"loginuid", S_IFREG | 0644, PID_LOGINUID, 1}, {"coredump_filter", S_IFREG | 0644, PID_COREBITS, 0}, {"timens_offsets", S_IFREG | 0644, PID_TIMES, 0}, {"uid_map", S_IFREG | 0644, PID_UIDS, 1}, {"gid_map", S_IFREG | 0644, PID_GIDS, 1}, {"setgroups", S_IFREG | 0644, PID_SETGROUPS, 1}, {"pagemap", S_IFREG | 0400, PID_PAGEMAP, 0}, {"mem", S_IFREG | 0600, PID_MEM, 1}, {"auxv", S_IFREG | 0400, PID_AUXV, 1}, {"exe", S_IFLNK | 0777, PID_EXE, 1}, {"cwd", S_IFLNK | 0777, PID_CWD, 1},
                  {"root", S_IFLNK | 0777, PID_ROOT, 1}, {"fd", S_IFDIR | 0500, PID_FDS, 1}, {"fdinfo", S_IFDIR | 0555, PID_FDINFOS, 1}, {"ns", S_IFDIR | 0511, PID_NSS, 1}, {"task", S_IFDIR | 0555, PID_TASKS, 0}};
     if (dir->ents || !dir->nlink) return; /* (somebody is in it still, and it has gone) */
     for (unsigned i = 0; i < countof(files); i++)
@@ -539,7 +549,7 @@ static void of_process(Node *dir, int pid, int tid) /* a process's directory, or
     Node *net = put(dir, "net", S_IFLNK | 0777, 0, pid, (uint64_t)tid);
     if (net && !net->link && (net->link = kmalloc(strlen(to) + 1))) memcpy(net->link, to, strlen(to) + 1), net->size = strlen(to);
     if ((dir = find_in(dir, "ns")))
-        for (int k = 0; k <= NS_KIDS; k++) put(dir, k == NS_KIDS ? "pid_for_children" : ns_kind(k), S_IFLNK | 0777, PID_NS, pid, (uint64_t)tid << 8 | (uint64_t)k);
+        for (int k = 0; k <= NS_LATER; k++) put(dir, k == NS_KIDS ? "pid_for_children" : k == NS_LATER ? "time_for_children" : ns_kind(k), S_IFLNK | 0777, PID_NS, pid, (uint64_t)tid << 8 | (uint64_t)k);
 }
 /* The numbers that are to be in dir now, and nothing else: those that are not there come, the others go. */
 static const PidNs *numbered(const Node *dir) /* the namespace that this /proc has the numbers of */
