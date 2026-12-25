@@ -9,7 +9,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -92,6 +95,63 @@ static void told(void) /* F_NOTIFY */
     CHECK(!unlink(name) && came == 1 && (f = open(name, O_CREAT | O_WRONLY, 0600)) >= 0 && !close(f) && came == 2);
     CHECK(!fcntl(d, 1026, 0) && !unlink(name) && !close(d) && !rmdir(in("dir")));
 }
+static long hole(int f, long from, int what) { return (long)lseek(f, from, what); }
+static void holes(const char *where) /* FALLOC_FL_PUNCH_HOLE, MADV_REMOVE, FIEMAP */
+{
+    enum { P = 4096, N = 12 };
+    static char b[N * P], c[N * P];
+    struct { unsigned long start, length; unsigned flags, mapped, count, zero; struct { unsigned long at, disk, len, none[2]; unsigned flags, more[3]; } e[8]; } m;
+    char name[300];
+    struct stat st, now;
+    int f, memory;
+    snprintf(name, sizeof name, "%s/gaps%d-holes", where, me);
+    for (int i = 0; i < N * P; i++) b[i] = (char)(i / 7 + 1);
+    CHECK((f = open(name, O_RDWR | O_CREAT | O_TRUNC, 0600)) >= 0 && write(f, b, N * P) == N * P && !fsync(f) && !fstat(f, &st));
+    memset(&m, 0, sizeof m), m.length = 1, memory = ioctl(f, 0xc020660b, &m) != 0;
+    CHECK(!syscall(285, (long)f, 3L, (long)P, (long)P) && hole(f, 0, 4) == P && hole(f, P, 3) == 2 * P && !fstat(f, &now) && now.st_blocks == st.st_blocks - 8 && now.st_size == N * P);
+    CHECK(!syscall(285, (long)f, 3L, 4 * P + 100L, 2 * P + 200L)); /* 5 is a hole, of 4 and 6 only a part is zeroes */
+    memset(b + P, 0, P), memset(b + 4 * P + 100, 0, 2 * P + 200);
+    CHECK(pread(f, c, N * P, 0) == N * P && !memcmp(b, c, N * P) && hole(f, 2 * P, 4) == 5 * P && hole(f, 5 * P, 3) == 6 * P);
+    char *map = mmap(NULL, N * P, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0);
+    CHECK(map != MAP_FAILED && !memcmp(map, b, N * P) && !madvise(map + 8 * P, 2 * P, 9));
+    memset(b + 8 * P, 0, 2 * P);
+    CHECK(!memcmp(map, b, N * P) && (memory || (hole(f, 6 * P, 4) == 8 * P && hole(f, 8 * P, 3) == 10 * P))); /* (there it is zeroes only, on micros) */
+    map[8 * P] = 1, b[8 * P] = 1, map[P + 1] = 2, b[P + 1] = 2;
+    CHECK(!munmap(map, N * P) && !fsync(f) && pread(f, c, N * P, 0) == N * P && !memcmp(b, c, N * P) && (memory || hole(f, 0, 4) == 5 * P));
+    memset(&m, 0, sizeof m), m.length = ~0ul, m.count = 8, m.flags = 1;
+    if (!ioctl(f, 0xc020660b, &m)) /* (a file system in memory has none) */
+        CHECK(m.mapped >= 3 && m.e[0].at == 0 && m.e[m.mapped - 1].at + m.e[m.mapped - 1].len == N * P && m.e[m.mapped - 1].flags & 1 && m.e[0].disk && !(m.e[0].flags & 1));
+    else CHECK(errno == EOPNOTSUPP || errno == ENOTTY);
+    CHECK(!syscall(285, (long)f, 3L, 0L, 1L << 30) && hole(f, 0, 4) == 0 && pread(f, c, N * P, 0) == N * P && !c[0] && !c[N * P - 1] && !fstat(f, &now) && !now.st_blocks && now.st_size == N * P);
+    CHECK(!close(f) && !unlink(name));
+}
+static void unnamed(void) /* a file without a name, on a file system of its own, gets one */
+{
+    char name[300], to[600];
+    int f, d;
+    CHECK(!mkdir(in("fs"), 0700));
+    snprintf(name, sizeof name, "%s", at);
+    if (mount("none", name, "tmpfs", 0, NULL)) return (void)rmdir(name);
+    CHECK((d = open(name, O_RDONLY)) >= 0 && (f = openat(d, ".", 020200000 | O_RDWR, 0600)) >= 0);
+    snprintf(to, sizeof to, "/proc/self/fd/%d", f);
+    CHECK(!linkat(AT_FDCWD, to, d, "named", 0x400) && !faccessat(d, "named", F_OK, 0));
+    int w = inotify_init(), e[64] = {0};
+    CHECK(inotify_add_watch(w, name, 0xfff) == 1 && !close(f) && !close(d) && read(w, e, sizeof e) >= 16);
+    CHECK(!umount(name) && !rmdir(name) && !close(w));
+}
+static void little(void) /* memory by /dev/zero; membarrier has to be asked for */
+{
+    int z = open("/dev/zero", O_RDONLY);
+    char *a = mmap(NULL, 4096, PROT_READ, MAP_SHARED, z, 0), *b = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, z, 0);
+    CHECK(a != MAP_FAILED && !a[5] && b != MAP_FAILED && !b[5] && (b[5] = 1));
+    FAILS((long)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, z, 0), EACCES);
+    CHECK(!close(z) && !munmap(a, 4096) && !munmap(b, 4096));
+    pid_t p = fork();
+    int st;
+    if (!p) execl("/proc/self/exe", "gaps", "bars", NULL), _exit(9);
+    CHECK(waitpid(p, &st, 0) == p && !st);
+}
+static int bars(void) { return syscall(324, 8, 0) != -1 || errno != EPERM || syscall(324, 16, 0) || syscall(324, 8, 0); }
 static void aio(void)
 {
     struct { unsigned long data; unsigned key, how; unsigned short op; short prio; unsigned fd; unsigned long buf, len, off, none; unsigned flags, res; } c[2], *list[2] = {&c[0], &c[1]};
@@ -136,7 +196,12 @@ static void socks(void)
         FAILS(getpeername(t, (struct sockaddr *)&none, &l), ENOTCONN);
         none.sin_family = AF_UNSPEC;
     }
-    close(s), close(c), close(ls), close(t);
+    t = socket(AF_INET, SOCK_STREAM, 0), one = 1; /* a stream's pieces put together: MSG_MORE, TCP_CORK */
+    CHECK(!connect(t, (struct sockaddr *)&a, sizeof a) && (x = accept(ls, NULL, NULL)) >= 0);
+    CHECK(send(t, "one ", 4, 0x8000) == 4 && (usleep(20000), recv(x, b, 64, MSG_DONTWAIT)) < 0 && send(t, "piece", 5, 0) == 5 && recv(x, b, 64, 0) == 9 && !memcmp(b, "one piece", 9));
+    CHECK(!setsockopt(t, 6, 3, &one, 4) && write(t, "a", 1) == 1 && write(t, "b", 1) == 1 && (usleep(20000), recv(x, b, 64, MSG_DONTWAIT)) < 0 && (one = 0, !setsockopt(t, 6, 3, &one, 4)) && recv(x, b, 64, 0) == 2);
+    CHECK(send(t, "late", 4, 0x8000) == 4 && recv(x, b, 64, 0) == 4); /* but not for ever */
+    close(s), close(c), close(ls), close(t), close(x);
 }
 static void copy(const char *from, const char *to)
 {
@@ -233,11 +298,13 @@ int main(int argc, char **argv)
     char line[128] = "";
     FILE *f = fopen("/proc/version", "r");
     if (argc > 1 && !strcmp(argv[1], "sit")) return (void)!write(1, "!", 1), pause(), 0;
+    if (argc > 1 && !strcmp(argv[1], "bars")) return bars();
     if (argc > 1 && argv[1][0] == '/') dir = argv[1];
     if (f) (void)!fgets(line, sizeof line, f), fclose(f);
     me = (int)getpid(), alarm(60), signal(SIGPIPE, SIG_IGN);
-    cores(strstr(line, "micros") != NULL), leases(), told(), aio(), socks(), busy(), grows(), peak();
-    if (!getuid()) rights(), ring();
+    cores(strstr(line, "micros") != NULL), leases(), told(), aio(), socks(), busy(), grows(), peak(), holes(dir), little();
+    if (!access("/test", W_OK) && getpid() != 1) holes("/test"); /* a volume, where there is one */
+    if (!getuid()) rights(), ring(), unnamed();
     if (!failed) printf("gaps: ok\n");
     return failed != 0;
 }

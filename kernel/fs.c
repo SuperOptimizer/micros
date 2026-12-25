@@ -158,6 +158,7 @@ static Node *node_in(Node *dir, uint32_t mode /* umask or not is seen to here */
     mode = acl_new(dir, mode, this_thread()->proc->umask, &access, &def);
     Node *n = node_new(mode, dir->vol);
     if (!n) return attr_put(access), attr_put(def), nullptr;
+    n->dev = dir->dev;
     if ((access || def) && !acl_give(n, access, def)) return node_put(n), nullptr;
     if ( !(rdev || (dir->mode & 02000))) return n;
     n->rdev = rdev;
@@ -513,6 +514,7 @@ static uint64_t fresh_page(void)
     if (pa) memset(P2V(pa), 0, PAGE);
     return pa;
 }
+static bool own_page(Node *n, uint64_t *at) { return (*at = fresh_page()) && ++n->nmapped; }
 static long own(Node *n) /* the initrd's contents become pages of the file's own */
 {
     if (!n->ro) return 0;
@@ -520,7 +522,7 @@ static long own(Node *n) /* the initrd's contents become pages of the file's own
     if (grow(n, np)) return -ENOSPC;
     for (; i < np && (n->pages[i] = fresh_page()); i++) memcpy(P2V(n->pages[i]), n->ro + i * PAGE, MIN(PAGE, n->size - i * PAGE));
     if (i == np) {
-        n->ro = nullptr;
+        n->ro = nullptr, n->nmapped = np;
         return 0;
     }
     while (i--) page_free(n->pages[i], 0), n->pages[i] = 0;
@@ -543,7 +545,7 @@ static long node_rw(Node *n, uint64_t buf, uint64_t len, uint64_t off, bool writ
         if (!err) err = grow(n, UP(off + len, PAGE) / PAGE);
         while (!err && done < len) {
             uint64_t at = off + done, i = at / PAGE, o = at % PAGE, c = MIN(len - done, PAGE - o);
-            if (!n->pages[i] && !(n->pages[i] = fresh_page())) err = -ENOSPC;
+            if (!n->pages[i] && !own_page(n, &n->pages[i])) err = -ENOSPC;
             if (!err && !(err = move(buf + done, (char *)P2V(n->pages[i]) + o, c, true, user))) done += c;
         }
         if (done) n->size = MAX(n->size, off + done), n->mtime = wall_ns();
@@ -580,7 +582,7 @@ static long node_truncate(Node *n, uint64_t size)
         err = own(n);
     if (!err) {
         for (uint64_t i = UP(size, PAGE) / PAGE; i < n->npages; i++)
-            if (n->pages[i]) page_put(n->pages[i]), n->pages[i] = 0;
+            if (n->pages[i]) page_put(n->pages[i]), n->pages[i] = 0, n->nmapped--;
         if (size % PAGE && size / PAGE < n->npages && n->pages[size / PAGE]) /* what is cut off must not come back if the file grows again */
             memset((char *)P2V(n->pages[size / PAGE]) + size % PAGE, 0, PAGE - size % PAGE);
         n->size = size, n->mtime = wall_ns();
@@ -759,6 +761,7 @@ static const struct {
 
 /* mmap with MAP_SHARED: the file's own pages at va, where there is nothing yet, all of them from now on; there is nothing behind its
    end. Only a file in memory has such pages. What fails leaves some, for the caller to take away. */
+bool file_zeroes(File *f) { return f->ops == &zero_ops; }
 bool file_only_place(File *f) { return f->ops == &path_ops; }
 Place file_place(File *f) { return (Place){f->mount, f->node}; }
 bool file_sealed(File *f) { return f->node && (f->node->seals & 24); }
@@ -774,7 +777,7 @@ long node_map(File *f, uint64_t root, uint64_t va, uint64_t len, uint64_t off, u
     if (!err) err = grow(n, UP(n->size, PAGE) / PAGE);
     for (uint64_t at = off; !err && at < end; at += PAGE) {
         uint64_t *pg = &n->pages[at / PAGE];
-        if ((!*pg && !(*pg = fresh_page())) || uvm_common_map(root, va + (at - off), *pg, flags)) err = -ENOMEM;
+        if ((!*pg && !own_page(n, pg)) || uvm_common_map(root, va + (at - off), *pg, flags)) err = -ENOMEM;
     }
     if (!err) atomic_store(&n->mapped, true);
     rw_unlock(&n->lock);
@@ -1323,7 +1326,9 @@ static long sys_copy(Proc *p, uint64_t ifd, uint64_t uiat, uint64_t ofd, uint64_
     if ((uiat && copy_in(&iat, uiat, 8)) || (uoat && copy_in(&oat, uoat, 8))) return -EFAULT;
     if ((uiat && (int64_t)iat < 0) || (uoat && (int64_t)oat < 0)) return -EINVAL;
     File *in = fd_get(p, ifd), *out = in ? fd_get(p, ofd) : nullptr;
-    long r = !out || !(out->flags & O_ACCMODE) || (in->flags & O_ACCMODE) == O_WRONLY ? -EBADF : range && (out->flags & O_APPEND) ? -EBADF : range && (in->ops != &reg_ops || out->ops != &reg_ops) ? -EINVAL : 0;
+    const bool fits = !range || (!out || !in ? false : in->ops == &reg_ops && out->ops == &reg_ops);
+    uint64_t to = uoat ? oat : out ? out->off : 0;
+    long r = !out ? -EBADF : range && ((in->node && TYPE(in->node) == S_IFDIR) || (out->node && TYPE(out->node) == S_IFDIR)) ? -EISDIR : !fits ? -EINVAL : !(out->flags & O_ACCMODE) || (in->flags & O_ACCMODE) == O_WRONLY ? -EBADF : range && (out->flags & O_APPEND) ? -EBADF : range && to + n < to ? -EOVERFLOW : range && to >= FILE_MAX && n ? -EFBIG : 0;
     if (!r && in->node == out->node) { /* not onto itself */
         uint64_t a = uiat ? iat : in->off, b = uoat ? oat : out->off;
         if (in == out && !uiat && !uoat) r = -EINVAL;
@@ -1386,7 +1391,7 @@ static void stat_node(Stat *s, Node *n)
     uint32_t uid, gid;
     node_owner(n, &uid, &gid);
     *s = (Stat){.dev = node_dev(n), .ino = n->ino, .nlink = n->nlink + (TYPE(n) == S_IFDIR), .mode = n->mode, .uid = uid_said(uid), .gid = gid_said(gid), .rdev = n->made || TYPE(n) == S_IFDIR ? 0 : n->rdev, .size = TYPE(n) == S_IFBLK ? 0 : n->size,
-                .blksize = PAGE, .blocks = n->vol ? (n->nmapped + atomic_load(&n->nheld)) * (PAGE / 512) : TYPE(n) == S_IFBLK ? 0 : UP(n->size, 512) / 512, .times = {a / 1000000000, a % 1000000000, n->mtime / 1000000000, n->mtime % 1000000000, c / 1000000000, c % 1000000000}};
+                .blksize = PAGE, .blocks = n->vol ? (n->nmapped + atomic_load(&n->nheld)) * (PAGE / 512) : TYPE(n) == S_IFBLK ? 0 : (n->ro ? UP(n->size, PAGE) / PAGE : TYPE(n) == S_IFREG ? n->nmapped : 0) * (PAGE / 512), .times = {a / 1000000000, a % 1000000000, n->mtime / 1000000000, n->mtime % 1000000000, c / 1000000000, c % 1000000000}};
 }
 char *place_said(Place at, uint64_t *dev, uint64_t *ino)
 {
@@ -1538,7 +1543,7 @@ static long make_in(Place at /* the references are taken */, const char *leaf, u
     else if (existing && !existing->nlink && !existing->linkable)
         err = -ENOENT; /* (it is open still, by a number in /proc) */
     else if (existing && (existing->vol != dir->vol || existing->dev != dir->dev))
-        err = -EXDEV;
+        err = (err = can_change(at)) ? err : -EXDEV;
     else if (dir->made == CG_DIR && TYPE(&(Node){.mode = mode}) == S_IFDIR) {
         if (!(err = node_may(dir, 3)) && !(err = mount_ro(at.m)) && !(err = cgroup_mkdir(dir, leaf, mode & ~this_thread()->proc->umask))) inotify_tell(dir, IN_CREATE | IN_ISDIR, 0, leaf, strlen(leaf));
     } else if ((err = can_change(at)) || (err = node_may(dir, 3))) {
@@ -1752,6 +1757,76 @@ static long seal(Node *n, uint64_t add)
     rw_unlock(&n->lock);
     return r;
 }
+long node_punch(File *, Node *n, uint64_t off, uint64_t end) /* nothing is there any more: a hole */
+{
+    long r = 0;
+    end = MIN(end, UP(n->size, PAGE));
+    if (off >= end) return 0;
+    if (n->seals & 24) return -EPERM;
+    if (n->vol) return r = file_punch(n, off, end), image_stale(n), r;
+    rw_lock(&n->lock, true);
+    r = own(n);
+    for (uint64_t at = off, c; !r && at < end && at / PAGE < n->npages; at += c) {
+        uint64_t *pg = &n->pages[at / PAGE];
+        c = MIN(end - at, PAGE - at % PAGE);
+        if (*pg && c == PAGE && page_alone(*pg)) page_put(*pg), *pg = 0, n->nmapped--;
+        else if (*pg) memset((char *)P2V(*pg) + at % PAGE, 0, c); /* (who has it mapped sees that) */
+    }
+    if (!r) n->mtime = wall_ns();
+    rw_unlock(&n->lock);
+    return r;
+}
+/* FIEMAP: where a file is on its disk, once all of it is */
+static long fiemap(Node *n, uint64_t arg)
+{
+    struct { uint64_t start, length; uint32_t flags, mapped, count, zero; } h;
+    typedef struct { uint64_t at, disk, length, zero[2]; uint32_t flags, more[3]; } Extent;
+    static_assert(sizeof h == 32 && sizeof(Extent) == 56);
+    enum { SYNC = 1, LAST = 1 };
+    if (copy_in(&h, arg, sizeof h)) return -EFAULT;
+    if (h.flags & ~(uint32_t)SYNC) return h.flags &= ~(uint32_t)SYNC, copy_out(arg, &h, sizeof h) ? -EFAULT : -EBADR;
+    if (!h.length) return -EINVAL;
+    h.mapped = 0;
+    long r = 0;
+    if (n->vol) {
+        rw_lock(&n->lock, true), r = file_flush(n, false), rw_unlock(&n->lock);
+        if (r) return r;
+        const uint64_t end = h.length > ~0ull - h.start ? ~0ull : h.start + h.length;
+        Extent e = {};
+        for (uint64_t at = h.start / PAGE, run, disk, had = 0; !r; at += run) {
+            rw_lock(&n->lock, false);
+            const uint64_t size = UP(n->size, PAGE) / PAGE;
+            while (at < size && !(disk = map_find(n, at, &run))) at += run;
+            rw_unlock(&n->lock);
+            const bool more = at < size;
+            if (had && (h.mapped <= h.count || !h.count)) {
+                e.flags = more ? 0 : LAST;
+                if (h.count && copy_out(arg + sizeof h + (uint64_t)(h.mapped - 1) * sizeof e, &e, sizeof e)) r = -EFAULT;
+            }
+            if (!more || at * PAGE >= end || (h.count && h.mapped == h.count)) break;
+            run = MIN(run, size - at), had = 1, h.mapped++;
+            e = (Extent){.at = at * PAGE, .disk = disk * PAGE, .length = run * PAGE};
+        }
+    }
+    return r ? r : copy_out(arg, &h, sizeof h) ? -EFAULT : 0;
+}
+static long node_ioctl(File *f, uint32_t what, uint64_t arg) /* of any file or directory; -ENOTTY: it is none of these */
+{
+    Node *n = f->node;
+    uint32_t flags = 0x80000; /* its blocks are told of in runs: what every file of an ext4 has here */
+    const bool disk = n && n->vol && (TYPE(n) == S_IFREG || TYPE(n) == S_IFDIR);
+    if (!disk || f->ops == &path_ops) return what == 0x40049409 && n && f->ops == &reg_ops ? -EOPNOTSUPP : -ENOTTY;
+    switch (what) {
+    case 0xc0185879: return fitrim(n->vol, arg);
+    case 0xc020660b: return TYPE(n) == S_IFREG ? fiemap(n, arg) : -EOPNOTSUPP;
+    case 0x40049409: case 0x4020940d: return -EOPNOTSUPP; /* FICLONE, FICLONERANGE: no two files share blocks here */
+    case 0x80086601: return copy_out(arg, &flags, 4) ? -EFAULT : 0; /* FS_IOC_GETFLAGS */
+    case 0x40086602: /* FS_IOC_SETFLAGS: none of them can be changed */
+        if (copy_in(&flags, arg, 4)) return -EFAULT;
+        return !node_mine(n) ? -EPERM : flags == 0x80000 ? 0 : -EOPNOTSUPP;
+    }
+    return -ENOTTY;
+}
 /* fallocate: room for all of that, so that nothing written there fails for want of it; or zeroes there */
 static long sys_fallocate(Proc *p, uint64_t fd, uint64_t mode, uint64_t off, uint64_t len)
 {
@@ -1769,20 +1844,21 @@ static long sys_fallocate(Proc *p, uint64_t fd, uint64_t mode, uint64_t off, uin
     if (!r && !(mode & KEEP) && end > n->size && !(r = within(off, &len)) && off + len < end) r = -EFBIG;
     if (!r && n->vol) {
         if ((mode & KEEP) && end > n->size && !(mode & PUNCH)) r = -EOPNOTSUPP; /* (no room is kept after a file's end) */
-        else if (mode & PUNCH) end = MIN(end, n->size);
-        if (!r && off < end) r = file_fill(n, off, end, over);
+        if (!r && (mode & PUNCH)) r = node_punch(f, n, off, end);
+        else if (!r) r = file_fill(n, off, end, over);
         image_stale(n);
+    } else if (!r && (mode & PUNCH)) {
+        r = node_punch(f, n, off, end);
     } else if (!r) {
         rw_lock(&n->lock, true);
         grown = mode & KEEP ? n->size : MAX(n->size, end);
         r = own(n);
-        if (!r && !(mode & PUNCH)) r = grow(n, UP(end, PAGE) / PAGE);
+        if (!r) r = grow(n, UP(end, PAGE) / PAGE);
         for (uint64_t at = off, c; !r && at < end && at / PAGE < n->npages; at += c) {
             uint64_t *pg = &n->pages[at / PAGE];
             c = MIN(end - at, PAGE - at % PAGE);
-            if (*pg && (mode & PUNCH) && c == PAGE) page_put(*pg), *pg = 0; /* (who has it mapped still has the page there was: rare enough) */
-            else if (*pg && over) memset((char *)P2V(*pg) + at % PAGE, 0, c);
-            else if (!*pg && !(mode & PUNCH) && !(*pg = fresh_page())) r = -ENOSPC;
+            if (*pg && over) memset((char *)P2V(*pg) + at % PAGE, 0, c);
+            else if (!*pg && !own_page(n, pg)) r = -ENOSPC;
         }
         if (!r) n->size = grown;
         if (!r) n->mtime = wall_ns();
@@ -2092,6 +2168,7 @@ static long mount_disk(const char *source, uint64_t usource, Place to, const cha
     Place from = source ? resolve_here(p, (uint64_t)AT_FDCWD, source, true, nullptr, &err) : resolve(p, (uint64_t)AT_FDCWD, usource, true, nullptr, &err);
     if (!from.n) return err;
     Blk *d = TYPE(from.n) == S_IFBLK ? part_get(from.n->rdev) : nullptr;
+    mounts_reap(); /* (what the last one to have it let go of just now is gone, then) */
     err = TYPE(from.n) != S_IFBLK ? -ENOTBLK : !d ? -ENXIO : TYPE(to.n) != S_IFDIR ? -ENOTDIR : vol_mount(d, to, type);
     if (err == -EBUSY && d) err = mount_again(d, to);
     if (d) part_put(d);
@@ -2265,7 +2342,7 @@ bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
             on = (int)MIN(f->node->size - MIN(f->off, f->node->size), 0x7ffffffful), *r = copy_out(a[2], &on, 4), file_put(f);
             break;
         }
-        *r = what == 0xc0185879 && f->node && f->node->vol ? fitrim(f->node->vol, a[2]) : f->ops->ioctl ? f->ops->ioctl(f, what, a[2]) : -ENOTTY;
+        if ((*r = node_ioctl(f, what, a[2])) == -ENOTTY && f->ops->ioctl) *r = f->ops->ioctl(f, what, a[2]);
         file_put(f);
         break;
     case 17: *r = rw(p, a[0], a[1], a[2], false, &a[3]); break; /* pread64 */

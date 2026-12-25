@@ -56,6 +56,7 @@ enum {
     MFS_UNNAME,    /* a name of directory `dir` is gone */
     MFS_ATTR,      /* an attribute with a name (setxattr), new or in place of what it was: the name, then its value */
     MFS_UNATTR,    /* and one that is gone */
+    MFS_PUNCH,     /* `count` blocks from block `at` of the file on are gone, wherever they were: it has a hole there */
 };
 typedef struct {
     uint16_t type, size;
@@ -65,6 +66,7 @@ typedef struct {
         struct { uint64_t size, mtime; uint32_t uid, gid; } inode; /* bytes, or a device's number; nanoseconds since 1970; whose it is. Without the last two (the record is then shorter): root's */
         struct { uint64_t at, disk, count; } map;
         struct { uint64_t at; } cut;
+        struct { uint64_t at, count; } punch;
         struct { char s[8]; } target;
         struct { uint64_t ino; char s[8]; } name;
         struct { char s[8]; } unname;

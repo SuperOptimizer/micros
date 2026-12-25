@@ -92,7 +92,8 @@ void inotify_gone(Node *n) /* its last reference went */
             drop(w);
             continue;
         }
-        if (w->mask & IN_DELETE_SELF) queue(w->to, w->wd, IN_DELETE_SELF, 0, nullptr, 0);
+        if (n->vol && n->vol->loading) queue(w->to, w->wd, IN_UNMOUNT, 0, nullptr, 0); /* (it is there still, on a disk that nobody has mounted) */
+        else if (w->mask & IN_DELETE_SELF) queue(w->to, w->wd, IN_DELETE_SELF, 0, nullptr, 0);
         queue(w->to, w->wd, IN_IGNORED, 0, nullptr, 0), drop(w);
     }
     spin_unlock(&lock, f);

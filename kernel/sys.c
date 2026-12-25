@@ -197,6 +197,11 @@ static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64
     File *f = nullptr;
     if (off & (PAGE - 1)) return -EINVAL;
     if (!(flags & ANON) && !(f = fd_get(p, fd))) return -EBADF;
+    if (f && file_zeroes(f)) { /* the old way to ask for memory */
+        const bool may = (f->flags & 3) != 1 && ((flags & 3) != 1 || !(prot & 2) || (f->flags & 3) == 2);
+        file_put(f), f = nullptr, flags |= ANON;
+        if (!may) return -EACCES;
+    }
     const uint64_t kind = flags & 15, known = 0x1ff0970 /* FIXED to HUGETLB, and what is only a hint */ | 15;
     if (!len || !kind || kind > 3 || ((flags & 0x10) && (addr & (PAGE - 1)))) return f ? file_put(f) : (void)0, -EINVAL;
     if (len > USER_END) return f ? file_put(f) : (void)0, -ENOMEM;
@@ -489,7 +494,14 @@ static long madvise(Space *s, uint64_t addr, uint64_t len, uint64_t how)
         mutex_unlock(&s->lock);
         if (!all) return -ENOMEM;
         if ((how == DONTNEED && held) || (how == 8 /* FREE: done as DONTNEED, or not at all */ && shared) || (how == 9 /* REMOVE */ && !shared)) return -EINVAL;
-        if (how == 9) return -EOPNOTSUPP;
+    }
+    for (uint64_t at = addr, off, end; how == 9 && at < addr + len; at = end) { /* REMOVE: what is there in the file goes */
+        Place f;
+        if (!area_file(s, at, &f, &off, &end)) return -EINVAL;
+        end = MIN(end, addr + len);
+        long r = node_punch(nullptr, f.n, off, off + (end - at));
+        place_put(f);
+        if (r) return r;
     }
     if (how == DONTNEED) { /* zeroes from now on (and a program's code again); but no disk is writing to what is given back */
         mutex_lock(&s->lock);
@@ -683,9 +695,12 @@ static void barrier_here(void *) { atomic_thread_fence(memory_order_seq_cst); }
 static long sys_membarrier(uint64_t what, uint64_t flags)
 {
     enum { ALL_OF = 0x7f };
+    Proc *p = this_thread()->proc;
     if (flags) return -EINVAL;
     if (!what) return ALL_OF;
     if ((what & (what - 1)) || (what & ~(uint64_t)ALL_OF)) return -EINVAL;
+    if (what & (4 | 16 | 64)) return p->barriers |= (uint8_t)(what >> 1), 0; /* REGISTER_ and the command before it */
+    if ((what & (8 | 32)) && !(p->barriers & what)) return -EPERM;
     if (what & (1 | 2 | 8 | 32)) barrier_here(nullptr), smp_call(barrier_here, nullptr), barrier_here(nullptr); /* (coming in and out of the interrupt puts their code in order, too) */
     return 0;
 }

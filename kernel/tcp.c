@@ -75,12 +75,13 @@ struct Tcp {
     uint8_t *sbuf, *rbuf;
     uint32_t s_head, s_len, r_head, r_len;
     uint64_t rto;
-    atomic_ulong resend_at, probe_at, end_at, ack_at; /* times; 0: not set. The clock's thread looks at them without the lock */
+    atomic_ulong resend_at, probe_at, end_at, ack_at, held_at; /* times; 0: not set. The clock's thread looks at them without the lock */
     uint64_t timed_at, srtt, rttvar;           /* one segment's round trip being measured */
     uint32_t timed_seq;
     uint32_t owed, seg;     /* received and not acknowledged; the largest segment that came */
     bool asked, answers, hasty; /* asked: data came since we last sent any; answers: and we did send some then; hasty: acknowledge at once */
     bool readable, writable, news; /* to be told at the end of the batch: to a reader, a writer, everybody that polls */
+    bool corked, more;      /* less than a segment is not to go yet: TCP_CORK, or MSG_MORE with what was written last */
     bool reading, writing;  /* a program's data is being copied */
     WaitQ rwait, wwait, cwait, turn;
     Tcp *parent, *accept[64]; /* a listener's connections that are ready, oldest first. From here to `came` it is `door` that guards */
@@ -243,7 +244,7 @@ static void finish(Tcp *c, int err)
     if (c->state == SYN_RCVD) c->orphan = true; /* (a listener's, that never got as far as being accepted) */
     c->state = CLOSED;
     if (err && !c->err) c->err = err;
-    unset(&c->resend_at), unset(&c->probe_at), unset(&c->end_at), unset(&c->ack_at), unset(&c->alive_at);
+    unset(&c->resend_at), unset(&c->probe_at), unset(&c->end_at), unset(&c->ack_at), unset(&c->alive_at), unset(&c->held_at);
     c->news = true;
     wq_wake(&c->rwait, ALL), wq_wake(&c->wwait, ALL), wq_wake(&c->cwait, ALL);
     spin_acquire(&table);
@@ -300,6 +301,10 @@ static void output(Tcp *c, bool force)
             if (n > c->mss && n < left) n -= n % c->mss;
             fin = c->wr_shut && n == left;
             if (!n && !fin) break;
+            if ((c->corked || c->more) && n < c->mss && n == left && !fin && !force) { /* for a fifth of a second, as Linux */
+                if (!set(&c->held_at)) timer(&c->held_at, now_ns() + 200 * MS);
+                break;
+            }
             if (out && out + n > c->cwnd) break;
             if (flight && n < c->mss && n < left) break; /* the window's last crumbs: more of it comes with an acknowledgement */
         }
@@ -314,11 +319,11 @@ static void output(Tcp *c, bool force)
             atomic_fetch_add(&n_again, k);
         } else {
             if (!c->timed_at && c->mode == STEADY) c->timed_at = now_ns(), c->timed_seq = seq + n + fin;
-            c->snd_nxt += n + fin, c->fin_sent = fin;
+            c->snd_nxt += n + fin, c->fin_sent = fin, unset(&c->held_at);
         }
     }
     if (sent) ip_push();
-    bool waiting = c->s_len && c->snd_nxt == c->snd_una && !set(&c->resend_at); /* data, and a window that lets none of it go */
+    bool waiting = c->s_len && c->snd_nxt == c->snd_una && !set(&c->resend_at) && !set(&c->held_at); /* data, and a window that lets none of it go */
     if (!waiting) unset(&c->probe_at);
     else if (!set(&c->probe_at)) timer(&c->probe_at, now_ns() + c->rto);
 }
@@ -677,6 +682,10 @@ static void due(Tcp *c, uint64_t now) /* its lock held */
     }
     if ((t = set(&c->ack_at)) && now >= t) unset(&c->ack_at), c->hasty = true, ack(c);
     if ((t = set(&c->probe_at)) && now >= t) unset(&c->probe_at), output(c, true);
+    if ((t = set(&c->held_at)) && now >= t) {
+        const bool corked = c->corked;
+        unset(&c->held_at), c->corked = c->more = false, output(c, false), c->corked = corked;
+    }
     if ((t = set(&c->alive_at)) && now >= t) {
         if (c->state < ESTABLISHED || c->state == TIME_WAIT || !c->alive) unset(&c->alive_at);
         else if (c->s_len || set(&c->resend_at)) timer(&c->alive_at, now + c->idle); /* what waits for an answer finds out by itself */
@@ -713,7 +722,7 @@ static void ticker(void *)
         atomic_store(&tick_idle, true);
         uint64_t now = now_ns(), f = spin_lock(&table);
         for (Tcp *c = conns; c && n < (int)countof(late); c = c->next) {
-            uint64_t t[] = {atomic_load(&c->resend_at), atomic_load(&c->probe_at), atomic_load(&c->end_at), atomic_load(&c->ack_at)};
+            uint64_t t[] = {atomic_load(&c->resend_at), atomic_load(&c->probe_at), atomic_load(&c->end_at), atomic_load(&c->ack_at), atomic_load(&c->held_at)};
             bool now_due = false;
             for (unsigned i = 0; i < countof(t); i++) any |= t[i] != 0, now_due |= t[i] && now >= t[i];
             const uint64_t ask = atomic_load(&c->alive_at);
@@ -921,7 +930,7 @@ static long unwritable(Tcp *c) /* why nothing more can be written, or 0 */
     if (c->state == SYN_SENT || c->state == SYN_RCVD) return -ENOTCONN;
     return c->wr_shut || (c->state != ESTABLISHED && c->state != CLOSE_WAIT) ? -EPIPE : 0;
 }
-long tcp_write(Tcp *c, uint64_t ubuf, uint64_t n, bool nonblock)
+long tcp_write(Tcp *c, uint64_t ubuf, uint64_t n, bool nonblock, bool more)
 {
     const uint64_t end = until(c->patience[1]);
     uint64_t done = 0, f = spin_lock(&c->lock);
@@ -954,7 +963,7 @@ long tcp_write(Tcp *c, uint64_t ubuf, uint64_t n, bool nonblock)
             break;
         }
         if (unwritable(c)) continue; /* meanwhile: it is not to go after all */
-        c->s_len += take, done += take;
+        c->s_len += take, done += take, c->more = more;
         output(c, false);
     }
     if (!done && r && r == -c->err) c->err = 0; /* told once; if some went, the next call tells */
@@ -1005,6 +1014,9 @@ void tcp_want(Tcp *c, TcpWant what, uint64_t v)
     case TCP_GAP: c->gap = v; break;
     case TCP_MOST: c->most = (int)v; break;
     case TCP_ALIVE: c->alive = v; break;
+    case TCP_CORK:
+        if (!(c->corked = v)) c->more = false, output(c, false);
+        break;
     }
     if (c->state >= ESTABLISHED && c->state != TIME_WAIT && (what == TCP_ALIVE || what == TCP_IDLE)) heard(c);
     if (c->writable && ROOMY(c)) wq_wake(&c->wwait, ALL), c->writable = false;

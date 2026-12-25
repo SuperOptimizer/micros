@@ -56,6 +56,8 @@ int main(void)
             }
         } else if (sscanf(line, "over %199s %u %u %u", a, &x, &y, &z) == 4)
             fill(x, y, z), ok = (fd = open(a, O_WRONLY | past | (step % 4 > 1 ? O_SYNC : 0))) >= 0 && lseek(fd, x, SEEK_SET) == x && (step % 4 > 1 ? write(fd, buf, y) == y && !close(fd) : all(fd, y));
+        else if (sscanf(line, "punch %199s %u %u", a, &x, &y) == 3) /* FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE */
+            ok = (fd = open(a, O_WRONLY)) >= 0 && !syscall(285, (long)fd, 3l, (long)x, (long)y) && !fsync(fd) && !close(fd);
         else if (sscanf(line, "cut %199s %u", a, &x) == 2)
             ok = (fd = open(a, O_WRONLY)) >= 0 && !ftruncate(fd, x) && !fsync(fd) && !close(fd);
         else if (sscanf(line, "unlink %199s", a) == 1)

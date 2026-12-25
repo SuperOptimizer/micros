@@ -1031,6 +1031,7 @@ static bool apply(Ext4 *x, const MfsRec *r)
         return take(x, r->u.map.disk, r->u.map.count, true) &&
                (piece(n, (Piece4){r->u.map.at, r->u.map.disk, r->u.map.count, false}, piece_after(n, r->u.map.at)) || fail(x, "no memory"));
     case MFS_CUT: return n->is == ABSENT || (pieces(x, n) && cut(x, n, r->u.cut.at, ~0ull, false, false));
+    case MFS_PUNCH: return n->is == ABSENT || (pieces(x, n) && cut(x, n, r->u.punch.at, r->u.punch.at + r->u.punch.count, false, false));
     case MFS_TARGET: return n->is == ABSENT || put_link(x, n, r->u.target.s, r->arg);
     case MFS_ATTR: return n->is == ABSENT || put_attr(x, n, r->u.attr.s, r->arg, (const uint8_t *)r->u.attr.s + r->arg, r->u.attr.size, true);
     case MFS_UNATTR: return n->is == ABSENT || put_attr(x, n, r->u.unattr.s, r->arg, nullptr, 0, false);

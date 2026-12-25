@@ -939,6 +939,24 @@ long file_fill(Node *n, uint64_t off, uint64_t end, bool over)
     }
     return 0;
 }
+long file_punch(Node *n, uint64_t off, uint64_t end)
+{
+    const uint64_t a = blocks(off), b = end >= n->size ? blocks(n->size) : end / PAGE;
+    long r = a > b ? file_fill(n, off, end, true) : off % PAGE ? file_fill(n, off, a * PAGE, true) : 0;
+    if (r || a >= b) return r;
+    if (end < n->size && end % PAGE && (r = file_fill(n, b * PAGE, end, true))) return r;
+    rw_lock(&n->lock, true);
+    if (atomic_load(&n->vol->failed)) r = -EIO;
+    else {
+        drop(n, a, b);
+        mutex_lock(&n->vol->lock);
+        if (!map_punch(n, a, b)) r = -ENOMEM;
+        n->mtime = n->ctime = wall_ns(), log_inode(n);
+        mutex_unlock(&n->vol->lock);
+    }
+    rw_unlock(&n->lock);
+    return r;
+}
 long file_direct_write(Node *n, uint64_t buf, uint64_t len, uint64_t off) { AGAIN(direct_write(n, buf + all, len - all, off + all), true); }
 void file_drop(Node *n) { drop(n, 0, blocks(n->size)); }
 long file_truncate(Node *n, uint64_t size)

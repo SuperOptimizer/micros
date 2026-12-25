@@ -1612,7 +1612,7 @@ long proc_exec(Frame *f, int dirfd, uint64_t upath, uint64_t uargv, uint64_t uen
     char *was = p->exe;
     const uint64_t there = space_there(old);
     fl = spin_lock(&p->sig); /* (others look: proc_part) */
-    p->execing--, p->ran = true;
+    p->execing--, p->ran = true, p->barriers = 0;
     p->peak[0] = MAX(p->peak[0], there);
     p->space = s, p->exe = exe, cred.groups = p->cred.groups, p->cred = cred;
     if (cred.raised) p->pdeath = 0;

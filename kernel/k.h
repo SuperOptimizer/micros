@@ -570,6 +570,7 @@ typedef struct Blk {
     int (*flush)(struct Blk *b); /* what has been written stays written if the power goes */
     int (*trim)(struct Blk *b, const BlkRun *r, uint32_t n); /* what is in these runs of blocks, BLK_RUNS at most, is wanted by nobody, and what is read there
                                     from now on may be anything. 0; -1: the disk would not; -2: it has not answered, and may do it yet. null: it knows nothing of this */
+    uint32_t ahead; /* what BLKRASET said, or 0: it changes nothing */
     uint32_t trim_unit; /* what it can forget is so many blocks at a time (a power of two), from a multiple of that on; less has no effect */
     void *dev;
     struct Blk *next;
@@ -862,8 +863,8 @@ Tcp *tcp_accept(Tcp *c, bool nonblock, long *err);
 enum { READ_NOWAIT = 1, READ_ALL = 2, READ_PEEK = 4 }; /* all: it waits for n bytes, not just for some; peek: what is read stays there */
 long tcp_read(Tcp *c, uint64_t ubuf, uint64_t n, unsigned how, uint64_t before); /* into the calling process's memory. before: how much the same call
                                                                      has read already; a peek goes on after that, and an error is left for the next call */
-long tcp_write(Tcp *c, uint64_t ubuf, uint64_t n, bool nonblock);
-typedef enum { TCP_SMOST, TCP_RMOST, TCP_RPATIENCE, TCP_WPATIENCE, TCP_HARD, TCP_ALIVE, TCP_IDLE, TCP_GAP, TCP_MOST } TcpWant;
+long tcp_write(Tcp *c, uint64_t ubuf, uint64_t n, bool nonblock, bool more);
+typedef enum { TCP_SMOST, TCP_RMOST, TCP_RPATIENCE, TCP_WPATIENCE, TCP_HARD, TCP_ALIVE, TCP_CORK, TCP_IDLE, TCP_GAP, TCP_MOST } TcpWant;
 void tcp_want(Tcp *c, TcpWant what, uint64_t v); /* what a socket's options say of it; times in ns */
 bool tcp_listens(const Tcp *c), tcp_over(const Tcp *c);
 uint32_t tcp_left(Tcp *c, bool out);
@@ -903,7 +904,7 @@ bool initrd_next(uint64_t *pos, InitrdFile *f); /* the file at *pos (0 at first)
 
 /* What Linux's system calls answer when they fail, negated. ERESTART, ENOHAND and EREST never reach a program, but who traces it sees them, by Linux's numbers: a call
    that a signal interrupted before it did anything, to be made again or to fail with EINTR (sig.c). */
-enum { EPERM = 1, ENOENT = 2, ESRCH = 3, EINTR = 4, EIO = 5, ENXIO = 6, E2BIG = 7, ENOEXEC = 8, EBADF = 9, ECHILD = 10, EAGAIN = 11, ENOMEM = 12,
+enum { EPERM = 1, ENOENT = 2, ESRCH = 3, EINTR = 4, EIO = 5, ENXIO = 6, E2BIG = 7, ENOEXEC = 8, EBADR = 53, EBADF = 9, ECHILD = 10, EAGAIN = 11, ENOMEM = 12,
        EACCES = 13, EFAULT = 14, ENOTBLK = 15, EBUSY = 16, EEXIST = 17, EXDEV = 18, EROFS = 30, ENODEV = 19, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ENFILE = 23,
        EMFILE = 24, ENOTTY = 25, ETXTBSY = 26, EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EPIPE = 32, ESTALE = 116, EDOM = 33, ERANGE = 34, EDEADLK = 35, ENAMETOOLONG = 36, ENOLCK = 37, ENOSYS = 38, ENODATA = 61,
        ENOTEMPTY = 39, ELOOP = 40, EOVERFLOW = 75, ENOTSOCK = 88, EDESTADDRREQ = 89, EMSGSIZE = 90, EPROTOTYPE = 91, EPROTONOSUPPORT = 93, EOPNOTSUPP = 95,
@@ -979,6 +980,7 @@ void files_exec(Files *fs);      /* exec: those marked close-on-exec go */
 File *fd_get(Proc *p, uint64_t fd); /* with a reference, for file_put; or null */
 void file_put(File *f);
 Place file_place(File *f); /* (no reference) */
+bool file_zeroes(File *f); /* /dev/zero */
 bool file_only_place(File *f); /* it was opened with O_PATH */
 bool file_sealed(File *f); /* against being written to */
 bool node_shares(File *f, bool write); /* does mmap with MAP_SHARED give the file itself? */
@@ -1199,6 +1201,7 @@ struct Proc {
     int stopsig;
     int parting;    /* the signal its end is to its parent: SIGCHLD, unless clone says another, or none */
     uint32_t halts; /* (sig) how many times it has been */
+    uint8_t barriers; /* membarrier: what it has registered for */
     bool ran;       /* it has started a program: its parent leaves its group alone */
     bool killed;    /* SIGKILL has come */
     int execing;    /* (sig) threads of it that are just starting a program: whom it may be traced by is settled then */
@@ -1370,6 +1373,8 @@ void library_trim(void); /* after a process may have given some back */
 /* areas.c: the space's lock held. shared, at, off: as mmap was told */
 void area_add(Space *s, uint64_t start, uint64_t end, uint32_t prot, bool shared, Place at, uint64_t off);
 enum { AREA_GROWS = 16 /* a stack of the program's own: what is touched below it becomes part of it (MAP_GROWSDOWN) */, AREA_READ = 8 /* with prot: it may never be written to: a file that was opened only to be read, mapped shared */, MOST_AREAS = 65530 };
+long node_punch(struct File *f, struct Node *n, uint64_t off, uint64_t end); /* fs.c: nothing is there any more: a hole */
+bool area_file(Space *s, uint64_t at, Place *file, uint64_t *off, uint64_t *end); /* what is mapped there, with references, and where in it, up to `end`; or false */
 bool area_read(const Space *s, uint64_t start, uint64_t end), area_shared(const Space *s, uint64_t start, uint64_t end); /* is some of it so? */
 void area_remove(Space *s, uint64_t start, uint64_t end), area_protect(Space *s, uint64_t start, uint64_t end, uint32_t prot);
 void area_move(Space *s, uint64_t start, uint64_t old, uint64_t to, uint64_t len);

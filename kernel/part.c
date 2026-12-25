@@ -236,8 +236,8 @@ static long blk_ioctl(File *f, uint64_t what, uint64_t arg)
     case 0x1268: case 0x127b: v = b->block_size; return copy_out(arg, &v, 4) ? -EFAULT : 0; /* BLKSSZGET, BLKPBSZGET */
     case 0x125e: case 0x127a: return copy_out(arg, &(int){0}, 4); /* BLKROGET, BLKALIGNOFF */
     case 0x127e: return copy_out(arg, &(uint16_t){0}, 2);         /* BLKROTATIONAL */
-    case 0x1263: case 0x1265: v = 256; break;  /* BLKRAGET, BLKFRAGET: how much is read ahead is not to be chosen */
-    case 0x1262: case 0x1264: return can(CAP_SYS_ADMIN) ? 0 : -EACCES;
+    case 0x1263: case 0x1265: v = b->ahead ? b->ahead - 1 : 256; break;  /* BLKRAGET, BLKFRAGET: how much is read ahead is not to be chosen, but what was asked for is told */
+    case 0x1262: case 0x1264: return can(CAP_SYS_ADMIN) ? b->ahead = (uint32_t)MIN(arg, 1u << 30) + 1, 0 : -EACCES;
     case 0x1278: case 0x1279: return copy_out(arg, &(uint32_t){PAGE}, 4); /* BLKIOMIN, BLKIOOPT */
     case 0x1267: return copy_out(arg, &(uint16_t){2560}, 2);      /* BLKSECTGET */
     case 0x125f: return rescan(b);             /* BLKRRPART */

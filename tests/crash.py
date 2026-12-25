@@ -59,6 +59,9 @@ class Model:  # the tree as it should be: name -> [contents, its attribute], Non
         elif op == "over":
             f = t[a]
             f[0] = f[0][: n[0]] + pattern(n[0], n[1], n[2]) + f[0][n[0] + n[1] :]
+        elif op == "punch":
+            f = t[a]
+            f[0] = f[0][: n[0]] + bytes(max(0, min(n[1], len(f[0]) - n[0]))) + f[0][n[0] + n[1] :]
         elif op == "cut":
             t[a][0] = t[a][0][: n[0]].ljust(n[0], b"\0")
         elif op in ("unlink", "rmdir"):
@@ -88,7 +91,7 @@ def invent(rnd, steps):
         serial += 1
         new = rnd.choice([d + "/" for d in dirs] + [""] * 3) + "f%d" % serial
         size = rnd.choice([rnd.randrange(1, 300), rnd.randrange(1, 40000), rnd.randrange(1, 900000)])
-        salt, op = rnd.randrange(1 << 18), rnd.randrange(24)
+        salt, op = rnd.randrange(1 << 18), rnd.randrange(26)
         total = sum(len(v[0]) for v in m.t.values() if v)
         a = rnd.choice(files) if files else None
         if total > 5 << 20 or len(files) > 60:
@@ -97,6 +100,10 @@ def invent(rnd, steps):
             s = "replace %s %d %d" % (new, size, salt)
         elif op == 2:
             s = "replace %s %d %d" % (a, size, salt)
+        elif op > 23:  # a hole, mostly of whole blocks
+            b = rnd.choice(raw) if raw and op == 25 else a
+            at = rnd.randrange(len(m.t[b][0]) + 1) & (-4096 if rnd.random() < 0.7 else -1)
+            s = "punch %s %d %d" % (b, at, rnd.choice([4096 * rnd.randrange(1, 40), rnd.randrange(1, 100000)]))
         elif op > 21:  # an attribute, or none any more; now and then one that needs a block of its own
             s = "mark %s %d %d" % (a, rnd.choice([0, rnd.randrange(1, 40), rnd.randrange(1, 3500)]), salt)
         elif op > 17:  # nothing but whole blocks, past the cache
@@ -157,7 +164,7 @@ def excused(s, name, now, old, new):  # what a step under way may have made of o
         return now is not None and new.startswith(now)  # (the whole blocks go first when they go past the cache)
     if op in ("append", "behind"):
         return now is not None and new.startswith(now) and now.startswith(old or b"")
-    return op == "over" and now is not None and mixed(now, old, new)
+    return op in ("over", "punch") and now is not None and mixed(now, old, new)
 
 
 def compare(v, before, after, s):  # None, or what is wrong

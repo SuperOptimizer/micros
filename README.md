@@ -103,7 +103,7 @@ real machine" is how to try, and what it will and will not do to the machine.
   state, siginfo) and return through `rt_sigreturn`; masks, pending and waiting (`sigsuspend`, `sigtimedwait`); kill to
   a process, a group or one thread; SIGCHLD, SIGPIPE, faults a handler can catch; calls cut short with `EINTR` or made
   again (`SA_RESTART`), with what is left of their time; `alarm` and all interval timers, also by processor time used; real-time signals wait in line; `SIGIO` (`kernel/sigio.c`).
-  No core files are written.
+  A program that a signal ends leaves a core file, where `ulimit -c` allows it (`kernel/core.c`; `core_pattern` as on Linux, but for one that names a program).
 - **Files on disks:** volumes in our own format (`include/mfs.h`), found on any GPT partition, or disk without
   partitions, by their own mark, and put at `/LABEL`; no other partition is touched, and finding one writes nothing
   (`mount=off` leaves them alone too). They hold what the tree in memory does, and every call works on them alike.
@@ -146,16 +146,18 @@ real machine" is how to try, and what it will and will not do to the machine.
   Linux (`BLKRRPART`).
 - **Mounts as on Linux:** beside volumes, `tmpfs` (`size=` is shown, not held to), `proc`, `sysfs`, `devtmpfs`, `devpts` and `cgroup2`; a directory in a second place
   (`MS_BIND`, with what is mounted below it or not), one moved, read-only or without devices, programs or setuid; what is mounted at one place showing up at others
-  (shared, slave, private), `umount` of what is still in use (`MNT_DETACH`), `pivot_root`. A process may have mounts of its own (`unshare`, `clone` and `setns` with
+  (shared, slave, private), `umount` of what is still in use (`MNT_DETACH`), `pivot_root`; also in steps, by open files (`fsopen`, `fsmount`, `open_tree`, `move_mount`, `mount_setattr`; `kernel/mountfd.c`). A process may have mounts of its own (`unshare`, `clone` and `setns` with
   `CLONE_NEWNS`). `root=nvme0n1p2`, or `root=LABEL=name`, on the command line makes a volume `/`, and `init=` says which program on it is first.
 - **For a service manager:** control groups (`cgroup2`: what belongs together, whether any of it still runs, ending all of it; and how much it may have, of memory, of threads, of a
   processor's time: `memory.max`, `pids.max`, `cpu.max` and what goes with them. `cpu.weight` is the length of its threads' turns, not a share for all of them together; what files on disks have in the cache is on nobody's account), `inotify`, netlink (events of devices, among programs as well; the cards, addresses and routes, to be asked for, set and heard about; which sockets there are), what the kernel has said
   (`/dev/kmsg`, `/proc/kmsg`, `syslog`), timers that say when the clock is set.
 - **Files in memory:** a tree filled from the initrd (a tar archive inside the loader, read in place until a file is
   written): directories, symbolic and hard links, rename, truncate, stat, the `*at` calls; descriptors with dup, fcntl
-  and close-on-exec; pipes, with `splice`, `tee` and `vmsplice` (`kernel/pipe.c`; what goes through them is copied); files without a name until they get one (`O_TMPFILE`), holes and where they are (`fallocate`, `SEEK_HOLE`); `/dev/null`, `zero`, `random`, `tty`; poll, select and epoll (level, edge, one-shot, one inside another), eventfd. Mapping a file gives a private copy
+  and close-on-exec; pipes, with `splice`, `tee` and `vmsplice` (`kernel/pipe.c`; what goes through them is copied); files without a name until they get one (`O_TMPFILE`), holes and where they are (`fallocate`, `SEEK_HOLE`), leases (`kernel/lease.c`), files by handle on volumes; `/dev/null`, `zero`, `random`, `tty`; poll, select and epoll (level, edge, one-shot, one inside another), eventfd. Mapping a file gives a private copy
   of it, or with `MAP_SHARED` its own pages, to write to as well; `memfd_create` makes a file without a name, which can be sealed. A file on a volume that is mapped shared (`kernel/share.c`) is the disk cache's own
   pages: whoever reads, writes or maps it sees the same at once, and what is written through a mapping goes to the disk like everything else, after some seconds or at `msync` or `fsync`.
+- **`io_uring`** (`kernel/uring.c`): files, sockets, times, requests that hang together, giving up. Not: buffers that the ring chooses, `splice`, several answers to one `accept` or `recv`. It is there for programs
+  that ask for it: with one request at a time a plain call is as fast, and for many on a fast disk threads with plain calls are faster still.
 - **Sockets within the machine** (`AF_UNIX`, `kernel/local.c`): streams, packets (`SOCK_SEQPACKET`) and datagrams, by a name in the tree or in none (Linux's "abstract" ones), or as a `socketpair`;
   open files that go along with what is written (`SCM_RIGHTS`), who is at the other end (`SO_PEERCRED`) or sent it (`SO_PASSCRED`), timeouts. And a process as an open file, to wait for its end with `poll` (`pidfd_open`).
 - **`/proc`, as much as our tools ask for:** `cpuinfo` (with the features under Linux's names, which is how
@@ -175,7 +177,7 @@ real machine" is how to try, and what it will and will not do to the machine.
   down, by netlink or `ioctl`, several cards at once (`kernel/ifaces.c`); packets as they come and go with a BPF filter (`AF_PACKET`), raw IP and echo sockets
   (`kernel/packet.c`); `/proc/net` and `sock_diag`, for `ss` and `ip`. A datagram may have all of its 65507 bytes: what is too long for the way
   goes in pieces and is put together again (`kernel/pieces.c`; 4 MiB at most wait for the rest). Sockets' options that do something: timeouts, the size of the buffers (up to 1 MiB), `SO_KEEPALIVE`
-  with its three times, `SO_LINGER` with none, TTL and kind of service, both also told with a datagram, as are its card, address and time. UDP-Lite there is not. Groups of IPv4's are joined by socket, and switches and routers told (IGMP, version 3, and 2 or 1 if asked so;
+  with its three times, `SO_LINGER` with none, `UDP_CORK`, TTL and kind of service, both also told with a datagram, as are its card, address and time. UDP-Lite. `tcpdump` listens by memory it shares with the kernel (`PACKET_RX_RING`). Groups of IPv4's are joined by socket, and switches and routers told (IGMP, version 3, and 2 or 1 if asked so;
   `kernel/igmp.c`); from chosen senders only, that is not there. **IPv6** (`kernel/ndp.c`): a card in use has a link-local address, asks for a router, and makes itself an address of each network that the router
   names (SLAAC; from the card's number, with no temporary ones), with routes, the MTU and, for `/proc/net/pnp`, whom to ask for names; an address is tried for a second before
   it is used, and not used if another machine has it. Groups are joined and switches told (MLDv2); a router that says "too big" is believed, for IPv4 as well. `/proc/sys/net/ipv6` has
@@ -252,7 +254,7 @@ alone can have all of these to itself, but mounts and users only the whole proce
 **Ubuntu itself starts, too:** with a whole Ubuntu 24.04 on a volume, and `root=LABEL=ubuntu init=/sbin/init` on the command line, its own systemd takes over: journald, udevd, resolved, logind, D-Bus,
 rsyslog and cron run, no unit fails, and one can log in on the screen, where Alt and F2 have a second login, and on the serial console. udev finds the disks (`/dev/disk/by-id`) and names the card (`enp0s4`), systemd-networkd gets it an address by DHCP and tells
 resolved whom to ask for names, and `ssh` gets in. From Ubuntu's archive come and work, among others, gcc, cmake, gdb, strace, git, Go, Node, Python (nearly all of
-its own tests of what it asks of a kernel pass; not those of UDP-Lite and `F_NOTIFY`), PostgreSQL, nginx, Redis and SQLite. In QEMU without KVM that takes 4 to 5 s, and `systemctl poweroff` stops all of it in order. The volume can be
+its own tests of what it asks of a kernel pass), PostgreSQL, nginx, Redis and SQLite. In QEMU without KVM that takes 4 to 5 s, and `systemctl poweroff` stops all of it in order. The volume can be
 one of ours (`tools/mfs.py`) or an ext4.
 
 `bench` (`tests/glibc/bench.c`, in the initrd) says what the kernel's everyday work costs, and runs on Linux as well. Under the same QEMU without KVM, against
@@ -431,6 +433,7 @@ requeue is written and not tested: the C library the tests are linked against do
     kernel/nses.c        namespaces: users and what they are called in each, the machine's names, and how one gets into another
     kernel/seccomp.c     which system calls a thread may still make; bpf.c: the programs that say so, and which packets a socket gets
     kernel/trace.c       ptrace: one process looks after another's threads
+    kernel/core.c        core files; lease.c: leases; mountfd.c: mounting by open files
     kernel/sig.c         signals and alarms; sigio.c: those that say that a file is ready; futex.c: what the C library's locks sleep on
     kernel/fs.c          the file tree, descriptors and the file system calls; pipe.c: pipes; initrd.c: the archive it starts as;
                          mount.c: what is mounted where, and for whom; inotify.c: who hears of what happens to files; kmsg.c: what the kernel has said
@@ -440,6 +443,7 @@ requeue is written and not tested: the C library the tests are linked against do
     user/vol.c           volumes from within, for people; tests/glibc/mount.c: what they are put through
     kernel/locks.c       locks on files
     kernel/xhci.c        the USB controller; usb.c: hubs and keyboards; tests/keyboard.py types on one; tests/screens.py, screen.py, tests/glibc/screen.c: what is on the screen
+    kernel/uring.c       io_uring; aio.c: libaio's calls, each done at once
     kernel/epoll.c       epoll and eventfd; tty.c: the terminal
     kernel/test.c        the self tests; tests/run.sh runs them; tools/mkdisk.py makes their disk
     tools/mfs.py         volumes from Linux; tests/crash.py: the power cuts (tests/glibc/crash.c is what is interrupted); tests/ext4.sh, ext4.py, ext4attrs.py: ext4, by Linux's tools

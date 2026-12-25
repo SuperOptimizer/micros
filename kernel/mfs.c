@@ -404,6 +404,34 @@ void map_cut(Node *n, uint64_t at)
     if (r) r->u.cut.at = at;
 }
 
+bool map_punch(Node *n, uint64_t at, uint64_t end)
+{
+    uint32_t i = ext_after(n, at);
+    bool any = false;
+    if (i && n->ext[i - 1].at + n->ext[i - 1].count > at) i--;
+    while (i < n->next && n->ext[i].at < end) {
+        Ext was = n->ext[i], *e;
+        const uint64_t a = MAX(was.at, at), b = MIN(was.at + was.count, end);
+        if (a > was.at && b < was.at + was.count) { /* one becomes two */
+            if (n->next == n->cext) {
+                uint32_t c = 2 * n->cext;
+                Ext *w = kmalloc(c * sizeof *w);
+                if (!w) return false;
+                memcpy(w, n->ext, n->next * sizeof *w), kfree(n->ext), n->ext = w, n->cext = c;
+            }
+            memmove(n->ext + i + 1, n->ext + i, (n->next++ - i) * sizeof *n->ext);
+        }
+        e = &n->ext[i];
+        any = true, give_up(n->vol, was.disk + (a - was.at), b - a), n->nmapped -= b - a;
+        if (a > was.at) e++->count = a - was.at, i++;
+        if (b < was.at + was.count) *e = (Ext){b, was.disk + (b - was.at), was.at + was.count - b}, i++;
+        else if (a == was.at) memmove(e, e + 1, (--n->next - i) * sizeof *e);
+    }
+    MfsRec *r = any ? record_of(n, MFS_PUNCH, 0, n->ino, offsetof(MfsRec, u) + sizeof r->u.punch) : nullptr;
+    if (r) r->u.punch.at = at, r->u.punch.count = end - at;
+    return true;
+}
+
 bool vol_node(Vol *v, Node *n) /* false: there is no number left for it */
 {
     mutex_lock(&v->lock);
@@ -634,6 +662,10 @@ static const char *apply(Load *l, const uint8_t *p, size_t len) /* null, or what
         case MFS_CUT:
             if (room < sizeof r->u.cut) return "a short record";
             if (n) map_cut(n, r->u.cut.at);
+            break;
+        case MFS_PUNCH:
+            if (room < sizeof r->u.punch || r->u.punch.count > ~0ull - r->u.punch.at) return "a short record";
+            if (n && !map_punch(n, r->u.punch.at, r->u.punch.at + r->u.punch.count)) return "no memory";
             break;
         case MFS_TARGET:
             if (room < r->arg) return "a short record";

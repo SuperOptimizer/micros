@@ -129,6 +129,16 @@ bool area_shared(const Space *s, uint64_t start, uint64_t end)
     for (const Area *a = s->areas; a && a->start < end && !any; a = a->next) any = a->end > start && a->shared;
     return any;
 }
+bool area_file(Space *s, uint64_t at, Place *file, uint64_t *off, uint64_t *end)
+{
+    mutex_lock(&s->lock);
+    const Area *a = s->areas;
+    while (a && a->end <= at) a = a->next;
+    const bool r = a && a->start <= at && a->at.n;
+    if (r) *file = ref(a->at), *off = a->off + (at - a->start), *end = a->end;
+    mutex_unlock(&s->lock);
+    return r;
+}
 AreaSeen *areas_see(Space *s, size_t *n) /* the lock not held: a copy, to be let go of with areas_seen */
 {
     AreaSeen *v = nullptr;

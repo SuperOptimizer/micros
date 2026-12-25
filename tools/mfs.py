@@ -19,7 +19,7 @@ import zlib
 
 BLOCK = 4096
 MAGIC, CHUNK_MAGIC, MORE, CHUNK_BLOCKS = 0x316C6F7673666D, 0x474F4C4D, 1, 256
-INODE, MAP, CUT, TARGET, NAME, UNNAME, ATTR, UNATTR = range(1, 9)
+INODE, MAP, CUT, TARGET, NAME, UNNAME, ATTR, UNATTR, PUNCH = range(1, 10)
 SUPER, CHUNK, HEAD = struct.Struct("<QIIQQQQQ16s32s"), struct.Struct("<QQQIIIIQQQ"), struct.Struct("<HHIQ")
 
 
@@ -162,6 +162,10 @@ class Volume:
                 a, = struct.unpack_from("<Q", d)
                 if f is not None:
                     f.ext = [(x, y, min(n, a - x)) for x, y, n in f.ext if x < a]
+            elif kind == PUNCH:
+                a, n = struct.unpack_from("<QQ", d)
+                if f is not None:
+                    f.ext = [e for x, y, m in f.ext for e in ((x, y, min(m, a - x)), (max(x, a + n), y + max(a + n - x, 0), min(m, x + m - a - n))) if e[2] > 0]
             elif kind == TARGET:
                 if f is not None:
                     f.target, f.size = d[:arg], arg

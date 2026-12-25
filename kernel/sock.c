@@ -329,7 +329,7 @@ static long sock_tx(File *f, uint64_t ubuf, uint64_t n, uint64_t flags, Ip ip, u
 {
     Sock *s = f->priv;
     if (s->type == DGRAM) return udp_tx(s, &(Where){.at = ubuf, .left = n}, n, ip, port, 0, -1, -1, flags & 0x8000);
-    long r = tcp_write(s->tcp, ubuf, n, (f->flags & O_NONBLOCK) || (flags & MSG_DONTWAIT));
+    long r = tcp_write(s->tcp, ubuf, n, (f->flags & O_NONBLOCK) || (flags & MSG_DONTWAIT), flags & 0x8000);
     Thread *t = this_thread();
     if (r == -EPIPE && !(flags & MSG_NOSIGNAL)) sig_send(t->proc, t->tid, 13 /* SIGPIPE */, nullptr);
     return r;
@@ -510,6 +510,7 @@ static long tcp_option(Sock *s, uint64_t level, uint64_t opt, uint64_t at, uint6
     if (level == 1 && (opt == 7 || opt == 32 || opt == 8 || opt == 33)) tcp_want(s->tcp, opt == 7 || opt == 32 ? TCP_SMOST : TCP_RMOST, v[0] < 0 ? 0 : 2ull * (uint32_t)v[0]);
     if (level == 1 && opt == 13) tcp_want(s->tcp, TCP_HARD, len >= 8 && v[0] && !v[1]);
     if (level == 1 && opt == 9) tcp_want(s->tcp, TCP_ALIVE, v[0] != 0);
+    if (level == 6 && opt == 3) tcp_want(s->tcp, TCP_CORK, v[0] != 0);
     if (level == 6 && opt >= 4 && opt <= 6) {
         if (v[0] < 1 || v[0] > (opt == 6 ? 127 : 32767)) return -EINVAL;
         tcp_want(s->tcp, opt == 4 ? TCP_IDLE : opt == 5 ? TCP_GAP : TCP_MOST, opt == 6 ? (uint64_t)v[0] : (uint64_t)v[0] * S);
@@ -565,7 +566,7 @@ static long sock_msg(File *f, uint64_t umsg, uint64_t flags, bool send)
         cut = (uint64_t)r > room, total = cut && !(flags & MSG_TRUNC) ? (long)room : r;
     } else for (uint64_t i = 0; i < m.iovlen; i++) {
         if (copy_in(v, m.iov + 16 * i, 16)) return total ? total : -EFAULT;
-        r = send ? sock_tx(f, v[0], v[1], flags, 0, 0) : sock_rx(f, v[0], v[1], flags | MSG_TRUNC | (total && !(flags & MSG_WAITALL) ? MSG_DONTWAIT : 0), m.name, umsg + 8, (uint64_t)total);
+        r = send ? sock_tx(f, v[0], v[1], flags | (s->tcp && i + 1 < m.iovlen ? 0x8000 : 0) /* they go together */, 0, 0) : sock_rx(f, v[0], v[1], flags | MSG_TRUNC | (total && !(flags & MSG_WAITALL) ? MSG_DONTWAIT : 0), m.name, umsg + 8, (uint64_t)total);
         if (r < 0 && !total) return r;
         if (r < 0) break;
         total += r;

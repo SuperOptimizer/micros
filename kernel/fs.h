@@ -71,7 +71,7 @@ struct Node {
     Node *vnext, **vprev; /* everything on the volume (vol->lock) */
     Ext *ext;             /* where its blocks are, by `at`; changed with both `lock` and vol->lock held */
     uint32_t next, cext;
-    uint64_t nmapped, dsize; /* blocks in all of them; the size the disk has been told, which counts only what has been written there */
+    uint64_t nmapped, dsize; /* blocks in all of them (or, in memory, pages it has); the size the disk has been told, which counts only what has been written there */
     _Atomic uint32_t over;   /* cache.c: programs' memory is being written straight over some of it: nothing of it that is not in the cache may come there */
     struct Share *shares;    /* share.c: who has it mapped (lock) */
     uint32_t nwriting;       /* and of them, how many may write to it */
@@ -282,7 +282,7 @@ void netlink_uevent(const char *t, size_t n); /* the kernel says that to all who
 
 /* inotify.c: what happens to files. Not with a spinlock held, unless nobody can listen */
 enum { IN_ACCESS = 1, IN_MODIFY = 2, IN_ATTRIB = 4, IN_CLOSE_WRITE = 8, IN_CLOSE_NOWRITE = 0x10, IN_OPEN = 0x20, IN_MOVED_FROM = 0x40, IN_MOVED_TO = 0x80, IN_CREATE = 0x100, IN_DELETE = 0x200, IN_DELETE_SELF = 0x400,
-       IN_MOVE_SELF = 0x800, IN_ALL = 0xfff, IN_Q_OVERFLOW = 0x4000, IN_IGNORED = 0x8000, IN_MASK_CREATE = 1 << 28, IN_MASK_ADD = 1 << 29, IN_ISDIR = 1 << 30 };
+       IN_MOVE_SELF = 0x800, IN_ALL = 0xfff, IN_Q_OVERFLOW = 0x4000, IN_IGNORED = 0x8000, IN_UNMOUNT = 0x2000, IN_MASK_CREATE = 1 << 28, IN_MASK_ADD = 1 << 29, IN_ISDIR = 1 << 30 };
 #define IN_ONESHOT (1u << 31)
 #define IN_RENAMED (1u << 12) /* only among ourselves: within one directory */
 #define IN_EXCL_UNLINK (1u << 26)
@@ -391,6 +391,7 @@ void library_stale(Node *n); /* (image_stale calls it) */
 bool cache_init(void); /* false: no memory for it */
 long file_flush(Node *n, bool attrs); /* what the disk does not have yet is written there; attrs: also what stat says, if that is all */
 uint64_t file_seek(Node *n, uint64_t off, bool hole); /* where, from off on, there is one, or something that is none; the size, if nowhere */
+long file_punch(Node *n, uint64_t off, uint64_t end); /* nothing is there any more, and what blocks it had are free */
 long file_fill(Node *n, uint64_t off, uint64_t end, bool over); /* zeroes there, over what is there already or only where there is nothing */
 long file_truncate(Node *n, uint64_t size);
 void file_drop(Node *n); /* n is going: so do its pages */
@@ -475,6 +476,7 @@ void vol_node_gone(Node *n);         /* its last reference went */
 uint64_t map_find(Node *n, uint64_t at, uint64_t *run); /* where block `at` is, or 0 for nowhere, and for how many blocks that goes on */
 bool map_put(Node *n, uint64_t at, uint64_t disk, uint64_t count); /* lock held, as for the rest: logged as well */
 void map_cut(Node *n, uint64_t at);
+bool map_punch(Node *n, uint64_t at, uint64_t end); /* false: no memory, and only some of it is gone */
 void log_inode(Node *n);
 void log_target(Node *n);
 void log_attr(Node *n, const char *name, size_t len, const void *v, size_t size); /* (lock) size ~0: it is gone */
