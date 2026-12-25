@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,7 +22,8 @@ static int failed;
 #define FAILS(x, e) CHECK((errno = 0, (x) == -1 && errno == (e)))
 static const char *dir = "/tmp";
 static char at[256];
-static const char *in(const char *name) { return snprintf(at, sizeof at, "%s/gaps-%s", dir, name), at; }
+static int me; /* several may be at it at once */
+static const char *in(const char *name) { return snprintf(at, sizeof at, "%s/gaps%d-%s", dir, me, name), at; }
 static volatile sig_atomic_t came, fd_of;
 static void counts(int, siginfo_t *i, void *) { came++, fd_of = *(int *)((char *)i + 24); }
 static void on(int sig)
@@ -39,12 +41,12 @@ static void cores(int micros)
     CHECK(waitpid(p, &st, 0) == p && WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT && !(st & 0x80));
     if (!micros) return; /* (who knows what is to become of them there) */
     char here[256], word[64] = "";
-    CHECK(getcwd(here, sizeof here) && !chdir(dir));
-    unlink("core");
+    CHECK(getcwd(here, sizeof here) && !mkdir(in("cores"), 0700) && !chdir(at));
     if (!(p = fork())) {
         char *mine = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         strcpy(mine + 4096, "what it was"), strcpy(mine + 5000, (setrlimit(RLIMIT_CORE, &all), "about"));
-        *(volatile int *volatile)8 = 1;
+        static int *volatile nowhere = (int *)8;
+        *nowhere = 1;
     }
     CHECK(waitpid(p, &st, 0) == p && WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV && st & 0x80);
     int f = open("core", O_RDONLY), found = 0, notes = 0;
@@ -55,7 +57,7 @@ static void cores(int micros)
         memcpy(&off, ph + 8, 8), memcpy(&len, ph + 32, 8), notes += type == 4;
         if (type == 1 && len == 3 * 4096 && pread(f, word, 12, off + 4096) == 12 && !strcmp(word, "what it was") && pread(f, word, 6, off + 5000) == 6 && !strcmp(word, "about")) found++;
     }
-    CHECK(found == 1 && notes == 1 && !close(f) && !unlink("core") && !chdir(here));
+    CHECK(found == 1 && notes == 1 && !close(f) && !unlink("core") && !chdir(here) && !rmdir(in("cores")));
 }
 static void leases(void)
 {
@@ -120,6 +122,12 @@ static void socks(void)
     CHECK(!setsockopt(c, 17, 1, &one, 4) && send(c, "a", 1, 0) == 1 && send(c, "b", 1, 0) == 1 && recv(s, b, 64, MSG_DONTWAIT) < 0);
     one = 0;
     CHECK(!setsockopt(c, 17, 1, &one, 4) && recv(s, b, 64, 0) == 2); /* UDP_CORK */
+    int lite = socket(AF_INET, SOCK_DGRAM, 136), lite2 = socket(AF_INET, SOCK_DGRAM, 136), part = 12, all = 100; /* UDP-Lite, with ports of its own */
+    if (lite >= 0) {
+        CHECK(!bind(lite, (struct sockaddr *)&a, sizeof a) && !setsockopt(lite2, 136, 10, &part, 4) && sendto(lite2, "checked in part", 15, 0, (struct sockaddr *)&a, sizeof a) == 15 && recv(lite, b, 64, 0) == 15);
+        CHECK(!setsockopt(lite, 136, 11, &all, 4) && sendto(lite2, "too little", 10, 0, (struct sockaddr *)&a, sizeof a) == 10 && (usleep(20000), recv(lite, b, 64, MSG_DONTWAIT)) < 0 && recv(s, b, 64, MSG_DONTWAIT) < 0);
+        CHECK(!close(lite) && !close(lite2));
+    }
     a.sin_port = 0;
     CHECK(!bind(ls, (struct sockaddr *)&a, sizeof a) && !listen(ls, 4) && (l = sizeof a, !getsockname(ls, (struct sockaddr *)&a, &l)));
     for (int i = 0; i < 2; i++) { /* the same socket, twice */
@@ -171,6 +179,32 @@ static void peak(void)
     if (!p) _exit(0);
     CHECK(waitpid(p, &st, 0) == p && !getrusage(RUSAGE_CHILDREN, &u) && u.ru_maxrss > 40000 && u.ru_maxrss < 1000000);
 }
+static void ring(void) /* frames written to memory that the program shares: how tcpdump listens */
+{
+    int s = socket(17, SOCK_RAW, htons(0x800)), v = 2, u = socket(AF_INET, SOCK_DGRAM, 0), hit = 0;
+    if (s < 0) return;
+    unsigned q[7] = {1 << 16, 4, 2048, 128, 50, 0, 0}, none[7] = {0};
+    CHECK(!setsockopt(s, 263, 10, &v, 4) && !setsockopt(s, 263, 5, q, sizeof q)); /* PACKET_VERSION, PACKET_RX_RING */
+    unsigned char *m = mmap(NULL, 4 << 16, PROT_READ | PROT_WRITE, MAP_SHARED, s, 0);
+    CHECK(m != MAP_FAILED);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(9), .sin_addr = {htonl(0x7f000001)}};
+    if (m == MAP_FAILED) return;
+    for (int k = 0; k < 10; k++) CHECK(sendto(u, "into the ring", 13, 0, (struct sockaddr *)&a, sizeof a) == 13);
+    for (int b = 0, wait = 0; hit < 10 && wait < 300; wait++) {
+        unsigned *head = (unsigned *)(m + ((unsigned)b << 16));
+        if (!(*(volatile unsigned *)(head + 2) & 1)) {
+            poll(&(struct pollfd){s, POLLIN, 0}, 1, 10);
+            continue;
+        }
+        unsigned char *p = (unsigned char *)head + head[4];
+        for (unsigned i = 0; i < head[3]; i++, p += *(unsigned *)p) {
+            unsigned short mac = *(unsigned short *)(p + 24), net = *(unsigned short *)(p + 26);
+            if (net == mac + 14 && p[net + 9] == 17 && !memcmp(p + net + 28, "into the ring", 13)) hit++;
+        }
+        *(volatile unsigned *)(head + 2) = 0, b = (b + 1) % 4;
+    }
+    CHECK(hit >= 10 && !munmap(m, 4 << 16) && !setsockopt(s, 263, 5, none, sizeof none) && !close(s) && !close(u));
+}
 static void rights(void) /* what root may */
 {
     struct { unsigned n; int type; unsigned char b[128]; } h = {.n = 0};
@@ -201,9 +235,9 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "sit")) return (void)!write(1, "!", 1), pause(), 0;
     if (argc > 1 && argv[1][0] == '/') dir = argv[1];
     if (f) (void)!fgets(line, sizeof line, f), fclose(f);
-    alarm(60), signal(SIGPIPE, SIG_IGN);
+    me = (int)getpid(), alarm(60), signal(SIGPIPE, SIG_IGN);
     cores(strstr(line, "micros") != NULL), leases(), told(), aio(), socks(), busy(), grows(), peak();
-    if (!getuid()) rights();
+    if (!getuid()) rights(), ring();
     if (!failed) printf("gaps: ok\n");
     return failed != 0;
 }

@@ -667,7 +667,7 @@ typedef struct Nic {
     uint64_t ask_at, gone_at;
     uint64_t count[4]; /* bytes and frames that came and went, with their heads: NET_IN... Each is changed by one processor at a time */
 } Nic;
-typedef void (*UdpFn)(void *arg, Ip src, uint16_t sport, const uint8_t *data, size_t len, Ip dst, unsigned how /* ttl | tos << 8 */); /* in an interrupt. data null: what was sent there was refused */
+typedef void (*UdpFn)(void *arg, Ip src, uint16_t sport, const uint8_t *data, size_t len, Ip dst, unsigned how /* ttl | tos << 8 | how much of it was checked << 16, 0: all */); /* in an interrupt. data null: what was sent there was refused */
 /* ifaces.c: the cards by number (1: the machine itself), addresses and routes */
 enum { NET_MOST = 32 /* cards, in one network */, NET_ADDRS = 64, NET_ROUTES = 256, NET_GROUPS = 64, ADDR_NOROUTE = 0x200, NET_IN = 0, NET_INS, NET_OUT, NET_OUTS };
 static inline void net_went(Nic *n, size_t bytes, const Rest *r) /* a frame has gone, or many that the card makes of one (its driver's lock held) */
@@ -807,7 +807,7 @@ void net_rx(Nic *n, const uint8_t *frame, size_t len, bool good); /* ... and a f
 void net_rx_end(void);                                  /* ... and that was the last for now: on the same processor, no interrupts in between */
 size_t net_gather(uint8_t *to, size_t cap, const Piece *p, int np); /* the pieces, one after the other; how much it is, or 0 if it is more than cap */
 void net_link(Nic *n);                                  /* ... and its link went up or down */
-int udp_listen(Ip ip, uint16_t port, UdpFn fn, void *arg, bool share, bool six); /* datagrams to that port (0: one we choose) at that address (0: any of ours; six: of IPv6's) go to fn; the port, or -1. share: others may have it too, who say the same */
+int udp_listen(Ip ip, uint16_t port, UdpFn fn, void *arg, bool share, bool six, bool lite /* UDP-Lite's */); /* datagrams to that port (0: one we choose) at that address (0: any of ours; six: of IPv6's) go to fn; the port, or -1. share: others may have it too, who say the same */
 void udp_unlisten(void *arg, uint16_t port); /* fn is not running any more on return */
 extern uint32_t net_loop_bad;                           /* n: of TCP's segments to ourselves one in n is lost, and one in n overtakes those waiting */
 Ip net_src(Ip dst);                                     /* the address we would speak to dst from; 0: we have none */
@@ -821,7 +821,7 @@ uint32_t net_sum(const uint8_t *p, size_t n, uint32_t s); /* the Internet checks
 uint16_t net_fold(uint32_t s);                          /* ... and folded and inverted */
 enum { NET_WAIT = 1, NET_MORE = 2, NET_QUIET = 4 /* what goes to a group is not heard here */, NET_CARD = 8 /* times the card's number: what goes to a group of IPv4's goes there */, NET_TOS = 1 << 23 /* times the byte that says what kind of service it wants */ };
 #define NET_CARD_OF(how) (((how) & (NET_TOS - 1)) / NET_CARD)
-int udp_send(Ip src /* any: the one we would use */, Ip dst, uint16_t sport, uint16_t dport, const void *data, size_t len, uint8_t ttl, int how); /* WAIT: a thread, which may sleep
+int udp_send(Ip src /* any: the one we would use */, Ip dst, uint16_t sport, uint16_t dport, const void *data, size_t len, uint8_t ttl, int how, int cover /* -1; or UDP-Lite's */); /* WAIT: a thread, which may sleep
                                                            until it is known whose the address is; 0, or -1 */
 void netcon_flush(void);                                /* the rest of the log to the network console, now */
 void rtl8126_init(void);
@@ -1132,6 +1132,8 @@ void shm_mapped(Space *s, void *at, void *m, uint64_t addr, uint64_t len);
 long mem_unmap(Space *s, uint64_t addr, uint64_t len);
 long aio_syscall(Proc *p, uint64_t nr, const uint64_t a[6]);
 void aio_drop(Space *s);
+bool packet_is(File *f); /* packet.c */
+File *packet_ring(File *f, uint64_t len);
 long file_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64_t flags, File *file, uint64_t off, void *at, void *m); /* sys.c */
 extern UserNs user0;
 extern PidNs pids0;

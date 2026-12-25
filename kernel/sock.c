@@ -49,6 +49,8 @@ typedef struct Sock {
     uint8_t tos, says_when /* 1: in microseconds, 2: ns */;
     bool says_ttl, says_tos, says_ttl6, says_tos6; /* ... with what in its head */
     uint64_t patience[2]; /* SO_RCVTIMEO, SO_SNDTIMEO */
+    bool lite;            /* UDP-Lite: with a checksum of so much of what it sends, and of that much at least of what comes; 0: of all */
+    int cover, least;
     uint32_t most;        /* of data that waits: SO_RCVBUF */
     struct Kept {
         uint8_t level, opt;
@@ -214,6 +216,7 @@ static void udp_arrived(void *arg, Ip src, uint16_t sport, const uint8_t *data, 
         return;
     }
     if (s->card && ip_card(src) && ip_card(src) != s->card) return;
+    if (s->least && how >> 16 && (int)(how >> 16) < s->least) return;
     if (s->strict && ip_wide(dst)) {
         int i = 0;
         while (i < s->joined.n && s->joined.ip[i] != dst) i++;
@@ -237,7 +240,7 @@ static void udp_arrived(void *arg, Ip src, uint16_t sport, const uint8_t *data, 
 static long udp_bind(Sock *s, Ip ip, uint16_t port)
 {
     if (s->port) return -EINVAL;
-    int p = udp_listen(ip, port, udp_arrived, s, s->shares, s->only);
+    int p = udp_listen(ip, port, udp_arrived, s, s->shares, s->only, s->lite);
     if (p < 0) return -EADDRINUSE;
     s->ip = ip, s->port = (uint16_t)p;
     return 0;
@@ -253,7 +256,7 @@ static long refusal(Sock *s) /* said once */
 static long udp_out_of(Sock *s, const uint8_t *data, uint64_t n, Ip ip, uint16_t port, Ip from, int ttl, int tos) /* all is known */
 {
     long r = s->refused ? refusal(s) : s->port ? 0 : udp_bind(s, any(s), 0);
-    if (!r) r = udp_send(from, ip, s->port, port, data, n, ttl >= 0 ? (uint8_t)ttl : ip_wide(ip) ? s->ttl_wide : s->ttl, (tos >= 0 ? tos : s->tos) * NET_TOS | NET_WAIT | (s->quiet ? NET_QUIET : 0) | (s->wide ? s->wide : s->card) * NET_CARD) ? -EHOSTUNREACH : (long)n;
+    if (!r) r = udp_send(from, ip, s->port, port, data, n, ttl >= 0 ? (uint8_t)ttl : ip_wide(ip) ? s->ttl_wide : s->ttl, (tos >= 0 ? tos : s->tos) * NET_TOS | NET_WAIT | (s->quiet ? NET_QUIET : 0) | (s->wide ? s->wide : s->card) * NET_CARD, s->lite ? s->cover : -1) ? -EHOSTUNREACH : (long)n;
     return r;
 }
 static long udp_tx(Sock *s, Where *w, uint64_t n, Ip ip, uint16_t port, Ip from /* any: its own */, int ttl, int tos /* less than 0: its own */, bool more)
@@ -489,6 +492,10 @@ static long tcp_option(Sock *s, uint64_t level, uint64_t opt, uint64_t at, uint6
     }
     if (len < 4 || copy_in(v, at, MIN(len, 8))) return len < 4 ? 0 : -EFAULT;
     if (level == 1 && (opt == 8 || opt == 33) && !s->tcp) s->most = (uint32_t)MIN(MAX(2ll * v[0], 2304), (long long)UDP_QUEUE);
+    if (s->lite && level == 136 && (opt == 10 || opt == 11)) { /* UDPLITE_SEND_CSCOV, RECV_ */
+        const int n = v[0] < 0 ? 0 : v[0] > 65535 ? 65535 : v[0] && v[0] < 8 ? 8 : v[0];
+        return opt == 10 ? (s->cover = n) : (s->least = n), 0;
+    }
     if (level == 17 && opt == 1) { /* UDP_CORK */
         uint64_t f = spin_lock(&s->lock);
         uint8_t *whole = v[0] ? nullptr : s->cork.p;
@@ -716,7 +723,10 @@ bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
     if (nr == 41) { /* socket */
         int type = (int)(a[1] & 0xf);
         bool six = a[0] == AF_INET6;
-        *r = a[0] == AF_UNIX ? local_open(p, a[1]) : a[0] == 16 /* AF_NETLINK */ ? netlink_open(p, a[1], a[2]) : a[0] == 17 /* AF_PACKET */ || ((a[0] == AF_INET || six) && (type == 3 || (type == DGRAM && a[2] == (six ? 58 : 1)))) ? packet_open(p, a[0], a[1], a[2]) : a[0] != AF_INET && !six ? -EAFNOSUPPORT : (type != STREAM && type != DGRAM) || (a[2] && a[2] != (type == STREAM ? 6 : 17)) ? -EPROTONOSUPPORT : sock_open(p, type, six, nullptr, nullptr, a[1]);
+        *r = a[0] == AF_UNIX ? local_open(p, a[1]) : a[0] == 16 /* AF_NETLINK */ ? netlink_open(p, a[1], a[2]) : a[0] == 17 /* AF_PACKET */ || ((a[0] == AF_INET || six) && (type == 3 || (type == DGRAM && a[2] == (six ? 58 : 1)))) ? packet_open(p, a[0], a[1], a[2]) : a[0] != AF_INET && !six ? -EAFNOSUPPORT : (type != STREAM && type != DGRAM) || (a[2] && a[2] != (type == STREAM ? 6 : 17) && !(type == DGRAM && a[2] == 136)) ? -EPROTONOSUPPORT : sock_open(p, type, six, nullptr, nullptr, a[1]);
+        File *made = *r >= 0 && type == DGRAM && a[2] == 136 && (a[0] == AF_INET || six) ? fd_get(p, (uint64_t)*r) : nullptr;
+        if (made && made->ops == &sock_ops) ((Sock *)made->priv)->lite = true;
+        if (made) file_put(made);
         return true;
     }
     if (nr == 53) { /* socketpair */
@@ -811,7 +821,7 @@ bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
     case 54: /* setsockopt: whatever it was, as far as anybody can tell it was done */
         *r = 0;
         if (!a[1] && a[2] >= 64) *r = -ENOPROTOOPT; /* (iptables', of the old kind) */
-        else if ((a[1] != 0 && a[1] != 1 && a[1] != 41 && a[1] != (tcp ? 6 : 17)) || (int)a[2] < 0) *r = -ENOPROTOOPT;
+        else if ((a[1] != 0 && a[1] != 1 && a[1] != 41 && a[1] != (tcp ? 6 : s->lite ? 136 : 17)) || (int)a[2] < 0) *r = -ENOPROTOOPT;
         else if (a[1] == 1 && a[2] != 25 && a[2] != 13 && a[4] < 4) *r = -EINVAL;
         else if (a[4] && copy_in(&v, a[3], MIN(a[4], 4))) *r = -EFAULT;
         v = 0;
@@ -839,7 +849,7 @@ bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
         if (a[1] == 0 && a[2] == 8 && !tcp && a[4] >= 4 && !(*r = copy_in(&v, a[3], 4) ? -EFAULT : 0)) s->says_where = v; /* IP_PKTINFO */
         break;
     case 55: /* getsockopt: the error a connection ended with (read once) and the socket's kind are real; the rest are 0 */
-        if ((a[1] != 0 && a[1] != 1 && a[1] != 41 && a[1] != (tcp ? 6 : 17)) || (int)a[2] < 0) {
+        if ((a[1] != 0 && a[1] != 1 && a[1] != 41 && a[1] != (tcp ? 6 : s->lite ? 136 : 17)) || (int)a[2] < 0) {
             *r = (int)a[2] < 0 ? -ENOPROTOOPT : -EOPNOTSUPP;
             break;
         }
@@ -860,7 +870,8 @@ bool sock_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
         if (a[1] == 1 && (a[2] == 29 || a[2] == 35)) v = s->says_when == (a[2] == 35 ? 2 : 1);
         if (a[1] == 0 && (a[2] == 1 || a[2] == 12 || a[2] == 13)) v = a[2] == 1 ? s->tos : a[2] == 12 ? s->says_ttl : s->says_tos;
         if (a[1] == 1 && (a[2] == 7 || a[2] == 8)) v = v ? (int)MIN(MAX(2ll * v, a[2] == 7 ? 4608 : 2304), (long long)MiB) : tcp ? 1 * MiB : UDP_QUEUE;
-        if (a[1] == 1 && a[2] == 38) v = tcp ? 6 : 17;
+        if (a[1] == 1 && a[2] == 38) v = tcp ? 6 : s->lite ? 136 : 17;
+        if (a[1] == 136 && s->lite) v = a[2] == 10 ? s->cover : a[2] == 11 ? s->least : 0;
         if (a[1] == 1 && a[2] == 39) v = family(s);
         if (a[1] == 0 && a[2] == 2) v = s->ttl;
         if (a[1] == 0 && a[2] == 33) v = s->ttl_wide;

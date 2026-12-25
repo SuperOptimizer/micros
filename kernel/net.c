@@ -408,7 +408,7 @@ static int ip_out(Ip src, Ip dst, const Via *via, uint8_t proto, uint8_t ttl, co
         return -1;
     memcpy(f + 6, n->mac, 6);
     put16(f + 12, four ? 0x0800 : 0x86dd);
-    if (ip_wide(dst) && !(how & NET_QUIET) && (proto == 17 || (proto == 58 && hdr[0] < 130)) && net_to(dst) == 1) /* whoever here is in that group hears it, too */
+    if (ip_wide(dst) && !(how & NET_QUIET) && (proto == 17 || proto == 136 || (proto == 58 && hdr[0] < 130)) && net_to(dst) == 1) /* whoever here is in that group hears it, too */
         p[0] = (Piece){ip, il + hlen}, loop_in(p, np + 1, il + hlen + len, w.card, queue, false), p[0] = (Piece){f, 14 + il + hlen};
     if (parts) return p[0] = (Piece){hdr, hlen}, parts_out(n, f, il, p, np + 1, hlen + len, mtu, how);
     Rest rest = {(uint16_t)(14 + il), 16, (uint16_t)(14 + il + hlen), cut ? (uint16_t)mss : 0};
@@ -453,13 +453,13 @@ typedef struct Port {
     const NetNs *net;
     Ip ip;
     uint16_t port;
-    bool share, six;
+    bool share, six, lite;
     UdpFn fn;
     void *arg;
 } Port;
 static Port *ports[256]; /* by the port's low byte; the last to come first */
 static Spin doors;       /* that; held while somebody is told, so that who leaves is not told any more */
-int udp_listen(Ip ip, uint16_t port, UdpFn fn, void *arg, bool share, bool six) /* ip 0: at all our addresses, six: of IPv6's; port 0: any that is free; the port, or -1 */
+int udp_listen(Ip ip, uint16_t port, UdpFn fn, void *arg, bool share, bool six, bool lite) /* ip 0: at all our addresses, six: of IPv6's; port 0: any that is free; the port, or -1 */
 {
     static uint16_t next = 49152;
     Port *p = kmalloc(sizeof *p);
@@ -471,8 +471,8 @@ int udp_listen(Ip ip, uint16_t port, UdpFn fn, void *arg, bool share, bool six) 
         if (!port) next = next == 65535 ? 49152 : (uint16_t)(next + 1);
         bool taken = false;
         for (Port *o = ports[want & 255]; o; o = o->next)
-            if (o->port == want && o->net == net_now() && ip_clash(ip, six, o->ip, o->six) && !(port && share && o->share)) taken = true;
-        if (!taken) *p = (Port){ports[want & 255], net_now(), ip, want, share, six, fn, arg}, ports[want & 255] = p, r = want;
+            if (o->port == want && o->lite == lite && o->net == net_now() && ip_clash(ip, six, o->ip, o->six) && !(port && share && o->share)) taken = true;
+        if (!taken) *p = (Port){ports[want & 255], net_now(), ip, want, share, six, lite, fn, arg}, ports[want & 255] = p, r = want;
     }
     spin_unlock(&doors, f);
     if (r < 0) kfree(p);
@@ -491,42 +491,46 @@ void udp_unlisten(void *arg, uint16_t port)
     kfree(gone);
 }
 /* Who has that port is told: the one that asked for this very address before the one that takes any, and of a datagram to everybody all of them. */
-static bool udp_tell(Ip at, uint16_t port, bool all, Ip src, uint16_t sport, const uint8_t *data, size_t len, unsigned how)
+static bool udp_tell(bool lite, Ip at, uint16_t port, bool all, Ip src, uint16_t sport, const uint8_t *data, size_t len, unsigned how)
 {
     bool told = false;
     uint64_t f = spin_lock(&doors);
     for (int exact = 1; exact >= 0; exact--)
         for (Port *p = ports[port & 255]; p && (all || !told); p = p->next)
-            if (p->port == port && p->net == net_now() && (exact ? p->ip == at : ip_any(p->ip) && ip_takes(p->ip, p->six, at))) p->fn(p->arg, src, sport, data, len, at, how), told = true;
+            if (p->port == port && p->lite == lite && p->net == net_now() && (exact ? p->ip == at : ip_any(p->ip) && ip_takes(p->ip, p->six, at))) p->fn(p->arg, src, sport, data, len, at, how), told = true;
     spin_unlock(&doors, f);
     return told;
 }
-void net_refused(Ip src, uint16_t sport, Ip dst, uint16_t dport) { udp_tell(src, sport, false, dst, dport, nullptr, 0, 0); }
-static int udp_out(Ip src, Ip dst, const Via *via, uint16_t sport, uint16_t dport, const void *data, size_t len, uint8_t ttl, int how)
+void net_refused(Ip src, uint16_t sport, Ip dst, uint16_t dport) { udp_tell(false, src, sport, false, dst, dport, nullptr, 0, 0); }
+static int udp_out(Ip src, Ip dst, const Via *via, uint16_t sport, uint16_t dport, const void *data, size_t len, uint8_t ttl, int how, int cover /* UDP-Lite: how much the checksum is of, from the head on, 0: all; -1: it is plain UDP */)
 {
     uint8_t u[8];
+    const uint8_t proto = cover < 0 ? 17 : 136;
     if (len > 65507) return -1;
-    put16(u, sport), put16(u + 2, dport), put16(u + 4, (uint32_t)(8 + len)), put16(u + 6, 0);
-    uint16_t c = fold(sum(data, len, sum(u, 8, net_pseudo(src, dst, 17, 8 + len))));
+    if (cover > 0) cover = (int)MIN((size_t)MAX(cover, 8), 8 + len);
+    put16(u, sport), put16(u + 2, dport), put16(u + 4, cover < 0 ? (uint32_t)(8 + len) : (uint32_t)cover), put16(u + 6, 0);
+    uint16_t c = fold(sum(data, cover > 0 ? (size_t)cover - 8 : len, sum(u, 8, net_pseudo(src, dst, proto, 8 + len))));
     put16(u + 6, c ? c : 0xffff); /* (0 would say "no checksum") */
-    return ip_out(src, dst, via, 17, ttl, u, 8, &(Piece){data, len}, 1, 0, how);
+    return ip_out(src, dst, via, proto, ttl, u, 8, &(Piece){data, len}, 1, 0, how);
 }
-int udp_send(Ip src, Ip dst, uint16_t sport, uint16_t dport, const void *data, size_t len, uint8_t ttl, int how) /* src any: the address we would speak to it from */
+int udp_send(Ip src, Ip dst, uint16_t sport, uint16_t dport, const void *data, size_t len, uint8_t ttl, int how, int cover) /* src any: the address we would speak to it from */
 {
     NetWay w;
     if (ip_any(src)) src = NET_CARD_OF(how) && is4(dst) && ip_wide(dst) ? net_way_by(NET_CARD_OF(how), dst, &w) ? w.src : 0 : net_src(dst);
-    return src ? udp_out(src, dst, nullptr, sport, dport, data, len, ttl, how) : -1;
+    return src ? udp_out(src, dst, nullptr, sport, dport, data, len, ttl, how, cover) : -1;
 }
-static void udp_in(Ip src, Ip dst, const uint8_t *ip, const Via *from, const uint8_t *u, size_t len, bool ours, bool one /* it is to us, and not to everybody */, bool good)
+static void udp_in(Ip src, Ip dst, const uint8_t *ip, const Via *from, const uint8_t *u, size_t len, bool ours, bool one /* it is to us, and not to everybody */, bool good, bool lite)
 {
-    if (len < 8 || get16(u + 4) < 8 || get16(u + 4) > len) return;
-    len = get16(u + 4);
-    if (!is4(dst) && !get16(u + 6)) return; /* (IPv6 has to have a checksum) */
-    if (!good && get16(u + 6) && fold(sum(u, len, net_pseudo(src, dst, 17, len)))) return;
+    if (len < 8 || (get16(u + 4) < 8 && !(lite && !get16(u + 4))) || get16(u + 4) > len) return;
+    const size_t cover = get16(u + 4) ? get16(u + 4) : len; /* (of UDP-Lite's what the checksum is of; how long it is IP says) */
+    if (!lite) len = cover;
+    if ((lite || !is4(dst)) && !get16(u + 6)) return; /* (these have to have a checksum) */
+    if (lite ? fold(sum(u, cover, net_pseudo(src, dst, 136, len))) : !good && get16(u + 6) && fold(sum(u, len, net_pseudo(src, dst, 17, len)))) return;
     uint16_t port = get16(u + 2);
     if (!ours && !(port == 68 && asking && !net_primary())) return; /* (the answer to a request for an address comes to the one we do not have yet) */
-    if (udp_tell(dst, port, !one, src, get16(u), u + 8, len - 8, is4(dst) ? ip[8] | (unsigned)ip[1] << 8 : ip[7] | (get16(ip) >> 4 & 0xffu) << 8)) return;
-    if (one && net_to(src) == 2) udp_tell(src, get16(u), false, dst, port, nullptr, 0, 0); /* nobody is there: one of ours hears so at once, */
+    const unsigned part = lite && cover < len ? (unsigned)cover << 16 : 0;
+    if (udp_tell(lite, dst, port, !one, src, get16(u), u + 8, len - 8, part | (is4(dst) ? ip[8] | (unsigned)ip[1] << 8 : ip[7] | (get16(ip) >> 4 & 0xffu) << 8))) return;
+    if (one && net_to(src) == 2) udp_tell(lite, src, get16(u), false, dst, port, nullptr, 0, 0); /* nobody is there: one of ours hears so at once, */
     else if (one && ip_self(dst) == ip_self(src) && src) { /* and others by ICMP: the datagram's head back to them */
         bool four = is4(dst);
         size_t il = four ? 20 : 40;
@@ -597,7 +601,7 @@ static void ip6_in(const uint8_t *ip, size_t len, const Via *from, int card, boo
     size_t n = total - at;
     if (what == 58 && (n < 8 || fold(sum(m, n, net_pseudo(src, dst, 58, n))))) return;
     if (atomic_load_explicit(&packet_raws, memory_order_relaxed)) packet_ip(src, dst, what, ip[7], ip, at, total);
-    if (what == 17) udp_in(src, dst, ip, from, m, n, true, to == 2, good);
+    if (what == 17 || what == 136) udp_in(src, dst, ip, from, m, n, true, to == 2, good, what == 136);
     if (what == 58) icmp6_in(src, dst, ip[7], from ? from->nic : nullptr, from ? from->mac : nullptr, m, n, to == 2);
     if (what == 6 && to == 2) tcp_in(src, dst, m, n, good);
 }
@@ -621,7 +625,7 @@ static void ip_in(const uint8_t *ip, size_t len, const Via *from /* null: oursel
         return kfree(whole);
     }
     if (mine && atomic_load_explicit(&packet_raws, memory_order_relaxed)) packet_ip(src, dst, ip[9], ip[8], ip, hl, total);
-    if (ip[9] == 17) udp_in(src, dst, ip, from, ip + hl, total - hl, mine || all, mine, good);
+    if (ip[9] == 17 || ip[9] == 136) udp_in(src, dst, ip, from, ip + hl, total - hl, mine || all, mine, good, ip[9] == 136);
     if (ip[9] == 1 && mine) icmp_in(src, dst, from, ip + hl, total - hl);
     if (ip[9] == 2 && all && from && ip[8] == 1) igmp_in(from->nic, ip + hl, total - hl);
     if (ip[9] == 6 && mine) tcp_in(src, dst, ip + hl, total - hl, good);
@@ -764,7 +768,7 @@ static bool dhcp_ask(int type, uint32_t from, uint32_t to, uint32_t ask, uint32_
         uint64_t f = spin_lock(&dh.lock);
         dh.want = want, dh.got = 0;
         spin_unlock(&dh.lock, f);
-        udp_out(ip4(from), ip4(to), from ? nullptr : &(Via){nic, everyone}, 68, 67, m, sizeof m, 64, true);
+        udp_out(ip4(from), ip4(to), from ? nullptr : &(Via){nic, everyone}, 68, 67, m, sizeof m, 64, true, -1);
         f = spin_lock(&dh.lock);
         for (uint64_t end = now_ns() + (1000000000ull << i); !dh.got && now_ns() < end;) wq_wait(&dh.wait, &dh.lock, end, 0);
         bool got = dh.got;
@@ -778,7 +782,7 @@ static void dhcp(void *)
 {
     bool said = false;
     net_if_set(nic->index, nullptr, 1, 0);
-    udp_listen(ip4(0), 68, dhcp_in, nullptr, false, false);
+    udp_listen(ip4(0), 68, dhcp_in, nullptr, false, false, false);
     for (;;) {
         while (!nic->up) thread_sleep(100000000);
         dh.xid = (uint32_t)rand64();
@@ -837,7 +841,7 @@ static bool netcon_some(bool wait) /* the next piece of the log, sent: false if 
     bool known = wait ? net_way(ip4(nc.ip), &w) && w.nic && arp_get(&w, mac, true) : atomic_load(&nc.have_mac);
     if (!known) return false;
     if (wait) memcpy(nc.mac, mac, 6), nc.nic = w.nic, nc.src = w.src, atomic_store(&nc.have_mac, true);
-    if (udp_out(nc.src, ip4(nc.ip), &(Via){nc.nic, nc.mac}, 6665, nc.port, buf, n, 64, false)) return false;
+    if (udp_out(nc.src, ip4(nc.ip), &(Via){nc.nic, nc.mac}, 6665, nc.port, buf, n, 64, false, -1)) return false;
     atomic_store(&nc.pos, pos);
     return true;
 }
@@ -940,7 +944,7 @@ void net_attach(Nic *n)
         nc.port = 6666;
         if (*e == ':')
             for (nc.port = 0, e++; *e >= '0' && *e <= '9'; e++) nc.port = (uint16_t)(nc.port * 10 + (*e - '0'));
-        udp_listen(ip4(0), 6665, netcon_in, nullptr, false, false);
+        udp_listen(ip4(0), 6665, netcon_in, nullptr, false, false, false);
         thread_spawn(netcon, nullptr, "netcon", -1);
     }
     if ((s = cmdline_get("ping")) && parse_ip(s, &to)) thread_spawn(ping, (void *)(uint64_t)to, "ping", -1);

@@ -271,6 +271,7 @@ long kmsg_seek(File *f, uint64_t off, uint64_t whence);
 /* packet.c */
 long packet_open(Proc *p, uint64_t family, uint64_t type, uint64_t protocol);
 long packet_call(Proc *p, File *f, uint64_t nr, const uint64_t a[6]);
+File *packet_ring(File *f, uint64_t len);
 bool packet_is(File *f);
 /* netlink.c */
 long netlink_open(Proc *p, uint64_t type, uint64_t protocol);

@@ -15,8 +15,18 @@ typedef struct {
 typedef struct { /* whom a datagram is from */
     Ip ip;
 } From;
+typedef struct { /* what a socket has instead of its tray, if it was asked for: memory that the program sees, too, and frames are written to (PACKET_RX_RING) */
+    Node *mem;
+    uint32_t block, nblocks, frame, nframes, at; /* at: the frame, or block, that is next */
+    uint32_t first, used, count, priv;            /* of a block that is being filled (version 3): where packets begin, how much of it is taken, how many are in it */
+    uint32_t last;                                /* where the latest packet's own head is, in the block */
+    uint64_t seq;
+} Ring;
 typedef struct Sock {
     struct Sock *next; /* (socks) */
+    Ring *ring; /* (socks) */
+    int version;       /* of a ring's heads: 0, 1, 2 for TPACKET_V1 to V3 */
+    uint32_t reserve;
     NetNs *net; /* with a reference */
     int kind, card;    /* card 0: any */
     bool bare;         /* of a frame the part after its head (SOCK_DGRAM) */
@@ -71,12 +81,120 @@ static long filter_in(Sock *s, uint64_t at, uint64_t len)
 
 /* ---- what comes ---- */
 
+static void ring_put(const Ring *r, uint64_t at, const void *p, size_t n)
+{
+    for (size_t done = 0, c; done < n; done += c) {
+        const uint64_t o = at + done;
+        c = MIN(n - done, PAGE - o % PAGE);
+        memcpy((char *)P2V(r->mem->pages[o / PAGE]) + o % PAGE, (const char *)p + done, c);
+    }
+}
+static _Atomic uint32_t *ring_word(const Ring *r, uint64_t at) { return (_Atomic uint32_t *)(void *)((char *)P2V(r->mem->pages[at / PAGE]) + at % PAGE); }
+static uint64_t ring_frame(const Ring *r, uint32_t i) { return (uint64_t)(i / (r->block / r->frame)) * r->block + (uint64_t)(i % (r->block / r->frame)) * r->frame; }
+static void block_close(Ring *r) /* the program's now */
+{
+    const uint64_t at = (uint64_t)r->at * r->block, now = wall_ns();
+    const uint32_t head[4] = {0, r->count, r->first, r->used}, when[2] = {(uint32_t)(now / 1000000000), (uint32_t)(now % 1000000000)};
+    ring_put(r, at + 12, head + 1, 12), ring_put(r, at + 40, when, 8);
+    ring_put(r, at + r->last, &(uint32_t){0}, 4); /* (there is no next one) */
+    atomic_store(ring_word(r, at + 8), 1u);
+    r->at = (r->at + 1) % r->nblocks, r->count = r->used = 0;
+}
+static bool ring_ready(const Ring *r, int version) /* there is something that the program has not given back */
+{
+    const uint32_t n = version == 2 ? r->nblocks : r->nframes, was = (r->at + n - 1) % n;
+    return atomic_load(ring_word(r, version == 2 ? (uint64_t)was * r->block + 8 : ring_frame(r, was))) & 1;
+}
+static bool ring_give(Sock *s, const uint8_t *p, uint32_t len, uint32_t whole, const Link *from, uint32_t state) /* false: it is full */
+{
+    Ring *r = s->ring;
+    const uint64_t now = wall_ns();
+    const uint32_t mac = s->bare ? 0 : HEAD, hdr = s->version == 2 ? 48 : 32, net = UP(hdr + 20 + 16, 16) + s->reserve, start = net - mac, sec = (uint32_t)(now / 1000000000), ns = (uint32_t)(now % 1000000000);
+    const uint16_t where[2] = {(uint16_t)start, (uint16_t)net};
+    if (s->version == 2) {
+        const uint32_t most = r->block - r->first;
+        if (start > most) return false;
+        len = MIN(len, most - start);
+        const uint32_t need = UP(start + len, 8);
+        if (r->count && r->used + need > r->block) block_close(r);
+        const uint64_t at = (uint64_t)r->at * r->block;
+        if (!r->count) {
+            if (atomic_load(ring_word(r, at + 8)) & 1) return false;
+            const uint32_t top[2] = {1, 48};
+            ring_put(r, at, top, 8), ring_put(r, at + 24, &(uint64_t){++r->seq}, 8), ring_put(r, at + 32, (uint32_t[2]){sec, ns}, 8);
+            r->used = r->first;
+        } else ring_put(r, at + r->last, &(uint32_t){r->used - r->last}, 4);
+        const uint32_t h[6] = {0, sec, ns, len, whole, state};
+        ring_put(r, at + r->used, h, 24), ring_put(r, at + r->used + 24, where, 4), ring_put(r, at + r->used + 28, (uint32_t[3]){0}, 12);
+        ring_put(r, at + r->used + 48, from, sizeof *from), ring_put(r, at + r->used + start, p, len);
+        r->last = r->used, r->used += need, r->count++;
+        if (!ring_ready(r, 2)) block_close(r); /* the program waits for it */
+        return true;
+    }
+    const uint64_t at = ring_frame(r, r->at);
+    if (atomic_load(ring_word(r, at)) || start > r->frame) return false;
+    len = MIN(len, r->frame - start);
+    if (s->version == 1) ring_put(r, at + 4, (uint32_t[2]){whole, len}, 8), ring_put(r, at + 12, where, 4), ring_put(r, at + 16, (uint32_t[3]){sec, ns, 0}, 12);
+    else ring_put(r, at + 8, (uint32_t[2]){whole, len}, 8), ring_put(r, at + 16, where, 4), ring_put(r, at + 20, (uint32_t[2]){sec, ns / 1000}, 8);
+    ring_put(r, at + 32, from, sizeof *from), ring_put(r, at + start, p, len);
+    atomic_store(ring_word(r, at), state);
+    r->at = (r->at + 1) % r->nframes;
+    return true;
+}
+static void ring_free(Ring *r)
+{
+    if (r) node_put(r->mem), kfree(r);
+}
+static long ring_set(Sock *s, uint64_t uval, uint64_t ulen)
+{
+    uint32_t q[7] = {0}; /* a block's size, how many, a frame's, how many; and for version 3: ms, bytes for the program in each block, features */
+    const uint64_t n = s->version == 2 ? 28 : 16;
+    if (ulen < n) return -EINVAL;
+    if (copy_in(q, uval, n)) return -EFAULT;
+    Ring *new = nullptr;
+    if (q[1]) {
+        const uint32_t least = UP((s->version == 2 ? 48u : 32u) + 20, 16) + s->reserve, first = 48 + (uint32_t)UP((uint64_t)q[5], 8);
+        const uint64_t all = (uint64_t)q[0] * q[1];
+        if (!q[0] || q[0] % PAGE || q[0] >> 31 || q[2] < least || q[2] % 16 || q[2] > q[0] || (s->version == 2 && (q[5] >= q[0] || first >= q[0]))) return -EINVAL;
+        if ((uint64_t)(q[0] / q[2]) * q[1] != q[3]) return -EINVAL;
+        if (all > pmm_free_bytes() / 4) return -ENOMEM;
+        new = kzalloc(sizeof *new);
+        if (!new || !(new->mem = node_new(S_IFREG | 0600, nullptr))) return kfree(new), -ENOMEM;
+        uint8_t *none = kzalloc(PAGE);
+        for (uint64_t at = 0; none && at < all; at += PAGE)
+            if (node_put_in(new->mem, none, PAGE, at) != PAGE) kfree(none), none = nullptr;
+        if (!none) return ring_free(new), -ENOMEM;
+        kfree(none);
+        new->block = q[0], new->nblocks = q[1], new->frame = q[2], new->nframes = q[3], new->first = first;
+    } else if (q[3]) return -EINVAL;
+    uint64_t f = spin_lock(&socks);
+    Ring *was = s->ring;
+    s->ring = new;
+    spin_unlock(&socks, f);
+    ring_free(was);
+    return 0;
+}
+File *packet_ring(File *f, uint64_t len) /* what is mapped of such a socket; or null */
+{
+    Sock *s = f->priv;
+    uint64_t fl = spin_lock(&socks);
+    Node *n = s->ring && (uint64_t)s->ring->block * s->ring->nblocks == len ? node_ref(s->ring->mem) : nullptr;
+    spin_unlock(&socks, fl);
+    File *r = n ? mem_file(n, true) : nullptr;
+    if (n) node_put(n);
+    return r;
+}
 /* p, len: what it gets; from: whose address goes with it. A lot's who[] says the rest: how long it was, what is known of its checksum and how far it could still go, whom it was for. */
 static void give(Sock *s, const Seen *n, const void *from, uint32_t fromlen, uint32_t state, Ip dst)
 {
     uint32_t want = s->filter ? bpf_run(s->filter, n) : ~0u;
     if (!want) return;
     uint32_t len = (uint32_t)MIN(want, n->len);
+    if (s->ring) {
+        if (!ring_give(s, n->p, len, (uint32_t)n->len, from, state)) s->lost++;
+        else s->tray.came++, poll_notify();
+        return;
+    }
     Lot *q = lot_new(len, from, fromlen);
     if (!q) return;
     memcpy(q->data, n->p, len), q->who[0] = (uint32_t)n->len, q->who[1] = state, q->to = dst;
@@ -204,7 +322,18 @@ static long pk_many(File *f, void *w, uint64_t total, bool write)
     long r = get(f, 0, &q);
     return r || !q ? r : lot_out(q, w, total, 0, &said);
 }
-static uint32_t pk_poll(File *f, uint32_t *stamp) { return tray_poll(&((Sock *)f->priv)->tray, stamp, nullptr) | POLLOUT; }
+static uint32_t pk_poll(File *f, uint32_t *stamp)
+{
+    Sock *s = f->priv;
+    if (!s->ring) return tray_poll(&s->tray, stamp, nullptr) | POLLOUT;
+    uint64_t fl = spin_lock(&socks);
+    Ring *r = s->ring;
+    if (r && s->version == 2 && r->count && !ring_ready(r, 2)) block_close(r); /* it has read all there was, and is to have this now */
+    const uint32_t m = r && ring_ready(r, s->version) ? POLLIN | POLLOUT : POLLOUT;
+    stamp[0] = s->tray.came, stamp[1] = 0;
+    spin_unlock(&socks, fl);
+    return m;
+}
 static void pk_close(File *f)
 {
     Sock *s = f->priv;
@@ -218,7 +347,7 @@ static void pk_close(File *f)
     spin_unlock(&socks, fl);
     tray_close(&s->tray);
     (void)IN_NET(s->net, (joined_end(&s->joined), 0));
-    net_put(s->net), kfree(s->filter), kfree(s);
+    ring_free(s->ring), net_put(s->net), kfree(s->filter), kfree(s);
 }
 static long pk_ioctl(File *f, uint64_t cmd, uint64_t arg)
 {
@@ -331,7 +460,14 @@ static long option(Sock *s, bool set, uint64_t level, uint64_t opt, uint64_t uva
             if (opt == 12) s->says_ttl = x;
         }
         if (level == PACKET && opt == 8) s->aux = x;
-        if (level == PACKET && (opt == 5 || opt == 13 || opt == 18)) return -EOPNOTSUPP; /* rings shared with the program; going on as another; several in turn */
+        if (level == PACKET && opt == 5) return ring_set(s, uval, ulen);
+        if (level == PACKET && (opt == 10 || opt == 12)) { /* VERSION, RESERVE */
+            if (s->ring) return -EBUSY;
+            if (opt == 10 ? x > 2 : x > 0x7fffffff) return -EINVAL;
+            if (opt == 10) s->version = (int)x;
+            else s->reserve = (uint32_t)MIN((uint64_t)x, 4096ull);
+        }
+        if (level == PACKET && (opt == 13 || opt == 18)) return -EOPNOTSUPP; /* rings shared with the program; going on as another; several in turn */
         return 0;
     }
     if (copy_in(&len, ulen, 4)) return -EFAULT;
@@ -348,8 +484,13 @@ static long option(Sock *s, bool set, uint64_t level, uint64_t opt, uint64_t uva
         uint32_t w[2] = {s->tray.came + s->lost, s->lost};
         s->tray.came = 0, s->lost = 0;
         spin_unlock(&socks, fl);
-        memcpy(v, w, n = 8);
-    } else if (level == PACKET && opt != 8) return -ENOPROTOOPT;
+        memcpy(v, w, 8), n = s->version == 2 ? 12 : 8;
+    } else if (level == PACKET && opt == 11) { /* HDRLEN, of the version that is named */
+        if (len < 4 || copy_in(v, uval, 4)) return len < 4 ? -EINVAL : -EFAULT;
+        if (v[0] > 2) return -EINVAL;
+        v[0] = v[0] == 2 ? 48 : 32;
+    } else if (level == PACKET && (opt == 10 || opt == 12)) v[0] = opt == 10 ? (uint32_t)s->version : s->reserve;
+    else if (level == PACKET && opt != 8) return -ENOPROTOOPT;
     n = MIN(n, len);
     return copy_out(uval, v, n) || copy_out(ulen, &n, 4) ? -EFAULT : 0;
 }

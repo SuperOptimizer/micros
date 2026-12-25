@@ -200,6 +200,11 @@ static long sys_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64
     const uint64_t kind = flags & 15, known = 0x1ff0970 /* FIXED to HUGETLB, and what is only a hint */ | 15;
     if (!len || !kind || kind > 3 || ((flags & 0x10) && (addr & (PAGE - 1)))) return f ? file_put(f) : (void)0, -EINVAL;
     if (len > USER_END) return f ? file_put(f) : (void)0, -ENOMEM;
+    if (f && packet_is(f)) { /* what it shares is memory, and not the socket */
+        File *ring = kind & 1 && !off ? packet_ring(f, UP(len, PAGE)) : nullptr;
+        file_put(f);
+        if (!(f = ring)) return -EINVAL;
+    }
     if (kind == 3) { /* SHARED_VALIDATE: nothing that is not known */
         if (flags & ~known) return f ? file_put(f) : (void)0, -EOPNOTSUPP;
         flags &= ~2ull;
