@@ -108,7 +108,7 @@ static void give_back(Space *s, uint64_t addr, uint64_t len) /* memory, but not 
 }
 static bool forget(Space *s, uint64_t start, uint64_t end) /* nothing is mapped there any more, say the lists. False: no memory to say that, and all of it still is */
 {
-    return share_split(s, start) && share_split(s, end) && vma_remove(&s->unforked, start, end) && vma_remove(&s->wiped, start, end) && vma_remove(&s->vmas, start, end);
+    return share_split(s, start) && share_split(s, end) && vma_remove(&s->unforked, start, end) && vma_remove(&s->wiped, start, end) && vma_remove(&s->locked, start, end) && vma_remove(&s->vmas, start, end);
 }
 /* file: or null, the reference is taken; at, m: what ipc.c has it noted by */
 long file_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64_t flags, File *file, uint64_t off, void *at, void *m)
@@ -128,6 +128,8 @@ long file_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64_t fla
         } else if ((flags & SHARED) && (prot & 2) && (file->flags & 3) != 2) {
             file_put(file);
             return -EACCES;
+        } else if ((flags & SHARED) && (prot & 2) && file_sealed(file)) {
+            return file_put(file), -EPERM;
         } else if ((flags & SHARED) && node_shares(file, prot & 2)) {
             shares = true;
         } else if (!file->ops->seek || !file->ops->write || ((flags & SHARED) && (prot & 2))) {
@@ -178,6 +180,7 @@ long file_mmap(Proc *p, uint64_t addr, uint64_t len, uint64_t prot, uint64_t fla
             uvm_protect(s->root, addr, len, prot_flags(prot));
         if (!r && (flags & (LOCKED | POPULATE))) uvm_populate(s->root, addr, len); /* (as much as there is) */
     }
+    if (!r && !dm && ((flags & LOCKED) || s->upfront)) vma_remove(&s->locked, addr, addr + len), vma_add(&s->locked, addr, addr + len);
     if (!r && at) shm_mapped(s, at, m, addr, len);
     mutex_unlock(&s->lock);
     if (file) file_put(file);
@@ -237,8 +240,8 @@ static long sys_mremap(Space *s, uint64_t addr, uint64_t old, uint64_t len, uint
     long r = 0;
     mutex_lock(&s->lock);
     uint64_t keep = MIN(old, len), prot;
-    Vma **const kinds[2] = {&s->unforked, &s->wiped};
-    bool is[2], ours, any; /* is: of that kind; that goes with it, and is so for what is new; ours: it is a file's on a disk */
+    Vma **const kinds[3] = {&s->unforked, &s->wiped, &s->locked};
+    bool is[3], ours, any; /* is: of that kind; that goes with it, and is so for what is new; ours: it is a file's on a disk */
     if (devs_in(s, addr, addr + old, false) || ((flags & FIXED) && devs_in(s, to, to + len, true))) {
         r = -EINVAL;
         goto out;
@@ -248,7 +251,7 @@ static long sys_mremap(Space *s, uint64_t addr, uint64_t old, uint64_t len, uint
         r = -EFAULT;
         goto out;
     }
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
         is[i] = vma_overlap(*kinds[i], addr, addr + old);
         if (is[i] && !vma_covers(*kinds[i], addr, addr + old)) { /* (two mappings, for Linux) */
             r = -EFAULT;
@@ -277,7 +280,7 @@ static long sys_mremap(Space *s, uint64_t addr, uint64_t old, uint64_t len, uint
         goto out;
     }
     any = false;
-    for (int i = 0; i < 2; i++) any |= is[i] && (to != addr ? !vma_add(kinds[i], to, to + len) : len > old && !vma_add(kinds[i], addr + old, addr + len));
+    for (int i = 0; i < 3; i++) any |= is[i] && (to != addr ? !vma_add(kinds[i], to, to + len) : len > old && !vma_add(kinds[i], addr + old, addr + len));
     if (any ||
         (ours ? share_move(s, addr, old, to, len, prot) != 0 : (len > old && prot && memory(s, to + old, len - old, prot)) || (to != addr && uvm_move(s->root, addr, to, keep)))) {
         if (len > old) give_back(s, to + old, len - old);
@@ -368,8 +371,38 @@ static long set_forked(Space *s, Vma **kind, uint64_t addr, uint64_t end, bool o
     mutex_unlock(&s->lock);
     return r;
 }
-/* mlock: nothing is ever taken from a process, so what is there stays. All that is left to do is to have it there. */
-static long lock_range(Space *s, uint64_t addr, uint64_t len)
+/* mlock: nothing is ever taken from a process, so what is there stays. All that is left to do is to have it there, and to say which. */
+static uint64_t in_list(const Vma *v)
+{
+    uint64_t n = 0;
+    for (; v; v = v->next) n += v->end - v->start;
+    return n;
+}
+uint64_t space_locked(Space *s)
+{
+    mutex_lock(&s->lock);
+    uint64_t n = in_list(s->locked);
+    mutex_unlock(&s->lock);
+    return n;
+}
+static long sys_mlock(Space *s, uint64_t addr, uint64_t len, bool on, bool now)
+{
+    const uint64_t most = can(CAP_IPC_LOCK) ? ~0ull : this_thread()->proc->lim[8][0];
+    uint64_t end = UP(addr + len, PAGE);
+    addr = DOWN(addr, PAGE);
+    if (on && !most) return -EPERM;
+    if (!urange(addr, end - addr)) return addr > end ? -EINVAL : -ENOMEM;
+    if (addr == end) return 0;
+    mutex_lock(&s->lock);
+    long r = mapped(s, addr, end) != end ? -ENOMEM : !vma_remove(&s->locked, addr, end) ? -EAGAIN : 0;
+    if (!r && on) {
+        if (in_list(s->locked) + (end - addr) > most) r = -ENOMEM;
+        else if (!vma_add(&s->locked, addr, end) || (now && uvm_populate(s->root, addr, end - addr))) r = -EAGAIN;
+    }
+    mutex_unlock(&s->lock);
+    return r;
+}
+static long lock_range(Space *s, uint64_t addr, uint64_t len) /* madvise's POPULATE */
 {
     uint64_t end = UP(addr + len, PAGE);
     addr = DOWN(addr, PAGE);
@@ -383,10 +416,19 @@ static long sys_mlockall(Space *s, uint64_t how)
 {
     enum { CURRENT = 1, FUTURE = 2, ONFAULT = 4 };
     if (!(how & (CURRENT | FUTURE)) || (how & ~7ull)) return -EINVAL;
-    if (how & ONFAULT) return 0;
+    const uint64_t most = can(CAP_IPC_LOCK) ? ~0ull : this_thread()->proc->lim[8][0];
+    uint64_t all = 0;
+    if (!most) return -EPERM;
     mutex_lock(&s->lock);
-    s->upfront = how & FUTURE;
-    long r = (how & CURRENT) && uvm_populate(s->root, 0, USER_END) ? -ENOMEM : 0;
+    for (uint64_t va = 0, to; (va = uvm_next(s->root, va, USER_END, true)) < USER_END; va = to) all += (to = uvm_run(s->root, va).end) - va;
+    if ((how & CURRENT) && all > most) return mutex_unlock(&s->lock), -ENOMEM;
+    s->upfront = (how & FUTURE) && !(how & ONFAULT);
+    long r = (how & CURRENT) && !(how & ONFAULT) && uvm_populate(s->root, 0, USER_END) ? -ENOMEM : 0;
+    if (how & CURRENT)
+        for (uint64_t va = 0, to; !r && (va = uvm_next(s->root, va, USER_END, true)) < USER_END; va = to) {
+            to = uvm_run(s->root, va).end;
+            if (!vma_remove(&s->locked, va, to) || !vma_add(&s->locked, va, to)) r = -ENOMEM;
+        }
     mutex_unlock(&s->lock);
     return r;
 }
@@ -417,7 +459,7 @@ static long sys_brk(Space *s, uint64_t addr)
     else if (new > old && (too_much(new - old, false) || memory(s, old, new - old, PTE_U | PTE_W | PTE_NX)))
         give_back(s, old, new - old), addr = s->brk;
     else if (new < old)
-        vma_remove(&s->unforked, new, old), vma_remove(&s->wiped, new, old) /* (its end, so nothing is cut in two) */, give_back(s, new, old - new);
+        vma_remove(&s->unforked, new, old), vma_remove(&s->wiped, new, old), vma_remove(&s->locked, new, old) /* (its end, so nothing is cut in two) */, give_back(s, new, old - new);
     s->brk = addr;
     mutex_unlock(&s->lock);
     return (long)addr;
@@ -444,11 +486,13 @@ static long sys_sleep(uint64_t req, uint64_t rem, bool absolute, uint64_t base)
     if (until <= now || thread_sleep_until(until, ATT_SIG | ATT_KILL) == TIMEDOUT) return 0;
     now = now_ns(); /* a signal: how long was left is told, and the call is not made again if a handler ran */
     if (!absolute) this_thread()->due = until;
-    if (rem && !absolute) put_time(rem, until > now ? until - now : 0, 1);
+    if (rem && !absolute && put_time(rem, until > now ? until - now : 0, 1)) return -EFAULT;
     return -EINTR;
 }
-static long sys_getrandom(uint64_t buf, uint64_t n)
+static long sys_getrandom(uint64_t buf, uint64_t n, uint64_t flags)
 {
+    if ((flags & ~7ull) || (flags & 6) == 6) return -EINVAL;
+    n = MIN(n, 0x7ffff000ul);
     for (uint64_t done = 0; done < n; done += 8) {
         uint64_t v = rand64();
         if (copy_out(buf + done, &v, MIN(n - done, 8))) return -EFAULT;
@@ -497,6 +541,10 @@ static long sys_adjtime(uint64_t at)
     } x;
     static_assert(sizeof x == 208);
     if (copy_in(&x, at, sizeof x)) return -EFAULT;
+    const bool old = (x.modes & 0x8000); /* adjtime(3)'s: the offset alone, or (0xa001) to be told it */
+    if (old && !(x.modes & 1)) return -EINVAL;
+    if (old) x.modes = x.modes & 0x2000 ? 0 : OFFSET;
+    if ((x.modes & 0x4000) && (x.tick < 9000 || x.tick > 11000)) return -EINVAL;
     if (x.modes && !can(CAP_SYS_TIME)) return -EPERM;
     long unit = x.modes & NANO || (!(x.modes & SETOFFSET) && status & SAYS_NANO) ? 1 : 1000, by = 0;
     if (x.modes & SETOFFSET) {
@@ -532,6 +580,8 @@ static long sys_arch_prctl(uint64_t code, uint64_t arg)
     case 0x1004:
         v = rdmsr(code == 0x1003 ? MSR_FS_BASE : MSR_KERNEL_GS_BASE);
         return copy_out(arg, &v, 8);
+    case 0x1011: return 1; /* cpuid may be used, and that cannot be changed */
+    case 0x1012: return -ENODEV;
     }
     return -EINVAL;
 }
@@ -559,6 +609,32 @@ static long sys_sysinfo(uint64_t buf)
         uint32_t unit;
     } s = {.uptime = now_ns() / 1000000000, .totalram = pmm_total_bytes(), .freeram = pmm_free_bytes(), .procs = (uint16_t)MIN(proc_pids(this_thread()->proc->pids, nullptr, 0), 65535), .unit = 1};
     return copy_out(buf, &s, sizeof s);
+}
+/* sched_setparam, _getparam, _setscheduler, _getscheduler: 142 to 145. There is one way of taking turns, and three names for it. */
+static long sys_turns(Proc *p, uint64_t nr, int tid, uint64_t a, uint64_t b)
+{
+    const uint64_t at = nr == 144 ? b : nr == 145 ? 0 : a;
+    const int how = nr == 144 ? (int)a & ~0x40000000 : 0;
+    int prio = 0;
+    if (tid < 0 || (nr != 145 && !at)) return -EINVAL;
+    if ((nr == 142 || nr == 144) && copy_in(&prio, at, 4)) return -EFAULT;
+    long r = proc_nice(p, 0, tid, nullptr);
+    if (r < 0) return r;
+    if (nr == 143) return copy_out(at, &prio, 4);
+    if (nr == 145) return 0;
+    if (how == 1 || how == 2) return prio < 1 || prio > 99 ? -EINVAL : -EPERM;
+    return prio || (how != 0 && how != 3 && how != 5) ? -EINVAL : 0;
+}
+/* membarrier: every thread that runs now has done, in order, what it was to do before this */
+static void barrier_here(void *) { atomic_thread_fence(memory_order_seq_cst); }
+static long sys_membarrier(uint64_t what, uint64_t flags)
+{
+    enum { ALL_OF = 0x7f };
+    if (flags) return -EINVAL;
+    if (!what) return ALL_OF;
+    if ((what & (what - 1)) || (what & ~(uint64_t)ALL_OF)) return -EINVAL;
+    if (what & (1 | 2 | 8 | 32)) barrier_here(nullptr), smp_call(barrier_here, nullptr), barrier_here(nullptr); /* (coming in and out of the interrupt puts their code in order, too) */
+    return 0;
 }
 static long sys_robust(int tid, uint64_t uhead, uint64_t ulen)
 {
@@ -724,11 +800,11 @@ static long call(Frame *f) /* the call it was, or -1 if it is not one to be made
     case 26: r = sys_msync(s, a, b, c); break;
     case 27: r = sys_mincore(s, a, b, c); break;
     case 28: r = madvise(s, a, b, c); break;
-    case 149: r = lock_range(s, a, b); break;                                   /* mlock */
-    case 325: r = c > 1 ? -EINVAL : c ? 0 : lock_range(s, a, b); break;         /* mlock2 (1: as it is touched) */
-    case 150: r = 0; break;                                                    /* munlock */
+    case 149: r = sys_mlock(s, a, b, true, true); break;                       /* mlock */
+    case 325: r = c > 1 ? -EINVAL : sys_mlock(s, a, b, true, !c); break;       /* mlock2 (1: as it is touched) */
+    case 150: r = sys_mlock(s, a, b, false, false); break;                     /* munlock */
     case 151: r = sys_mlockall(s, a); break;
-    case 152: s->upfront = false, r = 0; break;                                /* munlockall */
+    case 152: s->upfront = false, r = sys_mlock(s, 0, USER_END, false, false), r = 0; break; /* munlockall */
     case 35: r = sys_sleep(a, b, false, 0); break;                                /* nanosleep */
     case 39: r = p->nr[p->pids->level]; break;                                                /* getpid */
     case 140: r = proc_nice(p, (int)a, (int)b, nullptr); break;                /* getpriority */
@@ -742,7 +818,7 @@ static long call(Frame *f) /* the call it was, or -1 if it is not one to be made
     case 231: proc_exit((int)(a & 0xff) << 8);                                 /* exit_group: all of them */
     case 61: r = proc_wait4(p, (int)a, b, c, d); break;                        /* wait4 */
     case 63: r = sys_uname(a); break;
-    case 96: r = a ? put_time(a, wall_ns(), 1000) : 0; break;                  /* gettimeofday */
+    case 96: r = (a && put_time(a, wall_ns(), 1000)) || (b && copy_out(b, zero, 8)) ? -EFAULT : 0; break; /* gettimeofday */
     case 97: r = sys_rlimit(p, a, 0, b); break;                                /* getrlimit */
     case 98: r = sys_rusage(t, p, (int)a, b); break;                           /* getrusage */
     case 99: r = sys_sysinfo(a); break;
@@ -750,7 +826,7 @@ static long call(Frame *f) /* the call it was, or -1 if it is not one to be made
     case 102: case 104: case 105: case 106: case 107: case 108: case 113: case 114: case 115: case 116: case 117: case 118: case 119: case 120: case 122: case 123: case 125: case 126:
         r = cred_syscall(p, nr, arg);                                          /* users, groups and capabilities */
         break;
-    case 109: r = proc_pgid(p, (int)a, (int)b); break;                         /* setpgid */
+    case 109: r = (int)a < 0 || (int)b < 0 ? -EINVAL : proc_pgid(p, (int)a, (int)b); break;                         /* setpgid */
     case 110: r = proc_ppid(p); break;                                         /* getppid */
     case 111: r = p->gr[p->pids->level]; break;                                              /* getpgrp */
     case 112: r = proc_setsid(p); break;                          /* setsid */
@@ -760,11 +836,8 @@ static long call(Frame *f) /* the call it was, or -1 if it is not one to be made
         r = p->persona;
         if ((uint32_t)a != 0xffffffff) (a & 0xff) ? (void)(r = -EINVAL) : (void)(p->persona = (uint32_t)a);
         break;
-    case 142: r = b ? 0 : -EINVAL; break;                                      /* sched_setparam and the like: there is one way of taking turns */
-    case 143: r = b ? copy_out(b, zero, 4) : -EINVAL; break;                   /* sched_getparam */
-    case 144: r = b == 0 || b == 3 || b == 5 ? 0 : -EPERM; break;              /* sched_setscheduler: OTHER, BATCH, IDLE */
-    case 145: r = 0; break;                                                    /* sched_getscheduler */
-    case 146: case 147: r = a == 1 || a == 2 ? (nr == 146 ? 99 : 1) : a <= 5 ? 0 : -EINVAL; break; /* sched_get_priority_max, _min */
+    case 142: case 143: case 144: case 145: r = sys_turns(p, nr, (int)a, b, c); break;
+    case 146: case 147: r = a == 1 || a == 2 ? (nr == 146 ? 99 : 1) : a <= 6 && a != 4 ? 0 : -EINVAL; break; /* sched_get_priority_max, _min */
     case 103: r = sys_syslog((int)a, b, (int)c); break;
     case 157: r = proc_prctl(p, a, b, c, d, arg[4]); break;
     case 153: r = can(26) ? tty_hangup(p) : -EPERM; break;                     /* vhangup */
@@ -774,7 +847,7 @@ static long call(Frame *f) /* the call it was, or -1 if it is not one to be made
     case 272: r = sys_unshare(p, a); break;
     case 435: r = sys_clone3(f, a, b); break;
     case 308: r = sys_setns(p, a, b); break;
-    case 324: r = !a ? 0 : -EINVAL; break;                                      /* membarrier: none of its kinds */
+    case 324: r = sys_membarrier((uint32_t)a, (uint32_t)b); break;
     case 424:                                                                  /* pidfd_send_signal */
         r = -EBADF;
         for (File *x = fd_get(p, a); x; file_put(x), x = nullptr) r = pidfd_pid(x) <= 0 || d ? -EINVAL : c ? sig_queue(p, pidfd_pid(x), 0, (int)b, c) : proc_kill(p, pidfd_pid(x), 0, (int)b);
@@ -797,7 +870,7 @@ static long call(Frame *f) /* the call it was, or -1 if it is not one to be made
     case 227: r = a ? -EINVAL : sys_settime(b, 1000000000); break; /* clock_settime */
     case 228: r = a > 11 ? -EINVAL : put_time(b, wall(a) ? wall_ns() : a == 2 || a == 3 ? cpu_ns(t, p, a == 3) : now_ns(), 1); break; /* clock_gettime */
     case 229: r = a > 11 ? -EINVAL : b ? put_time(b, 1, 1) : 0; break;         /* clock_getres */
-    case 230: r = a > 11 ? -EINVAL : sys_sleep(c, d, b & 1, wall(a) ? wall_base : 0); break;            /* clock_nanosleep */
+    case 230: r = a > 11 ? -EINVAL : a == 2 || a == 3 ? -EOPNOTSUPP : sys_sleep(c, d, b & 1, wall(a) ? wall_base : 0); break;            /* clock_nanosleep */
     case 322: r = proc_exec(f, (int)a, b, c, d, arg[4]); break;                /* execveat */
     case 273: r = b != 24 ? -EINVAL : (t->robust = a, 0); break;               /* set_robust_list */
     case 274: r = sys_robust((int)a, b, c); break;
@@ -807,7 +880,7 @@ static long call(Frame *f) /* the call it was, or -1 if it is not one to be made
         r = (a && copy_out(a, &this_cpu()->id, 4)) || (b && copy_out(b, zero, 4)) ? -EFAULT : 0;
         break;
     case 317: r = rules_set(a, b, c); break;                                   /* seccomp */
-    case 318: r = sys_getrandom(a, b); break;
+    case 318: r = sys_getrandom(a, b, c); break;
     case 434: r = pidfd_open(p, a, b); break;
     case 312: { /* kcmp: whether two processes' files are the same open one */
         Proc *me = p;

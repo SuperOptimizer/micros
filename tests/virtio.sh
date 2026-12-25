@@ -17,8 +17,9 @@ if [ "${1#-}" = "$1" ]; then
     LOG=virtio-tap TAP=1 unshare -n sh "$here/linux.sh" "$t/qemu" "$b" > "$t/tap" 2>&1 & tap=$!
     # and by itself, with the network that QEMU makes up: an address by DHCP, and the cable pulled out and put back
     mkfifo "$t/m.in" "$t/m.out"
+    : > "$b/virtio-link.log"
     cat "$t/m.out" > /dev/null & said=$!
-    { sleep 12; echo "set_link net off"; sleep 2; echo "set_link net on"; sleep 2; echo system_powerdown; sleep 1000; } > "$t/m.in" & hands=$!
+    { n=0; while [ $n -lt 40 ] && [ "$(grep -c "answers in" "$b/virtio-link.log")" -lt 4 ]; do sleep 1; n=$((n + 1)); done; echo "set_link net off"; sleep 2; echo "set_link net on"; sleep 2; echo system_powerdown; sleep 1000; } > "$t/m.in" & hands=$!
     python3 "$here/../tools/mfs.py" image "$t/vol.img" 64 > /dev/null
     timeout 60 sh "$here/../tools/qemu.sh" "$b/esp" "$t" "$t/vol.img" -monitor "pipe:$t/m" -fw_cfg name=opt/micros/cmdline,string="ping=10.0.2.2 " \
         -netdev user,id=net -device virtio-net-pci,netdev=net,romfile= < /dev/null > "$b/virtio-link.log" 2>&1

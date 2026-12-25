@@ -52,6 +52,8 @@ struct Node {
     bool listed;             /* and one of them is an access list */
     struct Heard *heard;     /* inotify.c: who wants to hear of it */
     struct Mq *mq;           /* ipc.c: a queue of messages, or null */
+    bool memfd;              /* made by memfd_create: only such a one can be sealed, */
+    uint8_t seals;           /* against (F_SEAL_) more seals 1, getting shorter 2, longer 4, being written to 8, or from now on 16 (lock) */
     bool overheard;          /* ... or may of the directory that it is in */
     bool unnamed;            /* a pipe or a memory file that never had a name; what that file was to be called is in `link` */
     struct Pipe *pipe;       /* a pipe: what flows through it, while somebody has it open */
@@ -75,6 +77,16 @@ struct Node {
     uint32_t dirty, ndirty;  /* cache.c: its pages that the disk does not have yet */
     Node *dnext, *dprev;
 };
+
+/* sigio.c */
+long sigio_on(File *f, int fd, bool on), sigio_fcntl(File *f, int fd, uint64_t cmd, uint64_t arg);
+void sigio_gone(File *f);
+/* pipe.c */
+extern const FileOps pipe_ops;
+long pipe_open(File *f), pipe_size(File *f, uint64_t want /* 0: tell */);
+int pipe_which(File *f);
+long sys_pipe(Proc *p, uint64_t ufds, uint64_t flags);
+long sys_splice(Proc *p, uint64_t ifd, uint64_t uiat, uint64_t ofd, uint64_t uoat, uint64_t n, uint64_t flags), sys_tee(Proc *p, uint64_t ifd, uint64_t ofd, uint64_t n, uint64_t flags);
 
 /* cred.c: may the running thread? */
 long node_asked(const Node *n, uint32_t want);
@@ -267,6 +279,7 @@ const char *ns_kind(int kind);
 long ns_ioctl(File *f, uint64_t cmd, uint64_t arg);
 void cgroup_text(Text *x, const Node *n);
 void procs_each(const Cgroup *g, void (*fn)(Proc *p, void *arg), void *arg);
+bool proc_going(const Cgroup *g); /* another than the caller's, in g or below, is ending and has not given its memory back yet */
 int proc_heaviest(const Cgroup *g, uint64_t all);
 void cgroup_path(Text *x, int pid);
 long cgroup_write(const Node *n, const char *t);
@@ -322,6 +335,7 @@ void library_stale(Node *n); /* (image_stale calls it) */
 /* cache.c: files on volumes. The first three: n->lock held for writing. */
 bool cache_init(void); /* false: no memory for it */
 long file_flush(Node *n, bool attrs); /* what the disk does not have yet is written there; attrs: also what stat says, if that is all */
+long file_fill(Node *n, uint64_t off, uint64_t end, bool over); /* zeroes there, over what is there already or only where there is nothing */
 long file_truncate(Node *n, uint64_t size);
 void file_drop(Node *n); /* n is going: so do its pages */
 long file_read(Node *n, uint64_t buf, uint64_t len, uint64_t off, bool user);

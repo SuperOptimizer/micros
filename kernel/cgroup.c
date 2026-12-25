@@ -370,9 +370,14 @@ bool cgroup_tight(void)
     Cgroup *g = full_of();
     t->tight = true;
     if (!g) return true;
+    bool again = true;
+    int i = 0; /* one that is ending already gives back what it had: nobody else has to go for that */
+    for (; again && i < 2000 && g->mem >= g->max && proc_going(g); i++)
+        if (thread_sleep_until(now_ns() + 1000000, ATT_KILL) == INTERRUPTED) again = false;
+    if (i && i < 2000) return cgroup_put(g), again;
     int pid = one_ends(g);
-    bool again = pid && pid != t->proc->pid;
-    for (int i = 0; again && i < 2000 && g->mem >= g->max && proc_there(pid); i++)
+    again = pid && pid != t->proc->pid;
+    for (i = 0; again && i < 2000 && g->mem >= g->max && proc_there(pid); i++)
         if (thread_sleep_until(now_ns() + 1000000, ATT_KILL) == INTERRUPTED) again = false;
     cgroup_put(g);
     return again;

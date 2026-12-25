@@ -240,6 +240,7 @@ int uvm_move(uint64_t root, uint64_t from, uint64_t to, uint64_t len); /* pages 
 uint32_t uvm_pages(uint64_t root, uint64_t va, uint32_t n, bool into, uint64_t *pa); /* where up to n pages from va on are, as far as they are the program's own and it may read them (into: write to them): how many */
 uint64_t uvm_common(uint64_t root, uint64_t va);                        /* where va is, if that is memory shared with other processes; or 0 */
 int uvm_common_map(uint64_t root, uint64_t va, uint64_t pa, uint64_t flags); /* the page at pa, which the caller has, at va, where there is nothing yet: it is shared from now on. 0 or -1 */
+bool page_alone(uint64_t pa);
 void page_put(uint64_t pa);                                             /* the caller has that page no more: it is free once nobody has it mapped, either */
 uint64_t uvm_flags(uint64_t root, uint64_t va);                         /* what the page at va may be used for, or 0: there is none */
 int uvm_device(uint64_t root, uint64_t va, uint64_t pa, uint64_t len, uint64_t flags); /* a device's memory, where there is nothing yet; 0 or -1 */
@@ -430,6 +431,7 @@ struct Thread {
     uint64_t *dr;        /* the debug registers it is to have, 0 to 7; or null: none */
     uint64_t due;        /* when the call is to end that it was in, if it is made again (due_nr); 0: nothing is known of that */
     long due_nr;
+    uint64_t slack; /* prctl's: only kept; sleeps are as exact as they can be */
     Rules *rules;  /* (its own to read; proc->sig) or null: it may make any call */
     SigInfo fault; /* what goes with the signal an instruction of its own raised */
     uint64_t alt_sp, alt_size; /* sigaltstack */
@@ -926,6 +928,7 @@ struct File {
     Mount *mount;    /* the one it was reached by, or null */
     void *priv;
     bool given;      /* its owner has sent it to another program (vfio.c) */
+    bool owned;      /* sigio.c knows something of it */
     struct Watch *watch; /* the epolls that ask about it (epoll.c) */
 };
 #define FD_MAX 65536 /* no process has more open files */
@@ -954,6 +957,7 @@ void files_put(Files *fs);
 void files_exec(Files *fs);      /* exec: those marked close-on-exec go */
 File *fd_get(Proc *p, uint64_t fd); /* with a reference, for file_put; or null */
 void file_put(File *f);
+bool file_sealed(File *f); /* against being written to */
 bool node_shares(File *f, bool write); /* does mmap with MAP_SHARED give the file itself? */
 struct Node *node_private(File *f); /* the file whose contents mmap may share out copies of (library.c), or null */
 long node_map(File *f, uint64_t root, uint64_t va, uint64_t len, uint64_t off, uint64_t flags); /* then: so */
@@ -1017,6 +1021,7 @@ typedef struct Space_ { /* an address space and what is where in it: shared by a
     uint64_t args[3];   /* on its stack: where the arguments begin, where they end and the environment begins, and where that ends */
     Vma *vmas;          /* the ranges mmap gave out, highest first, neighbours merged */
     Vma *unforked;      /* the ranges, of all that is mapped, that a child is not to have (MADV_DONTFORK), in the same order */
+    Vma *locked;        /* and those that mlock has been asked for: nothing is ever taken from a process anyway */
     Vma *wiped;         /* and those that a child has without their contents (MADV_WIPEONFORK) */
     struct ShmAt *shms; /* where System V's shared memory is (ipc.c) */
     DevMap *devs;       /* of them, those that are a device's */
@@ -1154,6 +1159,7 @@ struct Proc {
     bool stopped;  /* (sig) it stands still until SIGCONT */
     uint8_t news;  /* (procs) what its parent has not been told by wait: it has STOPPED, or CONTINUED */
     int stopsig;
+    int parting;    /* the signal its end is to its parent: SIGCHLD, unless clone says another, or none */
     uint32_t halts; /* (sig) how many times it has been */
     bool killed;    /* SIGKILL has come */
     int execing;    /* (sig) threads of it that are just starting a program: whom it may be traced by is settled then */
@@ -1174,7 +1180,9 @@ struct Proc {
     SigAct act[64];
     SigInfo info[64];        /* what came with each pending one */
     /* its alarm (sig.c's own lock) */
-    struct Alarm *alarm, *timers; /* setitimer's; timer_create's */
+    struct Alarm *alarm[3], *timers; /* setitimer's; timer_create's */
+    struct Queued *queued; /* (sig) real-time signals that have come more than once */
+    uint32_t nqueued;
     uint64_t spent[2]; /* by threads that have ended (sig) */
     uint64_t kids[2];  /* by children that have been waited for, and theirs (proc.c's lock) */
     /* its place among the others and its end: all under proc.c's lock */
@@ -1217,7 +1225,7 @@ long proc_affinity(int tid, bool set, uint64_t mask[MAX_CPUS / 64]);
 int proc_ppid(Proc *p);
 /* cred.c */
 #define ALL_CAPS ((1ul << 41) - 1)
-enum { CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CAP_KILL, CAP_SETGID, CAP_SETUID, CAP_SETPCAP, CAP_NET_BIND_SERVICE = 10, CAP_NET_ADMIN = 12, CAP_NET_RAW, CAP_SYS_CHROOT = 18, CAP_SYS_PTRACE,
+enum { CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CAP_KILL, CAP_SETGID, CAP_SETUID, CAP_SETPCAP, CAP_NET_BIND_SERVICE = 10, CAP_IPC_LOCK = 14, CAP_NET_ADMIN = 12, CAP_NET_RAW, CAP_SYS_CHROOT = 18, CAP_SYS_PTRACE,
        CAP_SYS_ADMIN = 21, CAP_SYS_BOOT, CAP_SYS_NICE = 23, CAP_SYS_RESOURCE, CAP_SYS_TIME, CAP_MKNOD = 27, CAP_SETFCAP = 31, CAP_SYSLOG = 34 };
 bool can(int cap); /* the running thread, whatever it is that this is done to; the kernel may everything */
 bool can_in(const UserNs *u, int cap); /* to what is u's */
@@ -1254,6 +1262,7 @@ void *proc_part(int pid, int which); /* with a reference; null: it is no more */
 bool proc_with(int pid, void (*fn)(Proc *p, void *arg), void *arg); /* with p->sig held and p not yet at its end; false: it is */
 void proc_spent(Proc *p, uint64_t t[2]);
 bool proc_there(int pid);
+bool proc_group_there(int pgid);
 int proc_with_tid(int tid); /* whose thread that is; or a number that no process has */
 int proc_called(const PidNs *ns, int n); /* the process that is called that there; 0: there is none */
 size_t proc_pids(const PidNs *ns, int *v, size_t cap);          /* how many there are, and the numbers there of as many of them as fit */
@@ -1271,6 +1280,7 @@ long proc_prctl(Proc *p, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_
 long proc_waitid(Proc *p, int which, long id, uint64_t uinfo, uint64_t options, uint64_t rusage);
 int pidfd_pid(File *f); /* or -1 */
 long space_write(Space *s, uint64_t va, const void *buf, uint64_t n); /* into it, even where the process itself may only read (it gets a page of its own): 0 or -EFAULT */
+uint64_t space_locked(Space *s); /* how much of it mlock has been asked for */
 long space_read_as(Space *s, uint64_t va, void *buf, uint64_t n), space_write_as(Space *s, uint64_t va, const void *buf, uint64_t n); /* the same, where it could do it itself */
 long space_read(Space *s, uint64_t va, void *buf, uint64_t n); /* what is in another's memory: 0 or -EFAULT */
 void clock_was_set(void); /* sig.c: who asked to hear of it does */
@@ -1331,6 +1341,7 @@ bool sig_child(Proc *parent, Proc *child); /* SIGCHLD for a child's end; true: t
 bool sig_fault_with(int sig, SigInfo with);
 bool sig_fault(int sig, int code, uint64_t addr); /* the running thread's own fault: true if a handler of its will take it */
 void sig_retarget(Proc *p);                /* p->sig held: the process's pending signals offered to its threads again */
+void sig_unqueue(Proc *p, int tid); /* p->sig held: what has come for that thread again and again, or (0) for all of it, is dropped */
 void sig_exec(Proc *p, Thread *t);         /* handlers do not survive an exec */
 bool cut_short(const Frame *f); /* the call that f comes back from was, by a signal, before it did anything */
 void sig_deliver(Frame *f, long nr);       /* on the way back into a program, with something needing attention; nr: the call
@@ -1404,7 +1415,8 @@ static inline bool urange(uint64_t a, uint64_t n) { return a < USER_END && n <= 
 long kbuf_in(void *dst, uint64_t src, uint64_t n); /* it was not the program's memory: Thread.kbuf, or -EFAULT */
 static inline long copy_in(void *dst, uint64_t src, uint64_t n) { return urange(src, n) && !ucopy(dst, (void *)src, n) ? 0 : kbuf_in(dst, src, n); }
 /* (With a spin lock held this can fail because a fork left the page to several processes: then let go of the lock, and if ureach() can do something about it, try again.) */
-static inline long copy_out(uint64_t dst, const void *src, uint64_t n) { return urange(dst, n) && !ucopy((void *)dst, src, n) ? 0 : -EFAULT; }
+long kbuf_out(uint64_t dst, const void *src, uint64_t n);
+static inline long copy_out(uint64_t dst, const void *src, uint64_t n) { return urange(dst, n) && !ucopy((void *)dst, src, n) ? 0 : kbuf_out(dst, src, n); }
 bool uread(uint64_t src, uint64_t n);  /* the same, to read it */
 bool ureach(uint64_t dst, uint64_t n); /* proc.c: may the running program write there? Its memory is ready for that then. No lock held */
 long copy_str(char *dst, uint64_t src, uint64_t max); /* a string of the process's, NUL included, into max bytes: its length or an error */

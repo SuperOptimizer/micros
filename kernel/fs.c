@@ -7,10 +7,10 @@
 #include "fs.h"
 
 enum {
-    O_ACCMODE = 3, O_RDONLY = 0, O_WRONLY = 1, O_CREAT = 0x40, O_EXCL = 0x80, O_TRUNC = 0x200, O_APPEND = 0x400, O_NONBLOCK = 0x800, O_DSYNC = 0x1000 /* O_SYNC has it too */, O_DIRECT = 0x4000,
+    O_ACCMODE = 3, O_RDONLY = 0, O_WRONLY = 1, O_CREAT = 0x40, O_EXCL = 0x80, O_TRUNC = 0x200, O_APPEND = 0x400, O_NONBLOCK = 0x800, O_ASYNC = 0x2000, O_DSYNC = 0x1000 /* O_SYNC has it too */, O_DIRECT = 0x4000,
     O_NOCTTY = 0x100, O_DIRECTORY = 0x10000, O_NOFOLLOW = 0x20000, O_CLOEXEC = 0x80000,
     AT_FDCWD = -100, AT_SYMLINK_NOFOLLOW = 0x100, AT_REMOVEDIR = 0x200, AT_EMPTY_PATH = 0x1000, O_PATH = 0x200000,
-    FEW = 64, PIPE_SIZE = 65536,
+    FEW = 64,
 };
 struct Files {
     atomic_int refs;
@@ -607,6 +607,17 @@ void fs_sync(void)
 
 /* ---- what can be open ---- */
 
+/* RLIMIT_FSIZE: a file gets no longer than that by what this process does. *n is cut to what may be written from off on */
+static long within(uint64_t off, uint64_t *n)
+{
+    Thread *t = this_thread();
+    const uint64_t most = t->proc->lim[1][0];
+    if (off + *n <= most || !*n) return 0;
+    if (off < most) return *n = most - off, 0;
+    sig_send(t->proc, t->tid, 25 /* SIGXFSZ */, nullptr);
+    return -EFBIG;
+}
+static long sealed(const Node *n, uint64_t end /* of what is to be written */) { return n->seals & 24 || ((n->seals & 4) && end > n->size) ? -EPERM : 0; }
 static long reg_read(File *f, uint64_t buf, uint64_t n, uint64_t off)
 {
     return (f->flags & O_DIRECT) && f->node->vol ? file_direct(f->node, buf, n, off) : node_rw(f->node, buf, n, off, false, true);
@@ -614,6 +625,9 @@ static long reg_read(File *f, uint64_t buf, uint64_t n, uint64_t off)
 static long reg_write(File *f, uint64_t buf, uint64_t n, uint64_t off)
 {
     bool direct = (f->flags & O_DIRECT) && f->node->vol;
+    long no = within(off, &n);
+    if (!no && f->node->seals) no = sealed(f->node, off + n);
+    if (no) return no;
     if ((f->node->mode & 06000) || f->node->attrs) ids_off(f->node);
     long r = direct ? file_direct_write(f->node, buf, n, off) : node_rw(f->node, buf, n, off, true, true);
     if (direct) image_stale(f->node);
@@ -736,6 +750,7 @@ static const struct {
 
 /* mmap with MAP_SHARED: the file's own pages at va, where there is nothing yet, all of them from now on; there is nothing behind its
    end. Only a file in memory has such pages. What fails leaves some, for the caller to take away. */
+bool file_sealed(File *f) { return f->node && (f->node->seals & 24); }
 bool node_shares(File *f, bool write) { return f->ops == &reg_ops && !f->node->made && (f->node->vol || write || !f->node->ro); }
 long file_sync(File *f) { return node_sync(f->node); }
 Node *node_private(File *f) { return f->ops == &reg_ops && !f->node->made && !atomic_load(&f->node->mapped) ? f->node : nullptr; } /* (nobody tells of what is written to a mapped one) */
@@ -756,16 +771,6 @@ long node_map(File *f, uint64_t root, uint64_t va, uint64_t len, uint64_t off, u
     return err;
 }
 
-typedef struct Pipe {
-    Spin lock;
-    char *buf;
-    uint32_t head, len;
-    int files;            /* that have it (pipes_lock); the last takes it along */
-    int readers, writers; /* open ends */
-    uint32_t reads, writes; /* times each kind of end has been opened */
-    uint32_t came, full; /* for poll's stamp */
-    WaitQ rwait, wwait;
-} Pipe;
 /* What poll(2) waits for is any change in anything it can ask about: whoever changes such a thing says so here, and
    every poller looks again. Crude, and never wrong. */
 static atomic_ulong poll_gen;
@@ -798,150 +803,6 @@ uint32_t poll_bits(File *f, uint32_t stamp[2])
     return m | (m & POLLIN ? 0x40 : 0) | (m & POLLOUT ? 0x100 : 0); /* and under the names for "normal" data, which is all there is */
 }
 
-static long pipe_read(File *f, uint64_t buf, uint64_t n, uint64_t)
-{
-    Pipe *p = f->priv;
-    long r = 0;
-    if (!n) return 0;
-again:;
-    uint64_t fl = spin_lock(&p->lock);
-    while (!p->len && p->writers && !(f->flags & O_NONBLOCK))
-        if (wq_wait(&p->rwait, &p->lock, 0, ATT_SIG | ATT_KILL) == INTERRUPTED) {
-            spin_unlock(&p->lock, fl);
-            return -ERESTART;
-        }
-    if (p->len) {
-        /* Copied under the lock: a fault in the process's buffer is fixed up, or gets what is promised there, without sleeping. */
-        uint32_t c = (uint32_t)MIN(n, p->len), c1 = MIN(c, PIPE_SIZE - p->head);
-        if (copy_out(buf, p->buf + p->head, c1) || copy_out(buf + c1, p->buf, c - c1)) {
-            spin_unlock(&p->lock, fl);
-            if (ureach(buf, c)) goto again;
-            return -EFAULT;
-        } else {
-            p->head = (p->head + c) % PIPE_SIZE, p->len -= c, r = c;
-            wq_wake(&p->wwait, ALL);
-            poll_notify();
-        }
-    } else if (p->writers)
-        r = -EAGAIN;
-    spin_unlock(&p->lock, fl);
-    return r;
-}
-static long pipe_write(File *f, uint64_t buf, uint64_t n, uint64_t)
-{
-    Pipe *p = f->priv;
-    uint64_t done = 0, fl = spin_lock(&p->lock);
-    long err = 0;
-    while (done < n && !err) {
-        uint32_t room = PIPE_SIZE - p->len, want = (uint32_t)MIN(n - done, PIPE_SIZE);
-        if (!p->readers)
-            err = -EPIPE;
-        else if (!room || (n <= PAGE && room < n)) { /* up to a page goes in whole or not at all */
-            p->full++;
-            if (f->flags & O_NONBLOCK)
-                err = -EAGAIN;
-            else if (wq_wait(&p->wwait, &p->lock, 0, ATT_SIG | ATT_KILL) == INTERRUPTED)
-                err = -ERESTART;
-        } else {
-            uint32_t c = MIN(room, want), tail = (p->head + p->len) % PIPE_SIZE, c1 = MIN(c, PIPE_SIZE - tail);
-            if (copy_in(p->buf + tail, buf + done, c1) || copy_in(p->buf, buf + done + c1, c - c1)) {
-                spin_unlock(&p->lock, fl);
-                if (!uread(buf + done, c)) err = -EFAULT;
-                fl = spin_lock(&p->lock);
-            }
-            else {
-                p->len += c, done += c, p->came++;
-                wq_wake(&p->rwait, ALL);
-                poll_notify();
-            }
-        }
-    }
-    spin_unlock(&p->lock, fl);
-    Thread *t = this_thread();
-    if (err == -EPIPE) sig_send(t->proc, t->tid, 13 /* SIGPIPE */, nullptr); /* acted on as the call returns, with the file let go */
-    return done ? (long)done : err;
-}
-static uint32_t pipe_poll(File *f, uint32_t *stamp)
-{
-    Pipe *p = f->priv;
-    uint64_t fl = spin_lock(&p->lock);
-    uint32_t m = (f->flags & O_ACCMODE) == O_WRONLY ? (PIPE_SIZE - p->len >= PAGE ? POLLOUT : 0) | (p->readers ? 0 : POLLERR)
-                                                    : (p->len ? POLLIN : 0) | (p->writers || p->writes == f->off ? 0 : POLLHUP);
-    if ((f->flags & O_ACCMODE) == 2 && PIPE_SIZE - p->len >= PAGE) m |= POLLOUT; /* (one with a name, open for both) */
-    stamp[0] = p->came, stamp[1] = p->full;
-    spin_unlock(&p->lock, fl);
-    return m;
-}
-static Spin pipes_lock; /* every Node's pipe, every Pipe's files */
-static Pipe *pipe_new(int files)
-{
-    Pipe *p = kzalloc(sizeof *p);
-    uint64_t pa = p ? page_alloc(4) : 0; /* PIPE_SIZE */
-    if (!pa) return kfree(p), nullptr;
-    p->buf = P2V(pa), p->files = files;
-    return p;
-}
-static void pipe_free(Pipe *p)
-{
-    if (p) page_free(V2P(p->buf), 4), kfree(p);
-}
-static void pipe_put(File *f)
-{
-    Pipe *p = f->priv;
-    uint64_t fl = spin_lock(&pipes_lock);
-    bool last = !--p->files;
-    if (last && f->node) f->node->pipe = nullptr;
-    spin_unlock(&pipes_lock, fl);
-    f->priv = nullptr;
-    if (last) pipe_free(p);
-}
-static void pipe_close(File *f)
-{
-    Pipe *p = f->priv;
-    if (!p) return; /* it never came to be open */
-    uint32_t acc = f->flags & O_ACCMODE;
-    uint64_t fl = spin_lock(&p->lock);
-    p->readers -= acc != O_WRONLY, p->writers -= acc != O_RDONLY;
-    wq_wake(&p->rwait, ALL), wq_wake(&p->wwait, ALL);
-    spin_unlock(&p->lock, fl);
-    poll_notify();
-    pipe_put(f);
-}
-static const FileOps pipe_ops = {.read = pipe_read, .write = pipe_write, .close = pipe_close, .poll = pipe_poll};
-/* A pipe with a name, being opened: each kind of end waits until there is the other, even if that has gone again by the time we
-   look. With O_NONBLOCK reading goes ahead and writing is refused. On an error the caller lets go of f, which undoes the rest. */
-static long pipe_open(File *f)
-{
-    uint32_t acc = f->flags & O_ACCMODE;
-    long r = 0;
-    Pipe *mine = pipe_new(0), *p;
-    if (!mine) return -ENOMEM;
-    uint64_t fl = spin_lock(&pipes_lock);
-    if (!f->node->pipe) f->node->pipe = mine, mine = nullptr;
-    p = f->priv = f->node->pipe, p->files++;
-    spin_unlock(&pipes_lock, fl);
-    pipe_free(mine);
-    fl = spin_lock(&p->lock);
-    bool wait = !f->node->unnamed; /* (one without a name has had both ends from the start) */
-    if (wait && acc == O_WRONLY && (f->flags & O_NONBLOCK) && !p->readers) {
-        spin_unlock(&p->lock, fl);
-        pipe_put(f);
-        return -ENXIO;
-    }
-    if (acc != O_WRONLY) p->readers++, p->reads++, wq_wake(&p->wwait, ALL);
-    if (acc != O_RDONLY) p->writers++, p->writes++, wq_wake(&p->rwait, ALL);
-    if (wait && acc == O_RDONLY && !p->writers) {
-        uint32_t seen = p->writes;
-        if (f->flags & O_NONBLOCK) f->off = seen; /* nobody has hung up on it yet (pipe_poll) */
-        else
-            while (!r && p->writes == seen) r = wq_wait(&p->rwait, &p->lock, 0, ATT_SIG | ATT_KILL) == INTERRUPTED ? -ERESTART : 0;
-    } else if (wait && acc == O_WRONLY && !p->readers)
-        for (uint32_t seen = p->reads; !r && p->reads == seen;) r = wq_wait(&p->wwait, &p->lock, 0, ATT_SIG | ATT_KILL) == INTERRUPTED ? -ERESTART : 0;
-    spin_unlock(&p->lock, fl);
-    poll_notify();
-    return r;
-}
-
 File *file_new(const FileOps *ops, uint32_t flags, Node *n /* its reference becomes the file's */)
 {
     File *f = kzalloc(sizeof *f);
@@ -952,6 +813,7 @@ void file_put(File *f)
 {
     if (atomic_fetch_sub(&f->refs, 1) != 1) return;
     if (f->watch) epoll_gone(f);
+    if (f->owned) sigio_gone(f);
     if (f->ops->close) f->ops->close(f);
     locks_drop(f, f);
     if (f->node && f->ops != &path_ops) inotify_did(f->node, f->flags & O_ACCMODE ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE);
@@ -1211,9 +1073,15 @@ static long sys_openat2(Proc *p, uint64_t dirfd, uint64_t upath, uint64_t uhow, 
 {
     uint64_t v[3]; /* flags, mode, what the way there may not be */
     if (size < sizeof v) return -EINVAL;
+    if (size > PAGE) return -E2BIG;
     if (copy_in(v, uhow, sizeof v)) return -EFAULT;
-    if (v[2] & 32 /* only what is in memory anyway */) return -EAGAIN;
-    if (v[2] & ~31ull || (v[2] & 24) == 24 || v[0] >> 32 || (v[1] && !(v[0] & (O_CREAT | 0x400000)))) return -EINVAL;
+    for (uint64_t i = sizeof v; i < size; i++) { /* of a later kernel's, and not to be asked for here */
+        char c;
+        if (copy_in(&c, uhow + i, 1)) return -EFAULT;
+        if (c) return -E2BIG;
+    }
+    if (v[2] & 32 && !(v[2] & ~63ull)) return -EAGAIN; /* only what is in memory anyway: who asks for that asks again */
+    if (v[2] & ~31ull || (v[1] & ~07777ull) || (v[2] & 24) == 24 || v[0] >> 32 || (v[1] && !(v[0] & (O_CREAT | 0x400000)))) return -EINVAL;
     Thread *t = this_thread();
     t->walk_how = (uint32_t)v[2];
     long r = sys_open(p, dirfd, upath, v[0], v[1]);
@@ -1225,11 +1093,12 @@ File *mem_file(Node *n, bool write) { return file_new(&reg_ops, write ? 2 : 0, n
 long node_open(Proc *p, Node *n, uint64_t flags, bool new) { return open_place(p, (Place){.n = n}, flags, new); }
 static long sys_memfd(Proc *p, uint64_t uname, uint64_t flags) /* memfd_create: a file in memory, without a name in the tree */
 {
-    enum { CLOEXEC = 1, SEALING = 2 /* (there are no seals: fcntl says so) */, EXEC = 16 };
+    enum { CLOEXEC = 1, SEALING = 2, NOEXEC = 8, EXEC = 16 };
     char name[250];
     long r = copy_str(name, uname, sizeof name);
-    if (r < 0 || (flags & ~(uint64_t)(CLOEXEC | SEALING | EXEC))) return r == -EFAULT ? r : -EINVAL;
-    Node *n = node_new(S_IFREG | 0777, nullptr);
+    if (r < 0 || (flags & ~(uint64_t)(CLOEXEC | SEALING | NOEXEC | EXEC))) return r == -EFAULT ? r : -EINVAL;
+    Node *n = node_new(S_IFREG | (flags & NOEXEC ? 0666 : 0777), nullptr);
+    if (n) n->memfd = true, n->seals = flags & (SEALING | NOEXEC) ? 0 : 1;
     if (n && (n->link = kmalloc((size_t)r + 1))) memcpy(n->link, name, (size_t)r), n->link[r] = 0;
     if (n) n->unnamed = true;
     return n ? open_place(p, (Place){.n = n}, 2 | (flags & CLOEXEC ? O_CLOEXEC : 0), true) : -ENOMEM;
@@ -1243,6 +1112,7 @@ static long rw(Proc *p, uint64_t fd, uint64_t buf, uint64_t n, bool write, const
     uint32_t acc = f->flags & O_ACCMODE;
     long r;
     n = MIN(n, 0x7ffff000);
+    if (at && (int64_t)*at < 0) return file_put(f), -EINVAL;
     if ((write ? !acc : acc == O_WRONLY) || f->ops == &path_ops)
         r = -EBADF;
     else if (!op)
@@ -1250,7 +1120,7 @@ static long rw(Proc *p, uint64_t fd, uint64_t buf, uint64_t n, bool write, const
     else if (!f->ops->seek)
         r = at ? -ESPIPE : op(f, buf, n, 0);
     else if (at)
-        r = op(f, buf, n, *at);
+        r = op(f, buf, n, write && (f->flags & O_APPEND) && f->node ? f->node->size : *at); /* (as on Linux: such a file is only ever added to) */
     else {
         mutex_lock(&f->lock);
         uint64_t off = write && (f->flags & O_APPEND) ? f->node->size : f->off;
@@ -1264,10 +1134,17 @@ static long rw(Proc *p, uint64_t fd, uint64_t buf, uint64_t n, bool write, const
 static long rwv(Proc *p, uint64_t fd, uint64_t iov, uint64_t n, bool write, const uint64_t *at)
 {
     long total = 0;
-    if (n > 1024) return -EINVAL;
-    File *f = n > 1 && !at ? fd_get(p, fd) : nullptr;
+    if (n > 1024 || (at && (int64_t)*at < 0)) return -EINVAL;
+    File *f = fd_get(p, fd);
+    if (!f) return -EBADF;
+    if ((write ? !(f->flags & O_ACCMODE) : (f->flags & O_ACCMODE) == O_WRONLY) || f->ops == &path_ops) total = -EBADF;
+    else if (at && !f->ops->seek) total = -ESPIPE;
+    uint64_t v[2];
+    for (uint64_t i = 0; i < n && !total; i++) total = copy_in(v, iov + 16 * i, 16) ? -EFAULT : v[1] >> 63 ? -EINVAL : 0;
+    if (total || !n) return file_put(f), total;
+    if (n == 1 || at) file_put(f), f = nullptr;
     if (f && f->ops->many && f->ops != &path_ops && (write ? f->flags & O_ACCMODE : (f->flags & O_ACCMODE) != O_WRONLY)) {
-        uint64_t all = 0, v[2];
+        uint64_t all = 0;
         for (uint64_t i = 0; i < n && !total; i++) total = copy_in(v, iov + 16 * i, 16), all += MIN(v[1], 0x7ffff000);
         if (!total) total = f->ops->many(f, &(Where){.iov = iov, .n = n}, all, write);
         if (total != -ENOSYS) return file_put(f), total;
@@ -1275,7 +1152,7 @@ static long rwv(Proc *p, uint64_t fd, uint64_t iov, uint64_t n, bool write, cons
     }
     if (f) file_put(f);
     for (uint64_t i = 0; i < n; i++) {
-        uint64_t v[2], pos = at ? *at + (uint64_t)total : 0;
+        uint64_t pos = at ? *at + (uint64_t)total : 0;
         long r = copy_in(v, iov + 16 * i, 16);
         if (!r) r = v[1] ? rw(p, fd, v[0], v[1], write, at ? &pos : nullptr) : 0;
         if (r < 0) return total ? total : r;
@@ -1318,7 +1195,10 @@ static long copy_between(File *in, uint64_t *iat, File *out, uint64_t *oat, uint
         if (reg) {
             if (!oat) mutex_lock(&out->lock);
             uint64_t at = oat ? *oat + done : out->flags & O_APPEND ? out->node->size : out->off;
-            w = node_rw(out->node, (uint64_t)b, (uint64_t)c, at, true, false);
+            uint64_t some = (uint64_t)c;
+            w = within(at, &some);
+            if (!w && out->node->seals) w = sealed(out->node, at + some);
+            if (!w) w = node_rw(out->node, (uint64_t)b, some, at, true, false);
             if (!oat && w > 0) out->off = at + (uint64_t)w;
             if (!oat) mutex_unlock(&out->lock);
         } else
@@ -1337,15 +1217,16 @@ static long sys_copy(Proc *p, uint64_t ifd, uint64_t uiat, uint64_t ofd, uint64_
 {
     uint64_t iat, oat;
     if ((uiat && copy_in(&iat, uiat, 8)) || (uoat && copy_in(&oat, uoat, 8))) return -EFAULT;
+    if ((uiat && (int64_t)iat < 0) || (uoat && (int64_t)oat < 0)) return -EINVAL;
     File *in = fd_get(p, ifd), *out = in ? fd_get(p, ofd) : nullptr;
-    long r = !out ? -EBADF : range && (out->flags & O_APPEND) ? -EBADF : range && (in->ops != &reg_ops || out->ops != &reg_ops) ? -EINVAL : 0;
+    long r = !out || !(out->flags & O_ACCMODE) || (in->flags & O_ACCMODE) == O_WRONLY ? -EBADF : range && (out->flags & O_APPEND) ? -EBADF : range && (in->ops != &reg_ops || out->ops != &reg_ops) ? -EINVAL : 0;
     if (!r && in->node == out->node) { /* not onto itself */
         uint64_t a = uiat ? iat : in->off, b = uoat ? oat : out->off;
         if (in == out && !uiat && !uoat) r = -EINVAL;
         else if (a < b + n && b < a + n) r = -EINVAL;
     }
     if (!r) r = copy_between(in, uiat ? &iat : nullptr, out, uoat ? &oat : nullptr, n);
-    if (r > 0 && ((uiat && copy_out(uiat, &iat, 8)) || (uoat && copy_out(uoat, &oat, 8)))) r = -EFAULT;
+    if (r >= 0 && ((uiat && copy_out(uiat, &iat, 8)) || (uoat && copy_out(uoat, &oat, 8)))) r = -EFAULT;
     if (in) file_put(in);
     if (out) file_put(out);
     return r;
@@ -1409,8 +1290,9 @@ static long sys_stat(Proc *p, uint64_t dirfd, uint64_t upath, uint64_t ust, uint
     place_put(n);
     return err;
 }
-static long sys_statx(Proc *p, uint64_t dirfd, uint64_t upath, uint64_t flags, uint64_t ubuf)
+static long sys_statx(Proc *p, uint64_t dirfd, uint64_t upath, uint64_t flags, uint32_t want, uint64_t ubuf)
 {
+    if ((flags & ~(uint64_t)(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | 0x800 | 0x6000)) || (flags & 0x6000) == 0x6000 || want >> 31) return -EINVAL;
     struct {
         uint32_t mask, blksize;
         uint64_t attributes;
@@ -1593,6 +1475,7 @@ static long sys_unlink(Proc *p, uint64_t dirfd, uint64_t upath, uint64_t flags)
 {
     char leaf[NAME_MAX + 1];
     long err;
+    if (flags & ~(uint64_t)AT_REMOVEDIR) return -EINVAL;
     Place at = resolve(p, dirfd, upath, true, leaf, &err);
     Node *dir = at.n;
     if (!dir) return err;
@@ -1713,6 +1596,58 @@ static long sys_getcwd(Proc *p, uint64_t ubuf, uint64_t cap)
     kfree(s);
     return r;
 }
+static long seal(Node *n, uint64_t add)
+{
+    if (add & ~31ull) return -EINVAL;
+    rw_lock(&n->lock, true);
+    long r = n->seals & 1 ? -EPERM : 0;
+    if (!r && (add & 8) && atomic_load(&n->mapped)) /* somebody could write to it still */
+        for (uint64_t i = 0; i < n->npages && !r; i++)
+            if (n->pages[i] && !page_alone(n->pages[i])) r = -EBUSY;
+    if (!r) n->seals |= (uint8_t)add;
+    rw_unlock(&n->lock);
+    return r;
+}
+/* fallocate: room for all of that, so that nothing written there fails for want of it; or zeroes there */
+static long sys_fallocate(Proc *p, uint64_t fd, uint64_t mode, uint64_t off, uint64_t len)
+{
+    enum { KEEP = 1, PUNCH = 2, ZERO = 16 };
+    if ((int64_t)off < 0 || (int64_t)len <= 0) return -EINVAL;
+    if ((mode & ~(uint64_t)(KEEP | PUNCH | ZERO)) || (mode & (PUNCH | ZERO)) == (PUNCH | ZERO) || ((mode & PUNCH) && !(mode & KEEP))) return -EOPNOTSUPP;
+    File *f = fd_get(p, fd);
+    if (!f) return -EBADF;
+    Node *n = f->node;
+    uint64_t end = off + len, grown;
+    long r = !(f->flags & O_ACCMODE) || f->ops == &path_ops ? -EBADF : !n ? -ESPIPE : TYPE(n) == S_IFIFO ? -ESPIPE : TYPE(n) == S_IFDIR ? -EISDIR : f->ops != &reg_ops || n->made ? -ENODEV : end > FILE_MAX ? -EFBIG : 0;
+    const bool over = mode & (PUNCH | ZERO);
+    if (!r && (n->seals & 24) && over) r = -EPERM;
+    if (!r && (n->seals & 4) && !(mode & KEEP) && end > n->size) r = -EPERM;
+    if (!r && !(mode & KEEP) && end > n->size && !(r = within(off, &len)) && off + len < end) r = -EFBIG;
+    if (!r && n->vol) {
+        if ((mode & KEEP) && end > n->size && !(mode & PUNCH)) r = -EOPNOTSUPP; /* (no room is kept after a file's end) */
+        else if (mode & PUNCH) end = MIN(end, n->size);
+        if (!r && off < end) r = file_fill(n, off, end, over);
+        image_stale(n);
+    } else if (!r) {
+        rw_lock(&n->lock, true);
+        grown = mode & KEEP ? n->size : MAX(n->size, end);
+        r = own(n);
+        if (!r && !(mode & PUNCH)) r = grow(n, UP(end, PAGE) / PAGE);
+        for (uint64_t at = off, c; !r && at < end && at / PAGE < n->npages; at += c) {
+            uint64_t *pg = &n->pages[at / PAGE];
+            c = MIN(end - at, PAGE - at % PAGE);
+            if (*pg && (mode & PUNCH) && c == PAGE) page_put(*pg), *pg = 0; /* (who has it mapped still has the page there was: rare enough) */
+            else if (*pg && over) memset((char *)P2V(*pg) + at % PAGE, 0, c);
+            else if (!*pg && !(mode & PUNCH) && !(*pg = fresh_page())) r = -ENOSPC;
+        }
+        if (!r) n->size = grown;
+        if (!r) n->mtime = wall_ns();
+        rw_unlock(&n->lock);
+    }
+    if (!r) inotify_did(n, IN_MODIFY);
+    file_put(f);
+    return r;
+}
 static long sys_fcntl(Proc *p, uint64_t fd, uint64_t cmd, uint64_t arg)
 {
     Files *fs = p->files;
@@ -1739,9 +1674,16 @@ static long sys_fcntl(Proc *p, uint64_t fd, uint64_t cmd, uint64_t arg)
         spin_unlock(&fs->lock, fl);
         break;
     case 3: r = f->flags; break; /* F_GETFL */
-    case 4: f->flags = (f->flags & ~(uint32_t)(O_APPEND | O_NONBLOCK | O_DIRECT)) | (arg & (O_APPEND | O_NONBLOCK | O_DIRECT)); break;
+    case 4:
+        f->flags = (f->flags & ~(uint32_t)(O_APPEND | O_NONBLOCK | O_DIRECT)) | (arg & (O_APPEND | O_NONBLOCK | O_DIRECT));
+        if ((arg ^ f->flags) & O_ASYNC) r = sigio_on(f, (int)fd, arg & O_ASYNC);
+        break;
+    case 8: case 9: case 10: case 11: case 15: case 16: r = f->ops == &path_ops ? -EBADF : sigio_fcntl(f, (int)fd, cmd, arg); break;
     case 5: case 6: case 7: case 36: case 37: case 38: r = locks_fcntl(p, f, fd, cmd, arg); break;
-    case 1032: r = f->ops == &pipe_ops ? PIPE_SIZE : -EBADF; break;
+    case 1031: r = pipe_size(f, MAX(arg, 1ul)); break;
+    case 1032: r = pipe_size(f, 0); break;
+    case 1033: r = !f->node || !f->node->memfd ? -EINVAL : !(f->flags & O_ACCMODE) ? -EPERM : seal(f->node, arg); break;
+    case 1034: r = !f->node || !f->node->memfd ? -EINVAL : f->node->seals; break;
     default: r = -EINVAL;
     }
     file_put(f);
@@ -1767,27 +1709,13 @@ static long sys_close_range(Proc *p, uint64_t from, uint64_t to, uint64_t flags)
 }
 static long sys_dup(Proc *p, uint64_t old, uint64_t new, uint64_t flags, bool dup3)
 {
+    if (dup3 && (old == new || (flags & ~(uint64_t)O_CLOEXEC))) return -EINVAL;
     File *f = fd_get(p, old);
     if (!f) return -EBADF;
-    if (old == new) return file_put(f), dup3 ? -EINVAL : (long)old;
+    if (old == new) return file_put(f), (long)old;
     long r = fd_put(p->files, f, 0, (long)MIN(new, FD_MAX), flags & O_CLOEXEC);
     if (r < 0) file_put(f);
     return r;
-}
-static long sys_pipe(Proc *p, uint64_t ufds, uint64_t flags)
-{
-    Pipe *pi = pipe_new(2);
-    Node *n = pi ? node_new(S_IFIFO | 0600, nullptr) : nullptr; /* it can be opened again, by way of /proc */
-    File *r = n ? file_new(&pipe_ops, flags & O_NONBLOCK, n) : nullptr, *w = r ? file_new(&pipe_ops, O_WRONLY | (flags & O_NONBLOCK), n) : nullptr;
-    if (!w) {
-        pipe_free(pi), kfree(r);
-        if (n) node_put(n);
-        return -ENOMEM;
-    }
-    n->pipe = pi, n->unnamed = true, node_ref(n);
-    pi->readers = pi->writers = pi->reads = pi->writes = 1;
-    r->priv = w->priv = pi;
-    return fd_install2(p, (File *[2]){r, w}, flags & O_CLOEXEC, ufds);
 }
 static long sys_truncate(Proc *p, uint64_t fd, uint64_t upath, uint64_t size)
 {
@@ -1799,6 +1727,9 @@ static long sys_truncate(Proc *p, uint64_t fd, uint64_t upath, uint64_t size)
     if (f) file_put(f);
     if (!n) return err ? err : f ? -EINVAL : -EBADF;
     if (!writable) err = -EINVAL;
+    else if ((int64_t)size < 0) err = -EINVAL;
+    else if (size > n->size && size > p->lim[1][0]) err = within(size, &(uint64_t){1});
+    else if (n->seals && (size < n->size ? n->seals & 2 : size > n->size && (n->seals & 4))) err = -EPERM;
     else if (!upath || (!(err = node_may(n, 2)) && !(err = mount_ro(at.m)))) ids_off(n), err = node_truncate(n, size), inotify_did(n, IN_MODIFY);
     place_put(at);
     return err;
@@ -1889,7 +1820,7 @@ static long sys_hint(Proc *p, uint64_t nr, uint64_t fd, uint64_t flags)
 {
     File *f = fd_get(p, fd);
     if (!f) return -EBADF;
-    long r = !f->node || TYPE(f->node) == S_IFIFO ? -ESPIPE : nr == 285 ? -EOPNOTSUPP /* fallocate: the C library then writes it all */ : nr == 277 && flags ? node_sync(f->node) : 0;
+    long r = !f->node || TYPE(f->node) == S_IFIFO ? -ESPIPE : f->ops == &path_ops ? -EBADF : nr == 187 && f->ops != &reg_ops ? -EINVAL : nr == 277 && flags ? node_sync(f->node) : 0;
     file_put(f);
     return r;
 }
@@ -2074,13 +2005,20 @@ bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
     switch (nr) {
     case 40: *r = sys_copy(p, a[1], a[2], a[0], 0, a[3], false); break; /* sendfile */
     case 326: *r = a[5] ? -EINVAL : sys_copy(p, a[0], a[1], a[2], a[3], a[4], true); break; /* copy_file_range */
-    case 275: case 276: case 278: *r = -EINVAL; break; /* splice, tee, vmsplice: not with these files; programs then read and write */
+    case 275: *r = sys_splice(p, a[0], a[1], a[2], a[3], a[4], a[5]); break;
+    case 276: *r = sys_tee(p, a[0], a[1], a[2], a[3]); break;
+    case 278: { /* vmsplice: what is written to a pipe, or read from it, to and from the program's memory */
+        int end = -1;
+        if ((f = fd_get(p, a[0]))) end = pipe_which(f), file_put(f);
+        *r = !f || end < 0 ? -EBADF : a[3] & ~15ull ? -EINVAL : rwv(p, a[0], a[1], a[2], end, nullptr);
+        break;
+    }
     case 161: *r = (n = resolve(p, cwd, a[0], true, nullptr, &err)).n ? sys_chdir(p, n, true) : err; break; /* chroot */
     case 155: *r = sys_pivot_root(p, a[0], a[1]); break;
     case 188: case 189: case 190: case 191: case 192: case 193: case 194: case 195: case 196: case 197: case 198: case 199: *r = sys_xattr(p, nr, a); break;
-    case 221: *r = sys_hint(p, nr, a[0], 0); break;    /* fadvise64 */
-    case 277: *r = sys_hint(p, nr, a[0], a[3]); break; /* sync_file_range */
-    case 285: *r = sys_hint(p, nr, a[0], a[1]); break; /* fallocate */
+    case 221: *r = a[3] > 5 ? -EINVAL : sys_hint(p, nr, a[0], 0); break;    /* fadvise64 */
+    case 277: *r = (int64_t)a[1] < 0 || (int64_t)a[2] < 0 || (int64_t)(a[1] + a[2]) < 0 || (a[3] & ~7ull) ? -EINVAL : sys_hint(p, nr, a[0], a[3]); break; /* sync_file_range */
+    case 285: *r = sys_fallocate(p, a[0], a[1], a[2], a[3]); break;
     case 303: case 304: *r = -EOPNOTSUPP; break;       /* name_to_handle_at, open_by_handle_at */
     case 327: case 328: *r = rwv2(p, a, nr == 328); break;
     case 436: *r = sys_close_range(p, a[0], a[1], a[2]); break;
@@ -2108,6 +2046,20 @@ bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
     case 16: /* ioctl */
         if (!(f = fd_get(p, a[0]))) return *r = -EBADF, true;
         uint32_t what = (uint32_t)a[1]; /* (it is no more than that, and some C libraries send the sign with it) */
+        int on;
+        if (what == 0x5421 || what == 0x5452) { /* FIONBIO, FIOASYNC: the old way to say O_NONBLOCK and O_ASYNC */
+            *r = copy_in(&on, a[2], 4) ? -EFAULT : f->ops == &path_ops ? -EBADF : what == 0x5452 ? sigio_on(f, (int)a[0], on) : (f->flags = (f->flags & ~(uint32_t)O_NONBLOCK) | (on ? O_NONBLOCK : 0), 0);
+            file_put(f);
+            break;
+        }
+        if (what == 0x5450 || what == 0x5451) { /* FIONCLEX, FIOCLEX */
+            file_put(f), *r = sys_fcntl(p, a[0], 2, what & 1);
+            break;
+        }
+        if (what == 0x541b && f->ops == &reg_ops) { /* FIONREAD: how much is left to read */
+            on = (int)MIN(f->node->size - MIN(f->off, f->node->size), 0x7ffffffful), *r = copy_out(a[2], &on, 4), file_put(f);
+            break;
+        }
         *r = what == 0xc0185879 && f->node && f->node->vol ? fitrim(f->node->vol, a[2]) : f->ops->ioctl ? f->ops->ioctl(f, what, a[2]) : -ENOTTY;
         file_put(f);
         break;
@@ -2196,7 +2148,7 @@ bool fs_syscall(Proc *p, uint64_t nr, const uint64_t a[6], long *r)
         *r = (f = fd_get(p, a[0])) ? inotify_unwatch(f, (int)a[1]) : -EBADF;
         if (f) file_put(f);
         break;
-    case 332: *r = sys_statx(p, a[0], a[1], a[2], a[4]); break;
+    case 332: *r = sys_statx(p, a[0], a[1], a[2], (uint32_t)a[3], a[4]); break;
     default: return false;
     }
     return true;

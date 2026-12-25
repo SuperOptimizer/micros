@@ -231,6 +231,9 @@ static void pid_status(Text *x, const ProcInfo *i)
 {
     uint64_t there, all = count(i->pid, &there) * PAGE / KiB;
     there = there * PAGE / KiB;
+    Space *s = proc_part(i->pid, PART_SPACE);
+    const uint64_t locked = s ? space_locked(s) : 0;
+    if (s) space_put(s);
     say(x, "Name:\t%s\nUmask:\t%04o\nState:\t%c (%s)\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t%d\n", i->name, i->umask, i->state,
         i->state == 'R' ? "running" : i->state == 'S' ? "sleeping" : i->state == 'T' ? "stopped" : i->state == 't' ? "tracing stop" : "zombie", i->num, i->tid, i->ppid, i->tracer);
     Cred c = {0};
@@ -240,7 +243,7 @@ static void pid_status(Text *x, const ProcInfo *i)
     say(x, "\nNSpid:");
     for (int k = 0; k < i->nrs; k++) say(x, "\t%d", i->nr[k]);
     say(x, "\n");
-    if (i->state != 'Z') say(x, "VmPeak:\t%8lu kB\nVmSize:\t%8lu kB\nVmLck:\t%8u kB\nVmHWM:\t%8lu kB\nVmRSS:\t%8lu kB\nVmSwap:\t%8u kB\n", all, all, 0, there, there, 0);
+    if (i->state != 'Z') say(x, "VmPeak:\t%8lu kB\nVmSize:\t%8lu kB\nVmLck:\t%8lu kB\nVmHWM:\t%8lu kB\nVmRSS:\t%8lu kB\nVmSwap:\t%8u kB\n", all, all, locked / KiB, there, there, 0);
     say(x, "Threads:\t%d\nSigQ:\t0/0\nSigPnd:\t%016lx\nShdPnd:\t%016lx\nSigBlk:\t%016lx\nSigIgn:\t%016lx\nSigCgt:\t%016lx\n", i->nthreads, i->mine, i->pending, i->blocked, i->ignored, i->caught);
     say(x, "CapInh:\t%016lx\nCapPrm:\t%016lx\nCapEff:\t%016lx\nCapBnd:\t%016lx\nCapAmb:\t%016lx\n", c.inh, c.perm, c.eff, c.bound, c.amb);
     say(x, "NoNewPrivs:\t%d\nSeccomp:\t%d\nSeccomp_filters:\t%d\n", c.no_new, i->rules ? 2 : 0, i->rules);

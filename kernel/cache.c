@@ -900,6 +900,24 @@ static long direct_write(Node *n, uint64_t buf, uint64_t len, uint64_t off)
     if (len - done && len - done < PAGE && (r = write_all(n, buf + done, len - done, off + done, true)) > 0) done += (uint64_t)r;
     return done ? (long)done : r;
 }
+long file_fill(Node *n, uint64_t off, uint64_t end, bool over)
+{
+    static const uint8_t none[PAGE];
+    long r = 0;
+    bool again = false;
+    for (uint64_t c, k; off < end; off += c) {
+        while (ndirty > cap / 2 && flush_one()) {}
+        c = MIN(end - off, PAGE - off % PAGE);
+        rw_lock(&n->lock, true);
+        const bool has = map_find(n, off / PAGE, &k) || cached(n, off / PAGE, 1, &k);
+        const uint64_t from = has == over ? off : MAX(off, n->size); /* (after the end there is nothing, whatever the page holds) */
+        r = from < off + c ? write_some(n, (uint64_t)none, off + c - from, from, false) : 0;
+        rw_unlock(&n->lock);
+        if (r == -ENOSPC && !again && (again = true) && more_room(n->vol)) c = 0;
+        else if (r < 0) return r;
+    }
+    return 0;
+}
 long file_direct_write(Node *n, uint64_t buf, uint64_t len, uint64_t off) { AGAIN(direct_write(n, buf + all, len - all, off + all), true); }
 void file_drop(Node *n) { drop(n, 0, blocks(n->size)); }
 long file_truncate(Node *n, uint64_t size)

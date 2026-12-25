@@ -450,6 +450,13 @@ int uvm_lend(uint64_t root, uint64_t va, uint64_t from, uint64_t at, uint64_t le
     spin_release(&holders_lock), spin_unlock(&lock, f);
     return r;
 }
+bool page_alone(uint64_t pa) /* nobody has it mapped besides who asks */
+{
+    uint64_t f = spin_lock(&holders_lock);
+    bool yes = alone(pa, 1);
+    spin_unlock(&holders_lock, f);
+    return yes;
+}
 static bool table_alone(const uint64_t *t, int level, int n)
 {
     for (int i = 0; i < n; i++)

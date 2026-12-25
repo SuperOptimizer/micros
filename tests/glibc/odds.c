@@ -133,11 +133,86 @@ static void turns(void)
     CHECK(fails(syscall(SETATTR, 0L, &a, 0L), EINVAL));
 }
 
+/* ---- signals and time ---- */
+
+static volatile int came, last[8];
+static void queued(int s, siginfo_t *i, void *u) { (void)s, (void)u, last[came++ & 7] = *(int *)((char *)i + 24) /* si_value */; }
+static void counts(int s) { (void)s, came++; }
+static void signals(void)
+{
+    sigset_t set, was;
+    const int rt = 40;
+    sigaction(rt, &(struct sigaction){.sa_sigaction = queued, .sa_flags = SA_SIGINFO}, NULL);
+    sigemptyset(&set), sigaddset(&set, rt), sigprocmask(SIG_BLOCK, &set, &was);
+    int32_t info[32] = {rt, 0, -1, 0, getpid(), (int32_t)getuid()};
+    for (int i = 1; i < 6; i++) info[6] = i, CHECK(!syscall(129, getpid(), (long)rt, info)); /* rt_sigqueueinfo: each of them comes, in order */
+    info[6] = 6, CHECK(!syscall(297, getpid(), syscall(N_gettid), (long)rt, info)); /* and to the thread alone: before those */
+    sigprocmask(SIG_SETMASK, &was, NULL);
+    CHECK(came == 6 && last[0] == 6 && last[1] == 1 && last[5] == 5);
+    CHECK(fails(syscall(129, -1L, (long)rt, info), ESRCH) && fails(syscall(129, getpid(), 99L, info), EINVAL));
+    /* a child whose end is said by another signal, or by none, is waited for by itself */
+    int st;
+    came = 0, signal(SIGUSR2, counts);
+    pid_t p = (pid_t)syscall(56, (long)SIGUSR2, 0L, NULL, NULL, 0L);
+    if (!p) _exit(3);
+    CHECK(fails(waitpid(p, &st, 0), ECHILD) && waitpid(p, &st, (int)0x80000000) == p && WEXITSTATUS(st) == 3 && came == 1);
+    CHECK(fails(waitpid(-1, &st, 0x100), EINVAL));
+}
+static long cpu(int clock)
+{
+    struct timespec t;
+    syscall(228, (long)clock, &t);
+    return t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+static void work(int until) /* or for two seconds */
+{
+    for (long from = cpu(2); came < until && cpu(2) - from < 2000000;) {}
+}
+static void busy_time(void) /* timers that count only the time in which a process works */
+{
+    signal(SIGPROF, counts), signal(SIGVTALRM, counts), signal(SIGUSR1, counts);
+    long every[4] = {0, 20000, 0, 20000}, from = cpu(2);
+    came = 0;
+    CHECK(!syscall(38, 2L, every, NULL)); /* setitimer, ITIMER_PROF */
+    work(5);
+    long did = cpu(2) - from;
+    CHECK(came >= 5 && did >= 100000);
+    usleep(30000), came = 0, usleep(100000);
+    CHECK(came <= 1); /* it does not work now */
+    long left[4] = {0};
+    CHECK(!syscall(36, 2L, left) && left[1] == 20000 && left[0] == 0 && left[3] <= 20000);
+    CHECK(!syscall(38, 2L, (long[4]){0}, NULL));
+    came = 0, CHECK(!syscall(38, 1L, every, NULL)), work(2), CHECK(came >= 2), CHECK(!syscall(38, 1L, (long[4]){0}, NULL));
+    CHECK(fails(syscall(38, 3L, every, NULL), EINVAL) && fails(syscall(38, 0L, (long[4]){0, 0, 0, 1000000}, NULL), EINVAL));
+    for (long clock = 2; clock < 4; clock++) { /* timer_create for the process's time and the thread's */
+        int id = -1;
+        struct { long val; int sig, how, pad[12]; } ev = {0, SIGUSR1, 0, {0}};
+        CHECK(!syscall(222, clock, &ev, &id));
+        came = 0, from = cpu((int)clock);
+        CHECK(!syscall(223, (long)id, 0L, (long[4]){0, 0, 0, 30000000}, NULL));
+        work(1);
+        CHECK(came == 1 && cpu((int)clock) - from >= 30000 && !syscall(226, (long)id));
+    }
+}
+static void locked(void)
+{
+    char *m = mmap(NULL, 8 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), line[128];
+    long kb = -1;
+    CHECK(!syscall(149, m, 4 * 4096L) && !syscall(150, m + 4096, 4096L));
+    FILE *f = fopen("/proc/self/status", "r");
+    while (f && fgets(line, sizeof line, f)) sscanf(line, "VmLck: %ld", &kb);
+    if (f) fclose(f);
+    CHECK(kb == 12);
+    munmap(m, 8 * 4096);
+    CHECK(fails(syscall(149, m, 4096L), ENOMEM));
+    CHECK(syscall(324, 0L, 0L, 0L) > 0 && !syscall(324, 16L, 0L, 0L) && !syscall(324, 8L, 0L, 0L) && fails(syscall(324, 3L, 0L, 0L), EINVAL)); /* membarrier */
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "count")) return argc;
     alarm(60);
-    programs(), locks(), times(), others(), turns();
+    programs(), locks(), times(), others(), turns(), signals(), busy_time(), locked();
     if (!failed) printf("odds: ok\n");
     return failed != 0;
 }
