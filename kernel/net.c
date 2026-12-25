@@ -124,6 +124,7 @@ void net_learn(Nic *n, Ip ip, const uint8_t *mac, bool add)
 }
 static void arp_send(Nic *n, int op, const uint8_t *to, uint32_t sip, uint32_t tip, const uint8_t *tmac)
 {
+    if (n->bare) return;
     uint8_t f[42];
     memcpy(f, to, 6), memcpy(f + 6, n->mac, 6);
     put16(f + 12, 0x0806);
@@ -173,7 +174,7 @@ static Arp *arp_find(const Nic *n, Ip ip) /* net_lock held */
 static bool arp_get(const NetWay *w, uint8_t *mac, bool wait)
 {
     Ip hop = w->hop;
-    if (w->all) return memcpy(mac, everyone, 6), true;
+    if (w->all || w->nic->bare) return memcpy(mac, everyone, 6), true;
     if (ip_wide(hop)) {
         bool four = is4(hop);
         mac[0] = four ? 1 : 0x33, mac[1] = four ? 0 : 0x33, mac[2] = four ? 0x5e : (uint8_t)(hop >> 24), mac[3] = (uint8_t)(hop >> 16) & (four ? 127 : 255), mac[4] = (uint8_t)(hop >> 8), mac[5] = (uint8_t)hop;

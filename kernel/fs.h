@@ -369,9 +369,9 @@ extern const FileOps dm_ops;
 void dm_start(void), dm_told(void);
 bool dm_called(const Blk *b, const char *name);
 /* loop.c */
-extern const FileOps loop_ops;
+extern const FileOps loop_ops, tun_ops; /* and tun.c */
 void loop_start(void);
-enum { DM_RDEV = DEV(10, 236), LOOP_RDEV = DEV(10, 237) };
+enum { DM_RDEV = DEV(10, 236), LOOP_RDEV = DEV(10, 237), TUN_RDEV = DEV(10, 200) };
 
 /* part.c: a disk or a partition as a file */
 extern const FileOps blk_ops;

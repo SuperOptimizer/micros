@@ -14,7 +14,7 @@ static int veth_send(Nic *n, const Piece *p, int np, const Rest *, bool)
     return 0;
 }
 static void nothing(Nic *) {}
-static Nic *card(const char *kind)
+Nic *veth_card(const char *kind)
 {
     enum : uint64_t { WHILE = 10000000000 };
     Nic *n = nullptr;
@@ -29,6 +29,7 @@ static Nic *card(const char *kind)
 }
 void veth_free(Nic *n) /* it is in no network any more */
 {
+    if (n->gone) n->gone(n);
     n->up = n->on = false, n->peer = nullptr, n->gone_at = now_ns();
     uint64_t f = spin_lock(&lock);
     unsigned i = 0;
@@ -40,7 +41,7 @@ long veth_new(const char *kind, const char *name, NetNs *there, const char *othe
 {
     const bool pair = !strcmp(kind, "veth");
     if (mtu && (mtu < 576 || mtu > 1500)) return -EINVAL;
-    Nic *a = card(kind), *b = pair ? card(kind) : nullptr;
+    Nic *a = veth_card(kind), *b = pair ? veth_card(kind) : nullptr;
     if (!a || (pair && !b)) {
         if (a) veth_free(a);
         return -ENOMEM;

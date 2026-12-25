@@ -427,14 +427,43 @@ static void net_one(const NetIf *i)
     const uint8_t *m = i->mac;
     Node *d = device(net_path(i, i->name, path, sizeof path), "net", 0, false, "INTERFACE=%s\nIFINDEX=%d\n", i->name, i->index), *s = put(d, "statistics", DIR), *n;
     textf(d, "address", "%02x:%02x:%02x:%02x:%02x:%02x\n", m[0], m[1], m[2], m[3], m[4], m[5]), textf(d, "broadcast", i->loop ? "00:00:00:00:00:00\n" : "ff:ff:ff:ff:ff:ff\n");
-    textf(d, "addr_len", "6\n"), textf(d, "addr_assign_type", "0\n"), textf(d, "ifindex", "%d\n", i->index), textf(d, "iflink", "%d\n", i->index), textf(d, "type", "%d\n", i->loop ? 772 : 1);
-    textf(d, "dev_id", "0x0\n"), textf(d, "dev_port", "0\n"), textf(d, "name_assign_type", "%d\n", i->loop ? 2 : 1), textf(d, "link_mode", "0\n"), textf(d, "tx_queue_len", "1000\n"), textf(d, "ifalias", "\n"), textf(d, "netdev_group", "0\n");
+    textf(d, "addr_len", "6\n"), textf(d, "addr_assign_type", "0\n"), textf(d, "ifindex", "%d\n", i->index), textf(d, "iflink", "%d\n", i->index), textf(d, "type", "%d\n", net_if_type(i));
+    textf(d, "dev_id", "0x0\n"), textf(d, "dev_port", "0\n"), textf(d, "name_assign_type", "%d\n", i->loop ? 2 : i->nic && i->nic->made ? 3 : 1), textf(d, "link_mode", "0\n"), textf(d, "tx_queue_len", "1000\n"), textf(d, "ifalias", "\n"), textf(d, "netdev_group", "0\n");
     for (unsigned k = 0; k < countof(moving); k++)
         if ((n = put(d, moving[k], S_IFREG | 0444))) n->made = SYS_NET, n->rdev = (uint64_t)i->index << 8 | k, n->size = PAGE;
     for (unsigned k = 0; k < countof(counts); k++) if (k >= 4) text(s, counts[k], "0\n"); /* (nobody counts those) */
         else if ((n = put(s, counts[k], S_IFREG | 0444))) n->made = SYS_NET, n->rdev = (uint64_t)i->index << 8 | (N_COUNT + k), n->size = PAGE;
     Node *q = put(d, "queues", DIR);
     put(q, "rx-0", DIR), put(q, "tx-0", DIR);
+}
+void sys_net(const NetIf *i, bool gone) /* one that is made of nothing has come, or is no more */
+{
+    char path[WHERE];
+    if (!root) return;
+    net_path(i, i->name, path, sizeof path);
+    mutex_lock(&tree);
+    if (!gone && !has(walk(path, false), "uevent")) net_one(i);
+    mutex_lock(&listed);
+    Dev *d = find(0, path);
+    for (Dev **p = &devs; d && gone && *p; p = &(*p)->next)
+        if (*p == d) {
+            *p = d->next;
+            break;
+        }
+    mutex_unlock(&listed);
+    if (d && gone) links(d, true), drop(walk("/devices/virtual/net", false), i->name);
+    mutex_unlock(&tree);
+    if (d) event(d, gone ? "remove" : "add", ""); /* (they come and go one at a time: ifaces.c) */
+    if (gone) kfree(d);
+}
+void sys_net_text(const char *card, const char *name, const char *t) /* what else is to be known of such a one */
+{
+    char path[WHERE];
+    ksnprintf(path, sizeof path, "/devices/virtual/net/%s", card);
+    mutex_lock(&tree);
+    Node *d = root ? walk(path, false) : nullptr;
+    if (d) text(d, name, t);
+    mutex_unlock(&tree);
 }
 void sys_net_named(int index, const char *was) /* it has another name from now on */
 {

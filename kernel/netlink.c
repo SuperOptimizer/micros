@@ -90,7 +90,7 @@ static void say_link(Out *o, const Head *re, uint16_t flags, const NetIf *n)
         uint16_t type;
         int32_t index;
         uint32_t flags, change;
-    } b = {.type = n->loop ? 772 : 1, .index = n->index, .flags = net_if_flags(n)};
+    } b = {.type = net_if_type(n), .index = n->index, .flags = net_if_flags(n)};
     bool goes = n->on && n->link;
     begin(o, NEWLINK, flags, re, &b, sizeof b);
     attr(o, 3, n->name, strlen(n->name) + 1);                /* IFLA_IFNAME */
@@ -101,8 +101,8 @@ static void say_link(Out *o, const Head *re, uint16_t flags, const NetIf *n)
     attr32(o, 27, 0), attr32(o, 30, 0), attr32(o, 31, 1), attr32(o, 32, 1); /* GROUP, PROMISCUITY, NUM_TX_QUEUES, NUM_RX_QUEUES */
     attr(o, 33, &(uint8_t){goes}, 1);                        /* CARRIER */
     attr(o, 6, n->loop ? "noqueue" : "mq", n->loop ? 8 : 3); /* QDISC */
-    attr(o, 1, n->mac, 6), attr(o, 2, n->loop ? (const uint8_t[6]){0} : (const uint8_t[6]){255, 255, 255, 255, 255, 255}, 6);
-    if (!n->loop) attr(o, 54, n->mac, 6);                    /* PERM_ADDRESS */
+    if (!n->nic || !n->nic->bare) attr(o, 1, n->mac, 6), attr(o, 2, n->loop ? (const uint8_t[6]){0} : (const uint8_t[6]){255, 255, 255, 255, 255, 255}, 6);
+    if (!n->loop && !n->nic->bare) attr(o, 54, n->mac, 6);                    /* PERM_ADDRESS */
     uint64_t count[24] = {n->count[NET_INS], n->count[NET_OUTS], n->count[NET_IN], n->count[NET_OUT]};
     attr(o, 23, count, sizeof count);                        /* STATS64 */
     struct {

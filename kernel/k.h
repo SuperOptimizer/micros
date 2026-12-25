@@ -695,6 +695,8 @@ typedef struct Nic {
     struct NetNs *net;   /* the network it is in (nses.c); null: in none any more */
     struct Nic *peer;    /* the other end, of one that is made of nothing (veth.c) */
     const char *made;    /* what that is called; null: a card that one can touch */
+    void (*gone)(struct Nic *n); /* or null: it is no more */
+    bool bare;           /* what goes by it has no head of Ethernet's, though it is given one here: nobody has an address there (tun.c) */
     bool was_up;         /* what has been told of its link */
     _Atomic uint64_t older; /* igmp.c: until then its network's routers ask as they did once */
     int ask_left;        /* ndp.c: how often a router is still to be asked for, and when next */
@@ -752,6 +754,7 @@ bool net_from(int *index, NetIf *i); /* the same, or, if there is none, the next
 void net_stir(void);
 int net_named(const char *name);
 uint32_t net_if_flags(const NetIf *i);
+uint16_t net_if_type(const NetIf *i);
 bool net_addr(int i, NetAddr *a);
 bool net_route(int i, NetRoute *r);
 long net_addr_set(const NetAddr *a, uint32_t how); /* how: netlink's words, CREATE 0x400, EXCL 0x200, REPLACE 0x100. A thread; so are the rest */
@@ -799,10 +802,12 @@ long net_if_away(Nic *n); /* a thread: it is no more, nor is its peer */
 void arp_forget(const Nic *n);
 long veth_new(const char *kind, const char *name, NetNs *there, const char *other, uint32_t mtu); /* veth.c: a card made of nothing, or a pair */
 void veth_free(Nic *n);
+Nic *veth_card(const char *kind); /* one of nobody's, to make something of; null: no memory */
 int net_queue(Nic *to, const Piece *p, int np); /* net.c: a frame for a card, that a thread brings in as an interrupt would */
 int net_knob6(int card /* or K6_ALL, K6_DEFAULT */, int which); /* /proc/sys/net/ipv6 */
 long net_knob6_set(int card, int which, int to);
 void net_ifs_init(void);
+void sys_net(const NetIf *i, bool gone), sys_net_text(const char *card, const char *name, const char *t);
 void sys_net_named(int index, const char *was); /* sysdev.c: a card has another name */
 long net_ioctl(uint64_t cmd, uint64_t arg);
 /* netlink.c: who listens is told */

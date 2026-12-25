@@ -377,7 +377,7 @@ static long addr_on(const NetAddr *a, uint32_t how)
     if (!is4(a->ip) && a->card > 1) { /* nobody speaks from it before it is known to be nobody else's (ndp.c, look_around) */
         const int *k = knob6[a->card];
         if (!new) b.flags |= was.flags & (ADDR_TENTATIVE | ADDR_TAKEN);
-        else if (!(a->flags & ADDR_NODAD) && k[K6_DAD] > 0 && k[K6_ACCEPT_DAD] > 0) b.flags |= ADDR_TENTATIVE;
+        else if (!(a->flags & ADDR_NODAD) && !(nics[a->card - 2] && nics[a->card - 2]->bare) && k[K6_DAD] > 0 && k[K6_ACCEPT_DAD] > 0) b.flags |= ADDR_TENTATIVE;
         if (new) ndp_member(a->card, ip_on((Ip)0xff02 << 112 | (Ip)0x1ff << 24 | ((uint32_t)a->ip & 0xffffff), a->card), true);
     }
     uint64_t f = begin();
@@ -562,7 +562,7 @@ long net_if_set(int index, const char *name, int on /* 1, 0; -1: as it is */, ui
             end(f);
             told = true;
             if (!n->made) kprintf("%s: is called %s now, not %s\n", n->name, name, was);
-            if (!n->made && net_now() == &net0) sys_net_named(index, was);
+            if (net_now() == &net0) sys_net_named(index, was);
         }
     }
     if (!r && mtu && mtu != n->mtu) n->mtu = mtu, told = true;
@@ -600,6 +600,7 @@ static void take_out(Nic *n) /* (change; in its network) */
     f = spin_lock(&nets), n->net = nullptr, spin_unlock(&nets, f);
     i.on = i.link = false;
     netlink_unlink(&i), arp_forget(n);
+    if (n->made && net_now() == &net0) sys_net(&i, true);
 }
 static long put_in(Nic *n, NetNs *to, const char *name) /* (change) */
 {
@@ -628,6 +629,8 @@ static long put_in(Nic *n, NetNs *to, const char *name) /* (change) */
         end(f);
         f = spin_lock(&nets), n->net = to, spin_unlock(&nets, f);
         netlink_link(n->index);
+        NetIf i;
+        if (n->made && to == &net0 && net_if(n->index, &i)) sys_net(&i, false);
     }
     net_enter(was);
     return r;
@@ -804,7 +807,8 @@ static void ip_put(Req *q, Ip v)
     memset(&q->a, 0, sizeof q->a), q->a.family = 2;
     for (int i = 0; i < 4; i++) q->a.data[2 + i] = (uint8_t)(ip >> (24 - 8 * i));
 }
-uint32_t net_if_flags(const NetIf *i) { return i->loop ? 0x10049 : 0x1002 | (i->on ? 1 | (i->link ? 0x10040 : 0) : 0); } /* UP, LOOPBACK or BROADCAST and MULTICAST, RUNNING, LOWER_UP */
+uint16_t net_if_type(const NetIf *i) { return i->loop ? 772 : i->nic && i->nic->bare ? 65534 : 1; } /* ARPHRD_ */
+uint32_t net_if_flags(const NetIf *i) { return i->loop ? 0x10049 : (i->nic && i->nic->bare ? 0x1090 /* POINTOPOINT, NOARP */ : 0x1002) | (i->on ? 1 | (i->link ? 0x10040 : 0) : 0); } /* UP, LOOPBACK or BROADCAST and MULTICAST, RUNNING, LOWER_UP */
 static bool first(int index, NetAddr *a) /* its address, for who thinks that it has one */
 {
     for (int i = 0; net_addr(i, a); i++)
@@ -940,7 +944,7 @@ long net_ioctl(uint64_t cmd, uint64_t arg)
         memcpy(to, q.all, 16), to[15] = 0;
         return net_if_set(index, to, -1, 0);
     }
-    case GIFHWADDR: memset(&q.a, 0, sizeof q.a), q.a.family = i.loop ? 772 : 1, memcpy(q.a.data, i.mac, 6); break;
+    case GIFHWADDR: memset(&q.a, 0, sizeof q.a), q.a.family = net_if_type(&i), memcpy(q.a.data, i.mac, 6); break;
     case GIFINDEX: q.v = index; break;
     case GIFTXQLEN: q.v = 1000; break;
     case SIFTXQLEN: return 0;
