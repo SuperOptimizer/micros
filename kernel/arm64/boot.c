@@ -153,6 +153,12 @@ static void unisoc(void) /* for unisoc.c */
         uint32_t len;
         const char *i = fdt_prop(n, "interrupts", &len);
         if (i && len >= 12 && !fdt_be32(i)) board.gpu_irq = 32 + fdt_be32(i + 4); /* one line for all it has to say */
+        const int zone = fdt_node("/thermal-zones/gpu-thmzone");
+        const char *of = zone >= 0 ? fdt_prop(zone, "thermal-sensors", &len) : nullptr;
+        const int heat = of && len >= 8 ? fdt_handle(fdt_be32(of)) : -1;
+        const char *gate = heat >= 0 ? fdt_prop(heat, "clocks", &len) : nullptr;
+        if (gate && len >= 8 && fdt_be32(of + 4) < 8 && fdt_be32(gate + 4) - 39 < 4) /* the clocks 39 to 42 are the sensors' */
+            fdt_reg(heat, 0, &board.gpu_heat, &size), board.gpu_heat_sensor = fdt_be32(of + 4), board.gpu_heat_gate = fdt_be32(gate + 4) - 39;
     }
     const int pins = fdt_find("sprd,qogirn6pro-gpio", -1), chip = fdt_find("sprd,ump96xx-eic", -1);
     if (pins >= 0) fdt_reg(pins, 0, &board.pins, &size);

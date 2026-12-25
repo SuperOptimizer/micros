@@ -1,7 +1,7 @@
 # The T820's GPU, a Mali-G57: how we get to it
 
-Written before the driver, from Linux's and Mesa's sources, the device tree, and the patches that made Linux drive this very chip. Nothing of it has been tried
-by us on the hardware yet; what is already here and tested without a GPU is said at the end.
+Written before the driver, from Linux's and Mesa's sources, the device tree, and the patches that made Linux drive this very chip, and corrected where
+the hardware said otherwise. How far we are is said at the end.
 
 ## What it is, and who does what
 
@@ -13,16 +13,17 @@ by us on the hardware yet; what is already here and tested without a GPU is said
 
 ## Before its registers answer
 
-A register of a block without power or clock does not answer, ever, and the processor that asked hangs. In Linux's order:
+A register of a block without power or clock does not answer, and the processor that asked gets a bus error, which ends us. In Linux's order (unisoc_gpu.c):
 
-1. The rail DCDC_GPU, from the power chip: a bit there (0x201c, 3) and one in the power controller (0x64910000 + 0x201c, 3) keep it off.
+1. The rail DCDC_GPU, from the power chip: a bit there (0x201c, 3) keeps it off. The device tree has the same number for the SoC's power controller (0x64910000), where it is something
+   else, about memories: under Linux that stays 0 while the GPU works. We never write it.
 2. The voltages for each speed: four numbers in 0x64940000 + 0x4ec and 0x4f0. Linux writes 0.65, 0.70, 0.75 and 0.80 V.
 3. The GPU's PLL is let go (0x64910000 + 0xa20), then "force shutdown" of its domain (+ 0x2c4, bit 25), then its reset; its clocks; a gate in 0x23000000.
 4. The domain says that it is up: 0x64910000 + 0x500, bits 16 to 20 are 0. Only from then on may 0x23140000 be touched.
-5. The speed: an index in 0x23014000 + 0x794. 0 is 26 MHz, which does for all of the first steps.
+5. The speed: an index in 0x23014000 + 0x794, into 26, 76.8, 153.6, 384, 512, 680 and 850 MHz. What each means is in + 0x154 and on: the clock, and from bit 6 which of the four voltages.
+   When the power comes the Cube has 1, at the first voltage. We leave it there.
 
-**1 and 2 need the owner's word**: they are about voltages. We look (unisoc.c, `gpu:` in the log) and change nothing. If the rail is on and the numbers are there already, from the
-boot loader or a Linux before us, the question is only about 3 to 5.
+**1 and 2 are about voltages**: the owner of the Cube has agreed to the rail and to these four numbers, and the code refuses all others.
 
 There is no I/O MMU in between: the GPU has its own, and reaches all memory. It does not see the processors' caches (`system-coherency` 31).
 Its three interrupts are one line, 146 of the shared ones: each of the three groups of registers says whether it was meant.
@@ -58,10 +59,9 @@ left. Without an I/O MMU in use the DPU wants a buffer in one piece, so those fo
 | Tables, address spaces, objects (mali.c) | here, done: `test: gpu ok` |
 | `/dev/dri/renderD128`: objects, mmap, sync objects, PRIME | QEMU |
 | Mesa's libraries load, software renderer | QEMU |
-| Is the rail on, are the numbers there: looking only | the Cube, by kexec |
-| Power, clocks, product number | the Cube, once the owner has said yes to 1 and 2 above |
-| Reset, cores, address space, the first job | the Cube |
-| SUBMIT and WAIT_BO; faults, hangs, resets | the Cube |
+| Power, clocks, product number, reset, cores, address space, the first job (gpu.c) | the Cube, done: `gpu=try` |
+| Faults, memory that comes when it is asked for, jobs that never end, a reset, off and on again | the Cube, done: `gpu=try` |
+| SUBMIT and WAIT_BO | the Cube |
 | Mesa draws into memory, compared with the software renderer | the Cube |
 | `card0`; something moves on the screen | the Cube |
-| Speeds, and off when there is nothing to do | the Cube, the owner's word again |
+| Speeds; off when there is nothing to do | the Cube. Up to 384 MHz the first voltage does; above, the owner's word again |

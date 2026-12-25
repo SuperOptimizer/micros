@@ -42,6 +42,7 @@ static bool in_table(uint8_t place, uint32_t reg, uint32_t bits, uint32_t value,
         if (p->place == place && p->reg == reg && p->bits == bits && p->value == value) return *twice = p->twice, true;
     return false;
 }
+static bool quiet; /* it has gone well once: only what goes wrong is said */
 static bool put(uint8_t place, uint32_t reg, uint32_t bits, uint32_t value)
 {
     bool twice;
@@ -62,14 +63,14 @@ static bool put(uint8_t place, uint32_t reg, uint32_t bits, uint32_t value)
     }
     const int64_t is = get(place, reg);
     const bool good = is >= 0 && (is & bits) == value && (twice || (is & ~(int64_t)bits) == (was & ~(int64_t)bits));
-    kprintf("gpu: %s %x: %lx, %s%lx%s\n", names[place], reg, was, (was & bits) != value ? "now " : "as it was, ", is, good ? "" : ": WRONG");
+    if (!quiet || !good) kprintf("gpu: %s %x: %lx, %s%lx%s\n", names[place], reg, was, (was & bits) != value ? "now " : "as it was, ", is, good ? "" : ": WRONG");
     return good;
 }
 static bool volts(void) /* the rail's voltage is what we are for, as the power chip has it */
 {
     const int v = chip_read(0x2054);
     if (v < 0) return kprintf("gpu: the chip does not say what its rail's voltage is\n"), false;
-    kprintf("gpu: its rail is set to %u.%u mV\n", (v & 0x1ff) * 3125 / 1000, (v & 0x1ff) * 3125 % 1000 / 100);
+    if (!quiet || (v & 0x1ff) != 0xd0) kprintf("gpu: its rail is set to %u.%u mV\n", (v & 0x1ff) * 3125 / 1000, (v & 0x1ff) * 3125 % 1000 / 100);
     return (v & 0x1ff) == 0xd0;
 }
 
@@ -84,8 +85,8 @@ void gpu_power_off(void)
     udelay(50);
     if (done >= PLL) good &= put(POWER, 0xa20, 2, 2), good &= put(POWER, 0xa20, 1, 0);
     good &= put(CHIP, 0x201c, 1 << 3, 1 << 3);
-    done = NOTHING;
-    kprintf("gpu: power is off%s\n", good ? "" : ", or not all of it");
+    if (!quiet || !good) kprintf("gpu: power is off%s\n", good ? "" : ", or not all of it");
+    quiet = good && done == ALL_OF_IT, done = NOTHING;
 }
 static bool steps(void)
 {
@@ -108,7 +109,7 @@ static bool steps(void)
     udelay(300);
     int i = 0;
     while (i < 200 && (get(POWER, 0x500) & 0x1f0000)) udelay(50), i++;
-    kprintf("gpu: its domain says %lx after %d us\n", get(POWER, 0x500), i * 50);
+    if (!quiet || i == 200) kprintf("gpu: its domain says %lx after %d us\n", get(POWER, 0x500), i * 50);
     if (i == 200) return false; /* what is in it would not answer */
     done = CLOCK;
     if (!put(GATES, 0, 1 << 11, 1 << 11)) return false;
@@ -119,7 +120,7 @@ static bool steps(void)
     /* Its speed stays what it is when the power comes, which is only looked at: number 1, 76.8 MHz, on this chip (0 would be 26 MHz). What a number means is in its entry:
        which clock, and from bit 6 which voltage; that has to be the first, 0.65 V, which Linux has for up to 384 MHz. */
     const int64_t speed = get(SPEED, 0x794) & 7, means = get(SPEED, 0x154 + 4 * (uint32_t)speed);
-    kprintf("gpu: speed %lx, its clock and voltage %lx\n", speed, means);
+    if (!quiet || speed > 1 || means != speed) kprintf("gpu: speed %lx, its clock and voltage %lx\n", speed, means);
     return speed <= 1 && means == speed && volts();
 }
 bool gpu_power_on(void)
@@ -130,6 +131,16 @@ bool gpu_power_on(void)
     if (steps()) return true;
     kprintf("gpu: that was not right: %s\n", done ? "off again" : "it stays off");
     return gpu_power_off(), false;
+}
+int gpu_heat(void) /* in thousandths of a degree. What this one chip's sensor is off by is in its fuses, which we do not ask: a few degrees */
+{
+    static volatile uint32_t *sensor;
+    const uint32_t n = board.gpu_heat_sensor;
+    if (!board.gpu_heat || !board.gates || (!at[GATES] && !(at[GATES] = vm_map_mmio(board.gates, 0x3000, PTE_UC)))) return GPU_NO_HEAT;
+    if (!(at[GATES][8 / 4] >> board.gpu_heat_gate & 1)) return GPU_NO_HEAT; /* without its clock it would not answer, and that ends us */
+    if (!sensor && !(sensor = vm_map_mmio(board.gpu_heat, 0x1000, PTE_UC))) return GPU_NO_HEAT;
+    if (~sensor[0] & (1 | 1u << (2 + n))) return GPU_NO_HEAT; /* nobody has started it: Linux has, if we come from there */
+    return (int)(sensor[(0x6c + 4 * n) / 4] & 0x3ff) * 247 - 66870;
 }
 int gpu_power_test(void) /* without touching anything: what is not in the table is refused */
 {

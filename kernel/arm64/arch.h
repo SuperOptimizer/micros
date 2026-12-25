@@ -101,6 +101,8 @@ typedef struct {
     uint64_t power, volts;          /* what turns the GPU on, and has the voltages for its speeds */
     uint64_t gpu, gpu_wrap, gpu_speed; /* the GPU, and what is around it */
     uint32_t gpu_irq;
+    uint64_t gpu_heat;              /* what says how warm it is: which sensor there, and the bit of its clock */
+    uint32_t gpu_heat_sensor, gpu_heat_gate;
     uint32_t chip_pins, chip_dog, chip_clock, chip_gauge; /* in the power chip */
     uint32_t battery_uah, gauge_uohm;                      /* what the battery holds when it is new, and what its current is measured across */
     int nbuttons;

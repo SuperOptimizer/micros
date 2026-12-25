@@ -35,6 +35,17 @@ void bo_put(Bo *b);
 long bo_grow(GpuFile *g, uint64_t va); /* the GPU has found nothing there: 0, now there is; or it is an error */
 void gpu_out(const void *p, uint64_t n); /* out of the processors' caches */
 int gpu_test(void); /* how much of that is wrong */
-bool gpu_power_on(void); /* unisoc_gpu.c; false: it is off */
+/* gpu.c */
+enum { GPU_FACTS = 44 };
+extern uint32_t gpu_facts[GPU_FACTS]; /* what it is, by the numbers that panfrost_drm.h has for each; known once it was on */
+bool gpu_use(void); /* it is on till gpu_unuse; false: there is none, or it does not work */
+void gpu_unuse(void);
+int gpu_run(GpuFile *g, uint64_t at, int part /* 0: pixels, 1: all else */, bool cycles /* are counted */);
+void gpu_forget(uint64_t root, bool all); /* its tables have changed, or are to go */
+
+/* unisoc_gpu.c */
+bool gpu_power_on(void); /* false: it is off */
 void gpu_power_off(void);
 int gpu_power_test(void);
+#define GPU_NO_HEAT (-1000000)
+int gpu_heat(void);

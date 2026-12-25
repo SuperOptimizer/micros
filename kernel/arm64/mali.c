@@ -1,5 +1,5 @@
-/* The memory of a Mali GPU whose jobs are started by registers (the T820's G57). So far only what can be had without the GPU: address spaces, and the
-   objects that programs make in them, which are to be offered as Linux's panfrost_drm.h has it, for Mesa. What an entry looks like is known from Linux
+/* The memory of a Mali GPU whose jobs are started by registers (the T820's G57). Here is what can be had without the GPU (gpu.c has it at work): address spaces, and
+   the objects that programs make in them, which are to be offered as Linux's panfrost_drm.h has it, for Mesa. What an entry looks like is known from Linux
    (io-pgtable-arm.c, the Mali format).
 
    The GPU is not told what is in the processors' caches (the device tree says so: system-coherency 31), so a table is written out to memory after every
@@ -176,7 +176,7 @@ static void drop(GpuFile *g, Hold *h) /* (locked) */
     Hold **p = &g->holds;
     while (*p != h) p = &(*p)->next;
     *p = h->next;
-    gpu_unmap(g->root, h->va, h->bo->size);
+    gpu_unmap(g->root, h->va, h->bo->size), gpu_forget(g->root, false);
     bo_put(h->bo), kfree(h);
 }
 long bo_create(GpuFile *g, uint64_t size, uint32_t flags, uint32_t *handle, uint64_t *va)
@@ -244,7 +244,7 @@ GpuFile *gpu_file_new(void)
 void gpu_file_free(GpuFile *g) /* (nobody uses it, the GPU neither) */
 {
     while (g->holds) drop(g, g->holds);
-    gpu_space_free(g->root), kfree(g);
+    gpu_forget(g->root, true), gpu_space_free(g->root), kfree(g);
 }
 
 /* ---- and whether that is so ---- */
