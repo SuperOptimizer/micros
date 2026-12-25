@@ -285,6 +285,7 @@ void thread_die(int status)
     Thread *t = me();
     Proc *p = t->proc;
     if (t->traced) trace_exit(status);
+    keys_gone(&t->keyring);
     if (t->robust) futex_robust(t);
     if (t->tid_addr) { /* pthread_join waits for this */
         uint32_t zero = 0;
@@ -324,6 +325,7 @@ void thread_die(int status)
     f = spin_lock(&p->sig), sig_unqueue(p, 0), spin_unlock(&p->sig, f);
     tty_leave(p, true);
     sem_exit(p);
+    keys_gone(&p->keyring), keys_gone(&p->session);
     if (p->space->shms && atomic_load(&p->space->refs) == 1) shm_drop(p->space, 0, USER_END); /* (while it is known who that is) */
     p->peak[0] = MAX(p->peak[0], space_there(p->space));
     thread_leave_user();
@@ -1422,6 +1424,16 @@ Proc *proc_spawn(const char *path, const char *const argv[], int cpu)
     return p;
 }
 
+long proc_parent_session(Proc *p, Secret *k, Secret **was) /* (keys.c's lock: nobody else changes these) */
+{
+    uint64_t f = spin_lock(&procs);
+    Proc *up = p->parent;
+    const Cred *a = &p->cred, *b = up ? &up->cred : nullptr;
+    const bool ok = up && up->pid != 1 && !up->exiting && a->uid == b->uid && a->euid == b->euid && a->suid == b->suid && a->gid == b->gid && a->egid == b->egid && a->sgid == b->sgid;
+    if (ok) *was = up->session, up->session = k;
+    spin_unlock(&procs, f);
+    return ok ? 0 : -EPERM;
+}
 /* clone(2). With CLONE_THREAD, another thread of the caller's process, on the next processor round. Without, a new
    process: a copy of everything (fork), or one that runs in the caller's memory while the caller waits for it to exec
    or exit (vfork); in namespaces of its own, if it is to have such. */
@@ -1476,6 +1488,7 @@ long proc_clone(Frame *f, const Clone *a)
         if (!(c = kzalloc(sizeof *c))) return -ENOMEM;
         c->born = now_ns(), c->adj = p->adj, c->loginuid = p->loginuid, c->corebits = p->corebits, memcpy(c->lim, p->lim, sizeof c->lim);
         c->pgid = p->pgid, c->sid = p->sid, c->umask = p->umask, c->persona = p->persona;
+        keys_fork(c, p);
         for (int i = 0; i <= p->pids->level; i++) c->gr[i] = p->gr[i], c->se[i] = p->se[i];
         memcpy(c->name, p->name, sizeof c->name), c->cred = cred_of(p);
         if (flags & VM)
@@ -1668,6 +1681,7 @@ long proc_exec(Frame *f, int dirfd, uint64_t upath, uint64_t uargv, uint64_t uen
     spin_unlock(&p->sig, fl);
     space_put(old), kfree(was);
     files_exec(p->files);
+    keys_gone(&t->keyring), keys_gone(&p->keyring);
     memcpy(p->name, name, sizeof name), memcpy(t->name, name, sizeof name);
     fl = spin_lock(&p->sig), t->tid = p->pid, memcpy(t->nr, p->nr, sizeof t->nr), t->tid_addr = 0, spin_unlock(&p->sig, fl); /* whichever thread it was, it is the process now */
     sig_exec(p, t);

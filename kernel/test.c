@@ -428,6 +428,7 @@ static void test_user(void)
         CHECK(run("ipc", "all") == 0);   /* what is shared by a number */
         CHECK(run("nets", "all") == 0);  /* networks of one's own */
         if (render_there()) CHECK(run("render", "all") == 0); /* a GPU, or something that says it is one */
+        CHECK(run("keyrings", nullptr) == 0); /* secrets that the kernel keeps */
         CHECK(run("served", "all") == 0); /* a file system whose server is a program */
         CHECK(run("tunnel", "all") == 0); /* a card whose other end is a program */
         thread_sleep(50000000);          /* the kernel buries the last orphan */

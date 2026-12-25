@@ -467,6 +467,7 @@ struct Thread {
     int still;         /* it has a file locked: a fault may not wait for one (share.c) */
     bool as_real;      /* access: what the real user may is asked for */
     bool no_links; /* the program that it starts is not to be named by a link (execveat) */
+    struct Secret *keyring; /* its own (keys.c), or null */
     struct Node *fuse_dir, *fuse_new; /* fuse.c: where a walk has to know a name first, which is; when it began. And a file that it has just made, which is open already: */
     char *fuse_name;
     uint64_t fuse_since, fuse_fh;
@@ -1264,6 +1265,10 @@ typedef struct { /* who a process is and what it may do (cred.c) */
     bool raised;    /* its program has given it rights that whoever started it need not have */
     Groups *groups; /* or null: none */
 } Cred;
+typedef struct Secret Secret;
+long keys_syscall(uint64_t nr, const uint64_t a[6]); /* keys.c: add_key, request_key, keyctl */
+void keys_fork(Proc *child, Proc *of), keys_gone(Secret **k /* a thread's or a process's, or null */);
+long proc_parent_session(Proc *p, Secret *k, Secret **was); /* p's parent has that as its session's ring from now on, if it is whom p is; and what it had */
 struct Proc {
     int pid, pgid, sid; /* as the kernel knows them */
     PidNs *pids;        /* where it has its number */
@@ -1280,6 +1285,7 @@ struct Proc {
     struct Undone *undo; /* (ipc.c) */
     uint64_t born; /* when it was made (now_ns) */
     uint32_t corebits; /* (coredump_filter) what goes into a core file */
+    Secret *session, *keyring; /* keys.c */
     uint32_t loginuid; /* only kept, as */
     int adj;       /* oom_score_adj: only kept */
     int pdeath;    /* the signal it wants when its parent ends (prctl) */

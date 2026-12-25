@@ -968,6 +968,7 @@ static long call(Frame *f) /* the call it was, or -1 if it is not one to be made
     case 102: case 104: case 105: case 106: case 107: case 108: case 113: case 114: case 115: case 116: case 117: case 118: case 119: case 120: case 122: case 123: case 125: case 126:
         r = cred_syscall(p, nr, arg);                                          /* users, groups and capabilities */
         break;
+    case 248: case 249: case 250: r = keys_syscall(nr, arg); break; /* add_key, request_key, keyctl */
     case 109: r = (int)a < 0 || (int)b < 0 ? -EINVAL : proc_pgid(p, (int)a, (int)b); break;                         /* setpgid */
     case 110: r = proc_ppid(p); break;                                         /* getppid */
     case 111: r = p->gr[p->pids->level]; break;                                              /* getpgrp */

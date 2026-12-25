@@ -388,6 +388,7 @@ char *proc_text(const Node *n, const PidNs *ns, size_t *len) /* the caller's to 
     case PROC_UUID: uuid(&x, rand64(), rand64()); break;
     case PROC_HOSTNAME: uts_name(false, name), say(&x, "%s\n", name); break;
     case PROC_DOMAINNAME: uts_name(true, name), say(&x, "%s\n", name); break;
+    case PROC_KEYS: keys_text(&x); break;
     case PROC_SWAPS: {
         char line[256];
         say(&x, "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
@@ -643,7 +644,7 @@ Node *proc_files_init(Node *(*make)(Node *dir, const char *name, uint32_t mode),
     static const struct {
         const char *dir, *name, *text;
     } knobs[] = {{"kernel", "printk", "4\t4\t1\t7\n"}, {"kernel", "printk_devkmsg", "on\n"}, {"kernel", "sysrq", "0\n"}, {"kernel", "kptr_restrict", "1\n"}, {"kernel", "dmesg_restrict", "0\n"},
-                 {"fs", "pipe-max-size", "1048576\n"}, {"kernel", "core_pattern", "core\n"}, {"kernel", "core_pipe_limit", "0\n"}, {"kernel", "core_uses_pid", "0\n"}, {"fs", "lease-break-time", "45\n"}, {"fs", "leases-enable", "1\n"}, {"fs", "aio-max-nr", "65536\n"}, {"fs", "aio-nr", "0\n"}, {"kernel", "panic", "0\n"}, {"kernel", "pid_max", "4194304\n"},
+                 {"fs", "pipe-max-size", "1048576\n"}, {"kernel", "core_pattern", "core\n"}, {"kernel", "core_pipe_limit", "0\n"}, {"kernel", "core_uses_pid", "0\n"}, {"fs", "lease-break-time", "45\n"}, {"fs", "leases-enable", "1\n"}, {"fs", "aio-max-nr", "65536\n"}, {"fs", "aio-nr", "0\n"}, {"kernel/keys", "maxkeys", "200\n"}, {"kernel/keys", "maxbytes", "20000\n"}, {"kernel/keys", "root_maxkeys", "1000000\n"}, {"kernel/keys", "root_maxbytes", "25000000\n"}, {"kernel/keys", "gc_delay", "300\n"}, {"kernel/keys", "persistent_keyring_expiry", "259200\n"}, {"kernel", "panic", "0\n"}, {"kernel", "pid_max", "4194304\n"},
                  {"kernel/yama", "ptrace_scope", "1\n"}, {"user", "max_user_namespaces", "63000\n"}, {"vm", "max_map_count", "65530\n"}, {"vm", "mmap_min_addr", "65536\n"}, {"vm", "swappiness", "60\n"},
                  {"fs/inotify", "max_user_instances", "8192\n"}, {"fs/inotify", "max_user_watches", "1048576\n"}, {"fs", "pipe-user-pages-soft", "16384\n"}, {"fs", "pipe-user-pages-hard", "0\n"},
                  {"fs", "protected_fifos", "1\n"}, {"fs", "protected_hardlinks", "1\n"}, {"fs", "protected_regular", "2\n"}, {"fs", "protected_symlinks", "1\n"}, {"fs", "suid_dumpable", "0\n"}};
@@ -669,7 +670,7 @@ Node *proc_files_init(Node *(*make)(Node *dir, const char *name, uint32_t mode),
         if ((n->link = kzalloc(n->size + 1))) memcpy(n->link, links[i].to, n->size);
     }
     make(k, "hostname", S_IFREG | 0644)->made = PROC_HOSTNAME, make(k, "domainname", S_IFREG | 0644)->made = PROC_DOMAINNAME;
-    make(proc, "swaps", S_IFREG | 0444)->made = PROC_SWAPS, make(proc, "kmsg", S_IFREG | 0400)->made = PROC_KMSG;
+    make(proc, "swaps", S_IFREG | 0444)->made = PROC_SWAPS, make(proc, "keys", S_IFREG | 0444)->made = PROC_KEYS, make(proc, "kmsg", S_IFREG | 0400)->made = PROC_KMSG;
     make(rnd, "boot_id", S_IFREG | 0444)->made = PROC_BOOT_ID, make(rnd, "uuid", S_IFREG | 0444)->made = PROC_UUID;
     Node *ipc = make(proc, "sysvipc", S_IFDIR | 0555);
     make(ipc, "shm", S_IFREG | 0444)->made = IPC_SHM, make(ipc, "sem", S_IFREG | 0444)->made = IPC_SEM, make(ipc, "msg", S_IFREG | 0444)->made = IPC_MSG;
