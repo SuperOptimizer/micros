@@ -894,7 +894,7 @@ static long call(Frame *f) /* the call it was, or -1 if it is not one to be made
     case 59: r = proc_exec(f, -100, a, b, c, 0); break;                                 /* execve */
     case 60: thread_die((int)(a & 0xff) << 8);                                 /* exit: this thread */
     case 231: proc_exit((int)(a & 0xff) << 8);                                 /* exit_group: all of them */
-    case 61: r = proc_wait4(p, (int)a, b, c, d); break;                        /* wait4 */
+    case 61: r = proc_wait4(p, (int)a, b, (uint32_t)c, d); break;                        /* wait4 */
     case 63: r = sys_uname(a); break;
     case 96: r = (a && put_time(a, wall_ns(), 1000)) || (b && copy_out(b, zero, 8)) ? -EFAULT : 0; break; /* gettimeofday */
     case 97: r = sys_rlimit(p, a, 0, b); break;                                /* getrlimit */
@@ -920,7 +920,7 @@ static long call(Frame *f) /* the call it was, or -1 if it is not one to be made
     case 157: r = proc_prctl(p, a, b, c, d, arg[4]); break;
     case 153: r = can(26) ? tty_hangup(p) : -EPERM; break;                     /* vhangup */
     case 170: case 171: r = sys_setname(nr == 171, a, b); break; /* sethostname, setdomainname */
-    case 247: r = proc_waitid(p, (int)a, (int)b, c, d, arg[4]); break;         /* waitid */
+    case 247: r = proc_waitid(p, (int)a, (int)b, c, (uint32_t)d, arg[4]); break;         /* waitid */
     case 251: r = sys_ioprio(p, (int)a, (int)b, (int)c); break;                /* ioprio_set, ioprio_get: only kept */
     case 252: r = sys_ioprio(p, (int)a, (int)b, -1); break;
     case 272: r = sys_unshare(p, a); break;

@@ -156,6 +156,9 @@ static void signals(void)
     pid_t p = (pid_t)syscall(56, (long)SIGUSR2, 0L, NULL, NULL, 0L);
     if (!p) _exit(3);
     CHECK(fails(waitpid(p, &st, 0), ECHILD) && waitpid(p, &st, (int)0x80000000) == p && WEXITSTATUS(st) == 3 && came == 1);
+    p = fork();
+    if (!p) _exit(4);
+    CHECK(syscall(61, (long)p, &st, -0x40000000L, 0L) == p && WEXITSTATUS(st) == 4); /* an int, however the rest of the register looks */
     CHECK(fails(waitpid(-1, &st, 0x100), EINVAL));
 }
 static long cpu(int clock)
